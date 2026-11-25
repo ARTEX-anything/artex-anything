@@ -41,7 +41,7 @@ export const NAV_GROUPS: NavGroup[] = [
     id: "function",
     labelKey: "groupFunction",
     items: [
-      { id: "dashboard", url: "/dashboard", icon: LayoutDashboard },
+      { id: "dashboard", url: "/function/dashboard", icon: LayoutDashboard },
       { id: "tasks", url: "/function/tasks", icon: Target },
       { id: "chat", url: "/function/chat", icon: MessageSquare },
       { id: "findings", url: "/function/findings", icon: Bug },
