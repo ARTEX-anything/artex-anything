@@ -11,15 +11,33 @@
     "copy": "复制",
     "copied": "已复制",
     "live": "实时",
-    "notFound": "未找到"
+    "notFound": "未找到",
+    "logout": "退出登录",
+    "changePassword": "修改密码",
+    "versionBadge": "v{version}",
+    "themeLight": "浅色",
+    "themeDark": "深色",
+    "themeSystem": "跟随系统",
+    "themeSwitch": "切换主题"
   },
   "nav": {
+    "groupFunction": "功能",
+    "groupSystem": "系统",
     "dashboard": "仪表盘",
     "tasks": "任务",
+    "chat": "对话",
+    "findings": "发现",
+    "entities": "实体",
     "approvals": "审批",
     "packs": "能力包",
-    "usage": "用量",
-    "settings": "设置"
+    "llmRecords": "LLM 录制",
+    "llm": "LLM 配置",
+    "logs": "日志",
+    "settings": "系统配置",
+    "agents": "Agent",
+    "mcp": "MCP",
+    "skills": "技能",
+    "tools": "工具"
   },
   "dashboard": {
     "title": "仪表盘",
@@ -98,6 +116,87 @@
       "raw": "原始数据",
       "copy": "复制",
       "copied": "已复制"
+    }
+  },
+  "auth": {
+    "checking": "正在检查登录状态…",
+    "loginTitle": "登录",
+    "loginSubtitle": "欢迎回来，请输入操作员密码以继续使用 ARTEX-anything",
+    "password": "密码",
+    "passwordPlaceholder": "请输入密码",
+    "signIn": "登录",
+    "signingIn": "登录中…",
+    "loginFailed": "密码错误",
+    "backendUnavailable": "无法连接到后端服务",
+    "brandTagline": "智能体任务能力包",
+    "operator": "操作员",
+    "accountMenu": "账户菜单",
+    "setupTitle": "初始化操作员密码",
+    "setupSubtitle": "首次使用 ARTEX-anything，请为本实例设置一个登录密码（至少 8 位）",
+    "setupUnavailableTitle": "无法确认初始化状态",
+    "setupUnavailableBody": "后端暂时不可用。为避免覆盖实例上已有的密码，初始化入口已临时关闭——请恢复服务后重试。",
+    "newPassword": "新密码",
+    "newPasswordPlaceholder": "至少 8 位",
+    "confirmPassword": "确认密码",
+    "confirmPlaceholder": "再次输入密码",
+    "setupSubmit": "设置密码并登录",
+    "saving": "保存中…",
+    "mismatch": "两次输入的密码不一致",
+    "tooShort": "密码长度至少 8 位",
+    "setupFailed": "初始化失败",
+    "currentPassword": "当前密码",
+    "changePasswordTitle": "修改密码",
+    "changePasswordNote": "需先输入当前密码验证；修改后已签发的登录 token 仍有效直至过期。",
+    "passwordChangeRequired": "请填写当前密码和新密码",
+    "passwordChanged": "密码已修改",
+    "passwordChangeFailed": "修改失败"
+  },
+  "system": {
+    "stub": {
+      "title": "将在后续版本提供",
+      "body": "该区域暂不在当前服务端 API 契约内，先以占位页保留，确保导航与信息架构稳定。"
+    },
+    "llm": {
+      "subtitle": "引擎规划与执行所使用的模型提供方",
+      "currentConfig": "当前配置",
+      "model": "模型",
+      "baseUrl": "Base URL",
+      "serverName": "服务器",
+      "notLoaded": "无法加载当前配置。",
+      "readOnlyNote": "当前 CP3 快照仅只读展示 LLM 配置（来自公开的版本接口）。模型、Base URL 与 API Key 的编辑将随 LLM 配置接口一同提供。"
+    },
+    "logs": {
+      "subtitle": "服务端日志流",
+      "serverReachable": "服务器可达",
+      "serverDown": "服务器不可达",
+      "lastChecked": "上次检查 {time}",
+      "placeholderBody": "当前 API 契约尚无日志接口，暂无可跟踪的日志流。实时日志将随可观测性阶段落地；在此之前，下方卡片通过轮询健康检查接口确认服务器存活。"
+    },
+    "settings": {
+      "subtitle": "本次部署的只读信息",
+      "serverSection": "服务器",
+      "name": "名称",
+      "version": "版本",
+      "model": "模型",
+      "baseUrl": "Base URL",
+      "status": "状态",
+      "statusOk": "健康",
+      "statusDown": "不可达",
+      "notLoaded": "无法加载服务器信息",
+      "linksSection": "相关页面",
+      "readOnlyNote": "运行时配置管理暂不在当前 API 契约内；本页仅展示服务器当前暴露的信息。"
+    },
+    "agents": {
+      "subtitle": "Agent、角色及其工具授权（注册表查看器）"
+    },
+    "mcp": {
+      "subtitle": "外部 MCP 工具服务器"
+    },
+    "skills": {
+      "subtitle": "能力包技能注册表"
+    },
+    "tools": {
+      "subtitle": "内置与能力包提供的工具"
     }
   }
 }

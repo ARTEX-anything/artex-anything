@@ -11,15 +11,33 @@
     "copy": "Copy",
     "copied": "Copied",
     "live": "Live",
-    "notFound": "Not found"
+    "notFound": "Not found",
+    "logout": "Sign out",
+    "changePassword": "Change password",
+    "versionBadge": "v{version}",
+    "themeLight": "Light",
+    "themeDark": "Dark",
+    "themeSystem": "System",
+    "themeSwitch": "Switch theme"
   },
   "nav": {
+    "groupFunction": "Work",
+    "groupSystem": "System",
     "dashboard": "Dashboard",
     "tasks": "Tasks",
+    "chat": "Chat",
+    "findings": "Findings",
+    "entities": "Entities",
     "approvals": "Approvals",
     "packs": "Packs",
-    "usage": "Usage",
-    "settings": "Settings"
+    "llmRecords": "LLM Records",
+    "llm": "LLM Config",
+    "logs": "Logs",
+    "settings": "Settings",
+    "agents": "Agents",
+    "mcp": "MCP",
+    "skills": "Skills",
+    "tools": "Tools"
   },
   "dashboard": {
     "title": "Dashboard",
@@ -98,6 +116,87 @@
       "raw": "Raw data",
       "copy": "Copy",
       "copied": "Copied"
+    }
+  },
+  "auth": {
+    "checking": "Checking sign-in status…",
+    "loginTitle": "Sign in",
+    "loginSubtitle": "Welcome back — enter the operator password to continue",
+    "password": "Password",
+    "passwordPlaceholder": "Enter the password",
+    "signIn": "Sign in",
+    "signingIn": "Signing in…",
+    "loginFailed": "Incorrect password",
+    "backendUnavailable": "Cannot reach the backend service",
+    "brandTagline": "Agentic task packs",
+    "operator": "Operator",
+    "accountMenu": "Account menu",
+    "setupTitle": "Set the operator password",
+    "setupSubtitle": "First run: choose a login password for this instance (at least 8 characters)",
+    "setupUnavailableTitle": "Cannot confirm initialization state",
+    "setupUnavailableBody": "The backend is temporarily unreachable. To avoid overwriting an existing password on this instance, setup is disabled until the service responds again.",
+    "newPassword": "New password",
+    "newPasswordPlaceholder": "At least 8 characters",
+    "confirmPassword": "Confirm password",
+    "confirmPlaceholder": "Repeat the password",
+    "setupSubmit": "Set password and sign in",
+    "saving": "Saving…",
+    "mismatch": "The two passwords do not match",
+    "tooShort": "The password must be at least 8 characters",
+    "setupFailed": "Initialization failed",
+    "currentPassword": "Current password",
+    "changePasswordTitle": "Change password",
+    "changePasswordNote": "The current password is required to authorize the change. Tokens issued before the change stay valid until they expire.",
+    "passwordChangeRequired": "Enter the current password and the new password",
+    "passwordChanged": "Password changed",
+    "passwordChangeFailed": "Change failed"
+  },
+  "system": {
+    "stub": {
+      "title": "Coming in a later release",
+      "body": "This area is not part of the current server API contract. It is kept as a placeholder so the navigation and information architecture stay stable."
+    },
+    "llm": {
+      "subtitle": "The model provider the engine uses for planning and work",
+      "currentConfig": "Current configuration",
+      "model": "Model",
+      "baseUrl": "Base URL",
+      "serverName": "Server",
+      "notLoaded": "Could not load the current configuration.",
+      "readOnlyNote": "This CP3 snapshot exposes the LLM settings read-only (via the public version endpoint). Editing the model, base URL or API key lands together with the LLM configuration API."
+    },
+    "logs": {
+      "subtitle": "Server log stream",
+      "serverReachable": "Server reachable",
+      "serverDown": "Server unreachable",
+      "lastChecked": "Last checked {time}",
+      "placeholderBody": "The current API contract has no log endpoints yet, so there is nothing to tail. Live log streaming lands with the observability stage; until then this card polls the health endpoint so you can see the server is alive."
+    },
+    "settings": {
+      "subtitle": "Read-only view of this deployment",
+      "serverSection": "Server",
+      "name": "Name",
+      "version": "Version",
+      "model": "Model",
+      "baseUrl": "Base URL",
+      "status": "Status",
+      "statusOk": "Healthy",
+      "statusDown": "Unreachable",
+      "notLoaded": "Could not load server information",
+      "linksSection": "Related pages",
+      "readOnlyNote": "Runtime settings management is not part of the current API contract; this page reports what the server exposes today."
+    },
+    "agents": {
+      "subtitle": "Agents, roles and their tool grants (registry viewer)"
+    },
+    "mcp": {
+      "subtitle": "External MCP tool servers"
+    },
+    "skills": {
+      "subtitle": "Pack skill registry"
+    },
+    "tools": {
+      "subtitle": "Built-in and pack-provided tools"
     }
   }
 }
