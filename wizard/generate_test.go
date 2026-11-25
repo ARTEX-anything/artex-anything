@@ -82,7 +82,7 @@ func baseAnswers(o answersOpts) *Answers {
 		}
 	}
 	if o.withTune {
-		a.Tuning = TuningAnswers{Workers: 2, DebounceMs: 400, HeartbeatSeconds: 20}
+		a.Tuning = TuningAnswers{Workers: 2, DebounceMs: 400, HeartbeatSeconds: 600}
 	}
 	a.Variables = []VariableAnswer{
 		{Name: "DEPLOY_TOKEN", Secret: true, Required: true, Description: "deploy API token"},
@@ -259,7 +259,7 @@ func TestGeneratedPackYAMLShape(t *testing.T) {
 		if p.Guard.JudgePolicy != "policies/tool-judge.md" {
 			t.Errorf("judgePolicy: %q", p.Guard.JudgePolicy)
 		}
-		if p.Tuning.Workers != 2 || p.Tuning.DebounceMs != 400 || p.Tuning.HeartbeatSeconds != 20 {
+		if p.Tuning.Workers != 2 || p.Tuning.DebounceMs != 400 || p.Tuning.HeartbeatSeconds != 600 {
 			t.Errorf("tuning: %+v", p.Tuning)
 		}
 		if len(p.Variables) != 2 || !p.Variables[0].Secret || p.Variables[0].Default != "" {

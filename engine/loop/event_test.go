@@ -12,6 +12,7 @@ import (
 
 	"github.com/artex-anything/artex-anything/engine"
 	"github.com/artex-anything/artex-anything/engine/guard"
+	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/store/storetest"
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -337,5 +338,105 @@ func TestModeDefaultSessionsWithGuardRunsEndToEnd(t *testing.T) {
 	}
 	if res.IntentsDone != 1 {
 		t.Errorf("IntentsDone = %d, want 1", res.IntentsDone)
+	}
+}
+
+// TestToolUseAndResultEventsMatchRows: the loop journals every harness
+// tool_use / tool_result from a session — always as activity rows (they
+// feed the SSE backlog), and when the event sink is configured as Events
+// carrying the row ids in emission order.
+func TestToolUseAndResultEventsMatchRows(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "call a tool", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Planner session: one Bash call (guard nil → allowed → actually runs),
+	// then NOOP; the goalless check settles the run after the round.
+	prov := &scriptedProvider{turns: []scriptTurn{
+		{tools: []fakeToolUse{{name: "Bash", input: `{"command":"echo tool-event-check"}`}}},
+		{text: "NOOP"},
+	}}
+
+	collected := &eventCollector{}
+	cfg := runConfig(st, prov, task.ID, 3600)
+	cfg.Events = collected.add
+
+	if _, err := Run(ctx, cfg); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	// Ledger truth via TailActivity (the SSE replay path).
+	rows, err := st.TailActivity(ctx, task.ID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var useRow, resultRow *store.ActivityRow
+	for i := range rows {
+		switch rows[i].Kind {
+		case EventToolUse:
+			if useRow == nil {
+				useRow = &rows[i]
+			}
+		case EventToolResult:
+			if resultRow == nil {
+				resultRow = &rows[i]
+			}
+		}
+	}
+	if useRow == nil || resultRow == nil {
+		t.Fatalf("tool_use/tool_result activity rows missing (rows: %+v)", rows)
+	}
+	if useRow.Tool != "Bash" || useRow.Worker != "planner" {
+		t.Errorf("tool_use row = tool %q worker %q, want Bash/planner", useRow.Tool, useRow.Worker)
+	}
+	if !strings.Contains(useRow.Summary, "Bash") || !strings.Contains(useRow.Summary, "tool-event-check") {
+		t.Errorf("tool_use summary = %q, want tool name + input", useRow.Summary)
+	}
+	if useRow.Detail != `{"command":"echo tool-event-check"}` {
+		t.Errorf("tool_use detail = %q, want the full input", useRow.Detail)
+	}
+	if resultRow.ID <= useRow.ID {
+		t.Errorf("tool_result row id %d must follow tool_use row id %d", resultRow.ID, useRow.ID)
+	}
+	if resultRow.IsError {
+		t.Errorf("successful echo tool_result row marked IsError: %q", resultRow.Summary)
+	}
+	if !strings.Contains(resultRow.Summary, "tool-event-check") {
+		t.Errorf("tool_result summary = %q, want the command output", resultRow.Summary)
+	}
+
+	// Events: both arrived, ids match the rows, tool_use before tool_result.
+	order := map[string]int{}
+	for i, ev := range collected.snapshot() {
+		switch ev.Kind {
+		case EventToolUse:
+			if _, seen := order[EventToolUse]; !seen {
+				order[EventToolUse] = i
+				if ev.ID != useRow.ID {
+					t.Errorf("tool_use event id = %d, want row id %d", ev.ID, useRow.ID)
+				}
+			}
+		case EventToolResult:
+			if _, seen := order[EventToolResult]; !seen {
+				order[EventToolResult] = i
+				if ev.ID != resultRow.ID {
+					t.Errorf("tool_result event id = %d, want row id %d", ev.ID, resultRow.ID)
+				}
+			}
+		}
+	}
+	if _, ok := order[EventToolUse]; !ok {
+		t.Error("no tool_use event emitted")
+	}
+	if _, ok := order[EventToolResult]; !ok {
+		t.Error("no tool_result event emitted")
+	}
+	if order[EventToolUse] >= order[EventToolResult] {
+		t.Errorf("tool_use event (index %d) must precede tool_result event (index %d)",
+			order[EventToolUse], order[EventToolResult])
 	}
 }

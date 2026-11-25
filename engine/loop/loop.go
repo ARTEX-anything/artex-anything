@@ -240,6 +240,9 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	if cfg.AskPolicy == "" {
 		cfg.AskPolicy = AskDeny
 	}
+	if cfg.SettleGrace <= 0 {
+		cfg.SettleGrace = settleGrace
+	}
 	logf := cfg.Logf
 	if logf == nil {
 		logf = func(format string, args ...any) { fmt.Printf("[engine] "+format+"\n", args...) }

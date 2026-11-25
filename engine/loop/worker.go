@@ -71,6 +71,10 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 // runIntent executes and fully settles one already-claimed (state=running)
 // intent.
 func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) {
+	// Tag with this session's worker role BEFORE deriving the work context,
+	// so usage attribution rides every provider call the session makes (and
+	// concurrent workers cannot cross-tag each other's rows).
+	ctx = WithRole(ctx, name)
 	workCtx, workCancel := context.WithCancelCause(ctx)
 	defer workCancel(nil)
 
@@ -103,10 +107,7 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 
 	summary := nodeSummary(intent)
 	input := fmt.Sprintf("Intent #%d: %s\n\nExecute it fully, record facts as you go (record_fact with evidence), then stop.", intent.ID, summary)
-	// Tag this session's context with the worker role (usage attribution is
-	// per-session, so concurrent workers cannot cross-tag each other's rows)
-	// and journal its tool traffic against the owning intent.
-	ctx = WithRole(ctx, name)
+	// Journal the session's tool traffic against the owning intent.
 	term, rerr := runSession(workCtx, sess, input, (&toolTracer{s: s, ctx: ctx, worker: name, nodeID: intent.ID}).event)
 
 	// Task-level cancellation (goal met / shutdown / parent cancel): if the

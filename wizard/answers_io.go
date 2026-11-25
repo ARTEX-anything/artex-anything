@@ -198,8 +198,19 @@ func ValidateAnswers(a *Answers) []string {
 	}
 
 	// --- tuning --------------------------------------------------------------
+	// 0 = engine default (schema minimums apply only to explicitly set values;
+	// mirror pack.schema.json: debounceMs 100, heartbeatSeconds 60, workers 1).
 	if a.Tuning.Workers < 0 || a.Tuning.DebounceMs < 0 || a.Tuning.HeartbeatSeconds < 0 {
 		add("tuning", "workers/debounceMs/heartbeatSeconds must be non-negative")
+	}
+	if a.Tuning.Workers != 0 && a.Tuning.Workers < 1 {
+		add("tuning.workers", "must be >= 1 when set (0 = engine default)")
+	}
+	if a.Tuning.DebounceMs != 0 && a.Tuning.DebounceMs < 100 {
+		add("tuning.debounceMs", "must be >= 100 when set (0 = engine default)")
+	}
+	if a.Tuning.HeartbeatSeconds != 0 && a.Tuning.HeartbeatSeconds < 60 {
+		add("tuning.heartbeatSeconds", "must be >= 60 when set (0 = engine default)")
 	}
 
 	// --- variables -----------------------------------------------------------

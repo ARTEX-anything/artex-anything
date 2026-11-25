@@ -970,11 +970,10 @@ func TestNodeDetail(t *testing.T) {
 	st := newTestStore(t)
 	g := mustBuild(t, testPack(), st, Deps{})
 	planner := g.PlannerTools()
-	worker := g.WorkerTools()
 
 	goalID := idsFromResult(t, callTool(t, toolByName(t, planner, "set_goals"), `{"criteria":"a"}`))[0]
 	iid := idsFromResult(t, callTool(t, toolByName(t, planner, "add_intent"), `{"summary":"i"}`))[0]
-	worker = g.ForWorker(iid).WorkerTools()
+	worker := g.ForWorker(iid).WorkerTools()
 	factID := idsFromResult(t, callTool(t, toolByName(t, worker, "record_fact"),
 		`{"summary":"s","detail":"d","evidence":"e","confidence":"observed"}`))[0]
 

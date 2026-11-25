@@ -7,6 +7,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +16,9 @@ import (
 	"github.com/Autumn-27/norma/llm"
 
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/provers"
+	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/store/storetest"
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -618,4 +621,538 @@ func (p *judgeSpyProvider) lastJudgeRequest() (sys, user string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.sys, p.user
+}
+
+// --- A1 hardening regressions -------------------------------------------------
+//
+// logCapture collects Logf lines (the loop logs from every goroutine, so
+// the capture is mutexed).
+type logCapture struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logCapture) add(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logCapture) count(substr string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, line := range l.lines {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+func (l *logCapture) joined() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
+}
+
+// seedIntent pre-creates one open intent so a worker claims it without
+// waiting on a scripted planner round.
+func seedIntent(t *testing.T, ctx context.Context, st *storetest.Store, taskID int64, summary string) int64 {
+	t.Helper()
+	id, err := st.AddNode(ctx, taskID, "intent", map[string]any{"summary": summary}, 0, "open", "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// roleScriptedProvider routes by session role: planner-role calls consume
+// planner turns, worker-role calls consume worker turns. Test scenarios
+// that need both sessions scripted stay free of cross-role turn races.
+type roleScriptedProvider struct {
+	planner *scriptedProvider
+	worker  *scriptedProvider
+}
+
+func (p *roleScriptedProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if isWorkerCall(req) {
+		return p.worker.Stream(ctx, req)
+	}
+	return p.planner.Stream(ctx, req)
+}
+
+func (p *roleScriptedProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if isWorkerCall(req) {
+		return p.worker.Complete(ctx, req)
+	}
+	return p.planner.Complete(ctx, req)
+}
+
+// (h) waitTimeout leak regression: before the fix, every bounded wait that
+// timed out left a monitor goroutine blocked in wg.Wait() forever — with a
+// worker parked past the settle grace, two monitors (complete's and Run's
+// backstop) leaked per Run. The fix closes a done channel from the exiting
+// worker itself, so the bounded wait is a plain select with nothing of its
+// own to leak.
+//
+// 100 sequential runs, each with one worker parked past the settle grace
+// (the intrinsic stuck worker the engine cannot reclaim); the goroutine
+// count must grow by the parked workers only — NOT by another ~100 (or
+// ~200) monitor goroutines on top.
+func TestStuckWorkersDoNotAccumulateMonitorGoroutines(t *testing.T) {
+	const runs = 100
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Second)
+	defer cancel()
+
+	var (
+		mu     sync.Mutex
+		gates  []chan struct{}
+		parked int
+	)
+	// Release every parked worker at test end so its late settle is a
+	// harmless no-op against the swept intent (and nothing outlives the
+	// test binary).
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, g := range gates {
+			close(g)
+		}
+	}()
+
+	runtime.GC()
+	time.Sleep(250 * time.Millisecond) // let earlier tests' goroutines drain
+	baseline := runtime.NumGoroutine()
+
+	for i := 0; i < runs; i++ {
+		gate := make(chan struct{})
+		workerStarted := make(chan struct{}, 1)
+		prov := &gatedProvider{
+			inner: &scriptedProvider{turns: []scriptTurn{
+				{text: "NOOP"},         // planner seed round
+				{text: "intent work."}, // worker turn (reached only after release)
+			}},
+			gate:          gate,
+			workerStarted: workerStarted,
+		}
+		st := storetest.New()
+		task, err := st.CreateTask(ctx, "loop-test", "prove me", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		goalID, err := st.AddNode(ctx, task.ID, "goal",
+			map[string]any{"criteria": "prove me"}, 0, "open", "origin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		intentID := seedIntent(t, ctx, st, task.ID, "park the worker mid-intent")
+
+		hints := make(chan engine.HintEvent, 1)
+		cfg := runConfig(st, prov, task.ID, 1) // 1s heartbeat (never fires)
+		cfg.SettleGrace = 20 * time.Millisecond
+		cfg.Hints = hints
+		cfg.Logf = func(string, ...any) {} // quiet: 100 runs
+
+		type outcome struct {
+			res engine.EngineResult
+			err error
+		}
+		out := make(chan outcome, 1)
+		go func() {
+			res, rerr := Run(ctx, cfg)
+			out <- outcome{res, rerr}
+		}()
+
+		<-workerStarted
+		waitFor(t, 10*time.Second, func() bool {
+			in, ok := st.Node(intentID)
+			return ok && in.State == "running"
+		})
+		mu.Lock()
+		parked++
+		gates = append(gates, gate)
+		mu.Unlock()
+
+		// Trip the goal and hint the planner awake: the run settles
+		// goal_met, cancels the workers, waits the (20ms) grace, sweeps the
+		// parked intent, and returns while the worker stays parked.
+		if err := st.SetNodeState(ctx, task.ID, goalID, "met"); err != nil {
+			t.Fatal(err)
+		}
+		hints <- engine.HintEvent{Text: "settle now"}
+		got := <-out
+		if got.err != nil {
+			t.Fatalf("run %d: %v", i, got.err)
+		}
+		if got.res.Reason != engine.TerminalGoalMet {
+			t.Fatalf("run %d: reason = %q, want %q", i, got.res.Reason, engine.TerminalGoalMet)
+		}
+	}
+
+	if parked != runs {
+		t.Fatalf("only %d/%d runs parked a worker; the measurement is vacuous", parked, runs)
+	}
+	runtime.GC()
+	time.Sleep(250 * time.Millisecond)
+	delta := runtime.NumGoroutine() - baseline
+	// The intrinsic stuck workers are allowed (one per run); the leaking
+	// monitors are not (two per run with the old waitTimeout).
+	if delta > parked+25 {
+		t.Fatalf("goroutine delta = %d after %d runs with %d parked workers: monitors are leaking (want ~%d)",
+			delta, runs, parked, parked)
+	}
+}
+
+// (i) errCh silent-drop regression: the error channel has a fixed buffer of
+// 8 and the planner aborts on the first error it drains — every further
+// infrastructure failure used to vanish without a trace when the buffer was
+// full. Now every failure is logged where it occurs, and a drop is counted
+// and reported on the settle line.
+//
+// Mechanics: a worker prompt that fails to render makes every worker
+// session fail; the planner is parked inside its seed round so it cannot
+// drain errCh. With 30 intents, exactly 8 errors fill the buffer and 22 are
+// dropped — all 30 must be logged, and the settle line must report 22.
+func TestEveryInfraErrorIsLoggedAndCounted(t *testing.T) {
+	const intents = 30
+	const errChCap = 8
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	packDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(packDir, "worker.md"),
+		[]byte("Pack: {{.Pack.Name}} — {{.Pack.NoSuchField}}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := testPack()
+	for i := range p.Roles {
+		if p.Roles[i].Kind == "worker" {
+			p.Roles[i].Prompt = "worker.md"
+		}
+	}
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "storm the error channel", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < intents; i++ {
+		seedIntent(t, ctx, st, task.ID, fmt.Sprintf("intent %d", i))
+	}
+
+	// Park the planner inside its seed round (every planner-role call
+	// blocks on the gate) so it cannot drain errCh during the storm.
+	gate := make(chan struct{})
+	plannerParked := make(chan struct{}, 1)
+	prov := &plannerGateProvider{
+		inner:  &scriptedProvider{turns: []scriptTurn{{text: "NOOP"}}},
+		gate:   gate,
+		parked: plannerParked,
+	}
+
+	logs := &logCapture{}
+	cfg := runConfig(st, prov, task.ID, 3600)
+	cfg.Pack = p
+	cfg.PackDir = packDir
+	cfg.Tuning = pack.TuningSpec{Workers: 4, HeartbeatSeconds: 3600}
+	cfg.Logf = logs.add
+
+	out := make(chan error, 1)
+	go func() {
+		_, rerr := Run(ctx, cfg)
+		out <- rerr
+	}()
+
+	<-plannerParked
+	waitFor(t, 30*time.Second, func() bool {
+		n := 0
+		for _, a := range st.Activity() {
+			if a.Kind == "result" {
+				n++
+			}
+		}
+		return n == intents
+	})
+	// Release the planner: its round ends, nothing is open or active, and
+	// the run settles goalless — reporting the dropped count.
+	close(gate)
+	if err := <-out; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if got := logs.count("infrastructure failure"); got != intents {
+		t.Errorf("logged infrastructure failures = %d, want %d (every failure, delivered or dropped)", got, intents)
+	}
+	wantDropped := intents - errChCap
+	if got := logs.count("error channel full"); got != wantDropped {
+		t.Errorf("logged drops = %d, want %d", got, wantDropped)
+	}
+	if !strings.Contains(logs.joined(), fmt.Sprintf("infra_errors_dropped=%d", wantDropped)) {
+		t.Errorf("settle line does not report infra_errors_dropped=%d\nlog:\n%s", wantDropped, logs.joined())
+	}
+}
+
+// plannerGateProvider parks every PLANNER-role LLM call on gate (the
+// planner prompt never carries the worker marker) while the test drives the
+// store underneath.
+type plannerGateProvider struct {
+	inner  *scriptedProvider
+	gate   chan struct{}
+	parked chan struct{} // signaled once, on the first parked call
+	once   sync.Once
+}
+
+func (p *plannerGateProvider) park() {
+	p.once.Do(func() { close(p.parked) })
+	<-p.gate
+}
+
+func (p *plannerGateProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if !isWorkerCall(req) {
+		p.park()
+	}
+	return p.inner.Stream(ctx, req)
+}
+
+func (p *plannerGateProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if !isWorkerCall(req) {
+		p.park()
+	}
+	return p.inner.Complete(ctx, req)
+}
+
+// guardConfig installs the shared scripted provider into cfg: a
+// pre-created intent whose worker session calls Bash once, then stops.
+func guardConfig(cfg Config) Config {
+	cfg.Provider = &roleScriptedProvider{
+		planner: &scriptedProvider{turns: []scriptTurn{
+			{text: "NOOP"}, // seed round (intent already open and being worked)
+			{text: "NOOP"}, // edge wake after the worker settles
+		}},
+		worker: &scriptedProvider{turns: []scriptTurn{
+			{tools: []fakeToolUse{{name: "Bash", input: `{"command":"echo guard-scenario"}`}}},
+			{text: "done."},
+		}},
+	}
+	return cfg
+}
+
+// guardResultRow finds the worker's Bash tool_result activity row (there is
+// exactly one Bash call per scenario).
+func guardResultRow(t *testing.T, ctx context.Context, st *storetest.Store, taskID int64) store.ActivityRow {
+	t.Helper()
+	rows, err := st.TailActivity(ctx, taskID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Kind == EventToolResult && r.Tool == "Bash" {
+			return r
+		}
+	}
+	t.Fatalf("no Bash tool_result activity row; rows:\n%+v", rows)
+	return store.ActivityRow{}
+}
+
+// (j) Guard deny: a deny rule on Bash makes the tool call fail with the
+// rule's reason, and the block is journalled on the owning intent (the
+// tool_result activity row) — the honesty fix for checklists that
+// advertise guards that don't enforce.
+func TestGuardDenyBlocksBashAndRecordsOnIntent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	eval, err := guard.New(pack.GuardSpec{Rules: []pack.GuardRule{
+		{Action: guard.ActionDeny, Match: pack.GuardRuleMatch{Tool: "Bash"}, Reason: "shell is off limits"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "run a denied command", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID := seedIntent(t, ctx, st, task.ID, "call bash")
+
+	cfg := guardConfig(runConfig(st, nil, task.ID, 3600))
+	cfg.Guard = eval
+
+	if _, err := Run(ctx, cfg); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	row := guardResultRow(t, ctx, st, task.ID)
+	if !strings.Contains(row.Summary, "denied by guard: shell is off limits") {
+		t.Errorf("denied tool_result summary = %q, want the rule's reason", row.Summary)
+	}
+	if row.NodeID != intentID {
+		t.Errorf("denied tool_result row node = %d, want the intent %d", row.NodeID, intentID)
+	}
+	// The tool_use side of the blocked call is on the intent too.
+	for _, a := range st.Activity() {
+		if a.Kind == EventToolUse && a.Tool == "Bash" && a.NodeID == intentID {
+			return
+		}
+	}
+	t.Error("no tool_use activity row for the blocked Bash call on the intent")
+}
+
+// (k) Guard ask + AskDeny (the headless default): ask rules deny.
+func TestGuardAskDeniedHeadless(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	eval, err := guard.New(pack.GuardSpec{Rules: []pack.GuardRule{
+		{Action: guard.ActionAsk, Match: pack.GuardRuleMatch{Tool: "Bash"}, Reason: "needs a human"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "run an ask command", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID := seedIntent(t, ctx, st, task.ID, "call bash")
+
+	cfg := guardConfig(runConfig(st, nil, task.ID, 3600)) // AskPolicy unset → Run defaults AskDeny
+	cfg.Guard = eval
+
+	if _, err := Run(ctx, cfg); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	row := guardResultRow(t, ctx, st, task.ID)
+	if !strings.Contains(row.Summary, "blocked by guard policy (ask, headless)") {
+		t.Errorf("headless ask denial = %q, want the headless denial message", row.Summary)
+	}
+	if row.NodeID != intentID {
+		t.Errorf("denial row node = %d, want intent %d", row.NodeID, intentID)
+	}
+}
+
+// (l) Guard ask + AskQueue with StoreApprovalSink: the call blocks, the
+// pending approval is visible to the UI surface (PendingApprovals), and an
+// approval lets the call proceed.
+func TestGuardAskQueueApprovalProceeds(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	eval, err := guard.New(pack.GuardSpec{Rules: []pack.GuardRule{
+		{Action: guard.ActionAsk, Match: pack.GuardRuleMatch{Tool: "Bash"},
+			Reason: "needs a human", TimeoutSeconds: 30},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "run an approved command", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID := seedIntent(t, ctx, st, task.ID, "call bash")
+
+	cfg := guardConfig(runConfig(st, nil, task.ID, 3600))
+	cfg.Guard = eval
+	cfg.AskPolicy = AskQueue
+	cfg.Approvals = StoreApprovalSink{Store: st}
+
+	out := make(chan error, 1)
+	go func() {
+		_, rerr := Run(ctx, cfg)
+		out <- rerr
+	}()
+
+	// The call must BLOCK on the queued approval.
+	var approvalID int64
+	waitFor(t, 10*time.Second, func() bool {
+		pend, err := st.PendingApprovals(ctx, task.ID)
+		if err != nil || len(pend) == 0 {
+			return false
+		}
+		approvalID = pend[0].ID
+		return true
+	})
+	select {
+	case err := <-out:
+		t.Fatalf("Run returned while the approval was still pending: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	if err := st.DecideApproval(ctx, approvalID, true, "operator approved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-out; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	got, err := st.ApprovalResult(ctx, task.ID, approvalID)
+	if err != nil || got.Status != "approved" {
+		t.Errorf("approval status = %q (err %v), want approved", got.Status, err)
+	}
+	if pend, err := st.PendingApprovals(ctx, task.ID); err != nil || len(pend) != 0 {
+		t.Errorf("PendingApprovals after decide = %d (err %v), want 0", len(pend), err)
+	}
+	row := guardResultRow(t, ctx, st, task.ID)
+	if strings.Contains(row.Summary, "denied by guard") || strings.Contains(row.Summary, "blocked by guard") {
+		t.Errorf("approved Bash call still denied: %q", row.Summary)
+	}
+	if !strings.Contains(row.Summary, "guard-scenario") {
+		t.Errorf("approved Bash call result = %q, want the echo output", row.Summary)
+	}
+	if row.NodeID != intentID {
+		t.Errorf("tool_result row node = %d, want intent %d", row.NodeID, intentID)
+	}
+}
+
+// (m) Guard ask + AskQueue, decision never comes: when the rule's
+// TimeoutSeconds elapses the call is denied and the run proceeds.
+func TestGuardAskQueueTimeoutDenies(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	eval, err := guard.New(pack.GuardSpec{Rules: []pack.GuardRule{
+		{Action: guard.ActionAsk, Match: pack.GuardRuleMatch{Tool: "Bash"},
+			Reason: "needs a human", TimeoutSeconds: 1},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st := storetest.New()
+	task, err := st.CreateTask(ctx, "loop-test", "run an undecided command", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intentID := seedIntent(t, ctx, st, task.ID, "call bash")
+
+	cfg := guardConfig(runConfig(st, nil, task.ID, 3600))
+	cfg.Guard = eval
+	cfg.AskPolicy = AskQueue
+	cfg.Approvals = StoreApprovalSink{Store: st}
+
+	res, err := Run(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Reason != engine.TerminalStopped {
+		t.Errorf("reason = %q, want %q (denial must not fail the run)", res.Reason, engine.TerminalStopped)
+	}
+
+	row := guardResultRow(t, ctx, st, task.ID)
+	if !strings.Contains(row.Summary, "ask not approved") || !strings.Contains(row.Summary, "timed out") {
+		t.Errorf("timed-out ask denial = %q, want 'ask not approved ... timed out'", row.Summary)
+	}
+	if row.NodeID != intentID {
+		t.Errorf("denial row node = %d, want intent %d", row.NodeID, intentID)
+	}
+	// The approval row stays pending (undecided) — it outlives the run.
+	if pend, err := st.PendingApprovals(ctx, task.ID); err != nil || len(pend) != 1 {
+		t.Errorf("PendingApprovals after timeout = %d (err %v), want 1", len(pend), err)
+	}
 }

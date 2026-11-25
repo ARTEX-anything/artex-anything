@@ -728,6 +728,11 @@ func (s *Store) SearchActivity(_ context.Context, taskID int64, q string, exclud
 		if a.NodeID == excludeNodeID {
 			continue
 		}
+		// Mirror the sqlite contract: usage/thinking ledger rows are not
+		// search results (they are queryable via TailActivity/UsageTotals).
+		if a.Kind == "thinking" || a.Kind == "usage" {
+			continue
+		}
 		if q != "" && !strings.Contains(a.Summary, q) && !strings.Contains(a.Detail, q) {
 			continue
 		}
