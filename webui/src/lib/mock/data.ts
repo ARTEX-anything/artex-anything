@@ -3,7 +3,7 @@
 // pages without the Go server. Written for this project (not copied from
 // ARTEX); ARTEX's mock suite was order-of-magnitude larger than this needs.
 
-import type { Approval, Event, GraphData, Health, PackInfo, Task, UsageTotals, Version } from "@/lib/types";
+import type { Approval, Event, GraphData, Health, Job, PackInfo, Task, UsageTotals, Version } from "@/lib/types";
 
 export const health: Health = { ok: true, version: "0.1.0-mock" };
 export const version: Version = {
@@ -285,7 +285,7 @@ export const usage41: UsageTotals = {
 };
 
 export const globalUsage = {
-  tasks: { "40": usage41, "41": usage41 },
+  tasks: { "40": usage41, "41": usage41 } as Record<string, UsageTotals>,
   total: {
     input_tokens: usage41.input_tokens * 2,
     output_tokens: usage41.output_tokens * 2,
@@ -299,3 +299,555 @@ export const overview41 = {
   windows: { facts: { total: 24, recent: 6 }, findings: { total: 4, recent: 1 } },
   metrics: { coverage: 0.62, intents_open: 2 },
 };
+
+// ── Stage C3 mock story: a bugfix task (#43) progressing to goal_met ──────────
+// Adds a completed bugfix task with a full transcript (every CP3 event kind
+// incl. tool_use/tool_result/usage/approval/error/sweep/hint), its own graph,
+// entities and usage, a second pending approval, a job lifecycle store and a
+// chat tail so the chat page round-trips against the mock. Additive to the
+// fixtures above (older fixture shapes untouched).
+
+export const tasks2: Task[] = [
+  {
+    id: 43,
+    pack: "bugfix",
+    goal: "Fix the flaky shard runner timeout in the CI test job",
+    description: "Reproduce the flake, patch the runner, confirm the fix under repeated runs.",
+    status: "done",
+    created_at: "2026-11-26T09:05:00Z",
+    running: false,
+    result: {
+      reason: "goal_met",
+      goals_met: 2,
+      goals_total: 2,
+      intents_done: 4,
+      intents_failed: 0,
+      facts: 9,
+      findings: 2,
+      duration_ms: 964000,
+    },
+  },
+];
+
+// The bugfix story, told as a transcript: survey → reproduce → patch (approval
+// gate) → verify → result (goal_met). Covers every reserved CP3 event kind.
+export const activity43: Event[] = [
+  {
+    id: 1000,
+    task_id: 43,
+    worker: "planner",
+    kind: "round",
+    summary: "Round 1 — reproduce the flake",
+    ts: "2026-11-26T09:05:04Z",
+  },
+  {
+    id: 1001,
+    task_id: 43,
+    node_id: "b-i1",
+    worker: "work-1",
+    kind: "intent",
+    summary: "Read the shard runner and its retry logic",
+    ts: "2026-11-26T09:05:05Z",
+  },
+  {
+    id: 1002,
+    task_id: 43,
+    node_id: "b-i1",
+    worker: "work-1",
+    kind: "tool_use",
+    tool: "read",
+    summary: 'read("internal/ci/shard_runner.go")',
+    ts: "2026-11-26T09:05:06Z",
+  },
+  {
+    id: 1003,
+    task_id: 43,
+    node_id: "b-i1",
+    kind: "tool_result",
+    worker: "work-1",
+    tool: "read",
+    summary: "212 lines — per-shard timeout fixed at 30s, no per-attempt budget",
+    detail:
+      "func runShard(shard int) error {\n  ctx, cancel := context.WithTimeout(ctx, 30*time.Second)\n  defer cancel()\n  // BUG: one timeout covers ALL attempts; a single slow shard\n  // burns the whole budget and every retry inherits 0s.\n  ...",
+    ts: "2026-11-26T09:05:07Z",
+  },
+  {
+    id: 1004,
+    task_id: 43,
+    node_id: "b-i1",
+    worker: "work-1",
+    kind: "hint",
+    summary: "Timeout is allocated once per shard, not per attempt",
+    ts: "2026-11-26T09:05:08Z",
+  },
+  {
+    id: 1005,
+    task_id: 43,
+    node_id: "b-i2",
+    worker: "work-2",
+    kind: "intent",
+    summary: "Reproduce: run the flaky shard 20x and record failures",
+    ts: "2026-11-26T09:05:10Z",
+  },
+  {
+    id: 1006,
+    task_id: 43,
+    node_id: "b-i2",
+    worker: "work-2",
+    kind: "tool_use",
+    tool: "bash",
+    summary: "go test ./internal/ci -run TestShardRunner -count=20",
+    ts: "2026-11-26T09:05:11Z",
+  },
+  {
+    id: 1007,
+    task_id: 43,
+    node_id: "b-i2",
+    worker: "work-2",
+    kind: "tool_result",
+    tool: "bash",
+    summary: "17/20 pass, 3 timeouts — flake reproduced (15% failure rate)",
+    ts: "2026-11-26T09:05:22Z",
+  },
+  {
+    id: 1008,
+    task_id: 43,
+    node_id: "b-i2",
+    worker: "work-2",
+    kind: "hint",
+    summary: "Finding b-fd1 written: shard timeout budget shared across attempts",
+    ts: "2026-11-26T09:05:23Z",
+  },
+  {
+    id: 1009,
+    task_id: 43,
+    worker: "engine",
+    kind: "usage",
+    summary: "input 8,210 · output 1,204 · cache read 3,300",
+    ts: "2026-11-26T09:05:24Z",
+  },
+  {
+    id: 1010,
+    task_id: 43,
+    node_id: "b-i3",
+    worker: "work-1",
+    kind: "intent",
+    summary: "Patch the runner: per-attempt timeout + bounded retries",
+    ts: "2026-11-26T09:05:30Z",
+  },
+  {
+    id: 1011,
+    task_id: 43,
+    node_id: "b-i3",
+    worker: "work-1",
+    kind: "approval",
+    tool: "write",
+    summary: "Tool write requests approval (#7) — internal/ci/shard_runner.go",
+    ts: "2026-11-26T09:05:31Z",
+  },
+  {
+    id: 1012,
+    task_id: 43,
+    node_id: "b-i3",
+    worker: "work-1",
+    kind: "tool_use",
+    tool: "write",
+    summary: 'write("internal/ci/shard_runner.go") +18 -6',
+    ts: "2026-11-26T09:05:40Z",
+  },
+  {
+    id: 1013,
+    task_id: 43,
+    node_id: "b-i3",
+    worker: "work-1",
+    kind: "tool_result",
+    tool: "write",
+    summary: "written — ctx timeout moved inside the attempt loop, retries capped at 3",
+    ts: "2026-11-26T09:05:41Z",
+  },
+  {
+    id: 1014,
+    task_id: 43,
+    node_id: "b-i4",
+    worker: "work-2",
+    kind: "intent",
+    summary: "Verify: 40 clean runs after the patch",
+    ts: "2026-11-26T09:05:50Z",
+  },
+  {
+    id: 1015,
+    task_id: 43,
+    node_id: "b-i4",
+    worker: "work-2",
+    kind: "tool_use",
+    tool: "bash",
+    summary: "go test ./internal/ci -run TestShardRunner -count=40",
+    ts: "2026-11-26T09:05:51Z",
+  },
+  {
+    id: 1016,
+    task_id: 43,
+    node_id: "b-i4",
+    worker: "work-2",
+    kind: "tool_result",
+    tool: "bash",
+    summary: "40/40 pass in 61s",
+    ts: "2026-11-26T09:06:20Z",
+  },
+  {
+    id: 1017,
+    task_id: 43,
+    worker: "engine",
+    kind: "sweep",
+    summary: "sweep: 2 stale facts folded into digest b-d1",
+    ts: "2026-11-26T09:06:21Z",
+  },
+  {
+    id: 1018,
+    task_id: 43,
+    worker: "work-3",
+    kind: "error",
+    is_error: true,
+    summary: "work-3 session failed: provider timeout after 30s",
+    detail: "provider timeout after 30s: context deadline exceeded\n(work-3, session b-i4 side-check, attempt 2/2)",
+    ts: "2026-11-26T09:06:22Z",
+  },
+  {
+    id: 1019,
+    task_id: 43,
+    worker: "engine",
+    kind: "usage",
+    summary: "input 14,502 · output 2,388 · cache read 6,110",
+    ts: "2026-11-26T09:06:23Z",
+  },
+  {
+    id: 1020,
+    task_id: 43,
+    worker: "work-1",
+    kind: "result",
+    summary:
+      "Shard runner timeouts were allocated once per shard and inherited by every retry; moved the context deadline inside the attempt loop with retries capped at 3. Flake reproduced at 15% before the patch, 40/40 clean runs after. Goal met.",
+    detail:
+      "Shard runner timeouts were allocated once per shard and inherited by every retry; moved the context deadline inside the attempt loop with retries capped at 3.\n\n- reproduced: 17/20 pass (3 timeouts)\n- patched internal/ci/shard_runner.go (+18 -6)\n- verified: 40/40 pass\n\nGoals 2/2 met.",
+    ts: "2026-11-26T09:06:30Z",
+  },
+];
+
+export const details43: Record<number, string> = {
+  1003: 'read("internal/ci/shard_runner.go")\n\nfunc runShard(shard int) error {\n  ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // BUG: shared across attempts\n  defer cancel()\n  ...',
+  1007: "--- FAIL: TestShardRunner (30.00s)\n  shard_test.go:88: shard 3 exceeded budget\n3 runs failed of 20",
+  1016: "ok  \tinternal/ci\t61.24s\n40/40 pass",
+};
+
+// Task 43's graph: goal → intents → facts/findings, with a digest fold.
+export const graph43: GraphData = {
+  nodes: [
+    {
+      id: "b-g1",
+      kind: "goal",
+      state: "met",
+      priority: 9,
+      payload: { text: "Fix the flaky shard runner timeout in the CI test job" },
+      created_at: "2026-11-26T09:05:04Z",
+      updated_at: "2026-11-26T09:06:30Z",
+    },
+    {
+      id: "b-i1",
+      kind: "intent",
+      state: "done",
+      priority: 8,
+      payload: { summary: "Read the shard runner and its retry logic" },
+      created_at: "2026-11-26T09:05:05Z",
+      updated_at: "2026-11-26T09:05:08Z",
+    },
+    {
+      id: "b-i2",
+      kind: "intent",
+      state: "done",
+      priority: 7,
+      payload: { summary: "Reproduce: run the flaky shard 20x and record failures" },
+      created_at: "2026-11-26T09:05:10Z",
+      updated_at: "2026-11-26T09:05:23Z",
+    },
+    {
+      id: "b-i3",
+      kind: "intent",
+      state: "done",
+      priority: 8,
+      payload: { summary: "Patch the runner: per-attempt timeout + bounded retries" },
+      created_at: "2026-11-26T09:05:30Z",
+      updated_at: "2026-11-26T09:05:41Z",
+    },
+    {
+      id: "b-i4",
+      kind: "intent",
+      state: "done",
+      priority: 7,
+      payload: { summary: "Verify: 40 clean runs after the patch" },
+      created_at: "2026-11-26T09:05:50Z",
+      updated_at: "2026-11-26T09:06:20Z",
+    },
+    {
+      id: "b-f1",
+      kind: "fact",
+      state: "active",
+      priority: 0,
+      payload: { summary: "Shard timeout is allocated once per shard, not per attempt" },
+      created_at: "2026-11-26T09:05:08Z",
+      updated_at: "2026-11-26T09:05:08Z",
+    },
+    {
+      id: "b-f2",
+      kind: "fact",
+      state: "active",
+      priority: 0,
+      payload: { summary: "Post-patch: 40/40 clean runs of the flaky shard" },
+      created_at: "2026-11-26T09:06:20Z",
+      updated_at: "2026-11-26T09:06:20Z",
+    },
+    {
+      id: "b-fd1",
+      kind: "finding",
+      state: "confirmed",
+      priority: 6,
+      payload: {
+        title: "Shard timeout budget shared across retry attempts",
+        severity: "high",
+        summary: "One context deadline covers every retry; a single slow shard starves all attempts.",
+        evidence: "17/20 runs time out; deadline inherits 0s remaining on attempt 2+",
+        file: "internal/ci/shard_runner.go",
+      },
+      created_at: "2026-11-26T09:05:23Z",
+      updated_at: "2026-11-26T09:05:41Z",
+    },
+    {
+      id: "b-fd2",
+      kind: "finding",
+      state: "resolved",
+      priority: 4,
+      payload: {
+        title: "Retry cap absent on shard attempts",
+        severity: "medium",
+        summary: "Retries were unbounded; now capped at 3 per attempt.",
+        file: "internal/ci/shard_runner.go",
+      },
+      created_at: "2026-11-26T09:05:41Z",
+      updated_at: "2026-11-26T09:06:20Z",
+    },
+    {
+      id: "b-h1",
+      kind: "hint",
+      state: "open",
+      priority: 3,
+      payload: { text: "Consider a per-shard jitter to avoid thundering restarts" },
+      created_at: "2026-11-26T09:05:09Z",
+      updated_at: "2026-11-26T09:05:09Z",
+    },
+    {
+      id: "b-d1",
+      kind: "digest",
+      state: "active",
+      priority: 0,
+      payload: {
+        body: "Reproduction round folded: flake confirmed as a shared timeout budget (15% failure rate).",
+        member_ids: { facts: ["b-f1"], intents: ["b-i2"] },
+      },
+      created_at: "2026-11-26T09:05:24Z",
+      updated_at: "2026-11-26T09:05:24Z",
+    },
+  ],
+  edges: [
+    { from: "b-g1", rel: "spawns", to: "b-i1" },
+    { from: "b-g1", rel: "spawns", to: "b-i2" },
+    { from: "b-g1", rel: "spawns", to: "b-i3" },
+    { from: "b-g1", rel: "spawns", to: "b-i4" },
+    { from: "b-i1", rel: "yields", to: "b-f1" },
+    { from: "b-i2", rel: "yields", to: "b-fd1" },
+    { from: "b-i2", rel: "derived_from", to: "b-i1" },
+    { from: "b-fd1", rel: "proves", to: "b-f1" },
+    { from: "b-i3", rel: "derived_from", to: "b-fd1" },
+    { from: "b-i3", rel: "yields", to: "b-fd2" },
+    { from: "b-i4", rel: "yields", to: "b-f2" },
+    { from: "b-f2", rel: "proves", to: "b-fd2" },
+    { from: "b-d1", rel: "covers", to: "b-f1" },
+    { from: "b-d1", rel: "covers", to: "b-i2" },
+    { from: "b-h1", rel: "covers", to: "b-i4" },
+  ],
+};
+
+export const entities43 = {
+  entities: [
+    {
+      id: "file:internal/ci/shard_runner.go",
+      type: "file",
+      payload: { path: "internal/ci/shard_runner.go", lines: 224, changed: true },
+    },
+    {
+      id: "func:runShard",
+      type: "function",
+      payload: { name: "runShard", file: "internal/ci/shard_runner.go", signature: "func runShard(shard int) error" },
+    },
+    {
+      id: "func:TestShardRunner",
+      type: "function",
+      payload: { name: "TestShardRunner", file: "internal/ci/shard_runner_test.go", coverage: 0.87 },
+    },
+    {
+      id: "module:internal/ci",
+      type: "module",
+      payload: { name: "internal/ci", files: 6, go_mod: "github.com/Autumn-27/artex-anything" },
+    },
+    { id: "job:ci-test", type: "ci_job", payload: { name: "test", runs_on: "ubuntu-latest", timeout_minutes: 20 } },
+  ],
+};
+
+export const usage43: UsageTotals = {
+  input_tokens: 14502,
+  output_tokens: 2388,
+  cache_read_tokens: 6110,
+  by_worker: { planner: 1840, "work-1": 6210, "work-2": 4992, "work-3": 1460, engine: 0 },
+  by_model: { "mock-model": 16890 },
+};
+
+export const overview43 = {
+  windows: { facts: { total: 9, recent: 2 }, findings: { total: 2, recent: 0 }, intents: { total: 4, recent: 0 } },
+  metrics: { coverage: 0.91, intents_open: 0, goals_met: 2, goals_total: 2 },
+};
+
+// A second pending approval (running task 41) so the queue page has two rows.
+export const approvals2: Approval[] = [
+  {
+    id: 8,
+    task_id: 41,
+    tool: "bash",
+    input: { command: "go test ./... -count=1", cwd: "/workspace", timeout_secs: 600 },
+    status: "pending",
+    created_at: "2026-11-26T07:20:00Z",
+    timeout_at: "2026-11-26T07:50:00Z",
+  },
+];
+
+// ── job lifecycle (wizard / interview / verify) ──────────────────────────────
+// Jobs advance running → done over ~6s so the 2s poll shows progress. The log
+// tail grows one line per poll tick; wizard/interview results carry the
+// generated pack path so the UI can offer "refresh packs".
+
+interface MockJobState {
+  kind: string;
+  startedAt: number;
+  lines: string[];
+  result: unknown;
+  error?: string;
+}
+
+export const jobs = new Map<string, MockJobState>();
+
+let jobSeq = 0;
+
+export function jobCreate(kind: string): { id: string; kind: string; status: string } {
+  jobSeq += 1;
+  const id = `job-${jobSeq}`;
+  const script: Record<string, string[]> = {
+    wizard: [
+      "parsing answers YAML…",
+      "survey schema validated (14 fields)",
+      "generating pack skeleton…",
+      "writing pack.yaml, tools, provers",
+      "packfest validation…",
+      "pack generated",
+    ],
+    interview: [
+      "interviewing over the description (LLM surveyor)…",
+      "llm: drafting survey…",
+      "llm: 12 questions settled",
+      "falling through to wizard…",
+      "parsing answers YAML…",
+      "pack generated",
+    ],
+    verify: ["structural scan (L0)…", "structure ok", "provers build (L1)…", "provers ok", "verify complete"],
+  };
+  const results: Record<string, unknown> = {
+    wizard: { pack: "generated-flake-hunter", dir: "packs/generated-flake-hunter", problems: [] },
+    interview: { pack: "generated-surveyor-pack", dir: "packs/generated-surveyor-pack", problems: [] },
+    verify: { pack: "research", level: 1, pass: true, level_reached: 1, problems: [] },
+  };
+  jobs.set(id, {
+    kind,
+    startedAt: Date.now(),
+    lines: script[kind] ?? ["…"],
+    result: results[kind] ?? null,
+  });
+  return { id, kind, status: "running" };
+}
+
+// jobGet derives the live status/log from the elapsed time (900ms per line).
+const JOB_MS_PER_LINE = 900;
+
+export function jobGet(id: string): Job | null {
+  const state = jobs.get(id);
+  if (!state) return null;
+  const shown = Math.min(state.lines.length, Math.max(1, Math.floor((Date.now() - state.startedAt) / JOB_MS_PER_LINE)));
+  const doneAll = shown >= state.lines.length;
+  return {
+    id,
+    kind: state.kind as Job["kind"],
+    status: doneAll ? "done" : "running",
+    log: state.lines.slice(0, shown).map((line, i) => {
+      const t = new Date(state.startedAt + i * JOB_MS_PER_LINE);
+      const p = (n: number) => String(n).padStart(2, "0");
+      return `${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())} ${line}`;
+    }),
+    result: doneAll ? state.result : undefined,
+    error: state.error,
+  };
+}
+
+// ── chat tail ────────────────────────────────────────────────────────────────
+// POST /chat appends rows here (worker "main"); mockStreamSubscribe polls and
+// emits them so the chat page round-trips against the mock exactly like it
+// does against the real SSE stream.
+export const chatTails: Event[] = [];
+let chatSeq = 2000;
+
+export function chatEventID(): number {
+  chatSeq += 1;
+  return chatSeq;
+}
+
+// activityFor merges a task's scripted backlog with any live chat rows for it.
+export function activityFor(taskID: number): Event[] {
+  let base: Event[];
+  if (taskID === 43) {
+    base = activity43;
+  } else if (taskID === 41) {
+    base = activity41;
+  } else {
+    base = activity41.map((e) => ({ ...e, task_id: taskID }));
+  }
+  const tail = chatTails.filter((e) => e.task_id === taskID);
+  return tail.length ? [...base, ...tail] : base;
+}
+
+// graphFor / entitiesFor / overviewFor / usageFor: per-task fixture lookup
+// with the task-41 fixtures as the fallback (matches the pre-C3 handler).
+export function graphFor(taskID: number): GraphData {
+  return taskID === 43 ? graph43 : graph41;
+}
+
+export function entitiesFor(taskID: number): { entities: Array<{ id: string; type: string; payload: unknown }> } {
+  return taskID === 43 ? entities43 : { entities: [] };
+}
+
+// Fold task 43 into the global ledger (declared above before usage43 existed).
+globalUsage.tasks["43"] = usage43;
+globalUsage.total.input_tokens += usage43.input_tokens;
+globalUsage.total.output_tokens += usage43.output_tokens;
+globalUsage.total.cache_read_tokens += usage43.cache_read_tokens;
+
+export function overviewFor(taskID: number): Record<string, unknown> {
+  return taskID === 43 ? overview43 : overview41;
+}
+
+export function usageFor(taskID: number): UsageTotals {
+  return taskID === 43 ? usage43 : usage41;
+}

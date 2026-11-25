@@ -54,7 +54,7 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   if (method === "POST" && path === "/tasks") {
     const input = parseBody(body);
     const task = {
-      id: 43,
+      id: 99,
       pack: String(input.pack ?? ""),
       goal: String(input.goal ?? ""),
       description: String(input.description ?? ""),
@@ -68,7 +68,7 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   if (method === "GET" && path === "/tasks") {
     const status = query.get("status");
     const limit = Number(query.get("limit") ?? 0);
-    let list = [...D.tasks];
+    let list = [...D.tasks2, ...D.tasks];
     if (status) list = list.filter((t) => t.status === status);
     if (limit > 0) list = list.slice(0, limit);
     return { tasks: list } as T;
@@ -97,19 +97,21 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   }
 
   // ---- graph / data ----
-  if (method === "GET" && path === `/tasks/${seg[1]}/graph`) return D.graph41 as T;
-  if (method === "GET" && seg[2] === "nodes" && seg.length === 4) {
-    const node = D.graph41.nodes.find((n) => n.id === seg[3]);
+  if (method === "GET" && seg[0] === "tasks" && seg[2] === "graph" && seg.length === 3) {
+    return D.graphFor(Number(seg[1])) as T;
+  }
+  if (method === "GET" && seg[0] === "tasks" && seg[2] === "nodes" && seg.length === 4) {
+    const node = D.graphFor(Number(seg[1])).nodes.find((n) => n.id === seg[3]);
     if (!node) notFound(path);
     return node as T;
   }
-  if (method === "GET" && path === `/tasks/${seg[1]}/entities`) return { entities: [] } as T;
-  if (method === "GET" && path === `/tasks/${seg[1]}/overview`) return D.overview41 as T;
+  if (method === "GET" && path === `/tasks/${seg[1]}/entities`) return D.entitiesFor(Number(seg[1])) as T;
+  if (method === "GET" && path === `/tasks/${seg[1]}/overview`) return D.overviewFor(Number(seg[1])) as T;
 
   // ---- activity ----
   if (method === "GET" && seg[0] === "tasks" && seg[2] === "activity" && seg.length === 3) {
     const id = Number(seg[1]);
-    const source = id === 41 ? D.activity41 : D.activity41.map((e) => ({ ...e, task_id: id }));
+    const source = D.activityFor(id);
     const after = Number(query.get("after") ?? 0);
     const kind = query.get("kind");
     const worker = query.get("worker");
@@ -130,16 +132,18 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   }
 
   // ---- usage ----
-  if (method === "GET" && seg[2] === "usage") return D.usage41 as T;
+  if (method === "GET" && seg[0] === "tasks" && seg[2] === "usage" && seg.length === 3) {
+    return D.usageFor(Number(seg[1])) as T;
+  }
   if (method === "GET" && path === "/usage") return D.globalUsage as T;
 
   // ---- approvals ----
   if (method === "GET" && path === "/approvals/pending") {
-    return { approvals: D.approvals.filter((a) => a.status === "pending") } as T;
+    return { approvals: [...D.approvals, ...D.approvals2].filter((a) => a.status === "pending") } as T;
   }
   if (method === "POST" && seg[0] === "approvals" && seg[2] === "decide") {
     const id = Number(seg[1]);
-    const approval = D.approvals.find((a) => a.id === id);
+    const approval = [...D.approvals, ...D.approvals2].find((a) => a.id === id);
     if (approval?.status !== "pending") throw new Error("unknown or already decided");
     const { approve } = parseBody(body);
     approval.status = approve === true ? "approved" : "denied";
@@ -153,25 +157,45 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   // ---- jobs ----
   if (method === "POST" && path === "/jobs") {
     const input = parseBody(body);
-    if (!["wizard", "interview", "verify"].includes(String(input.kind))) throw new Error("unknown kind");
-    return { id: "job-1", kind: input.kind, status: "running" } as T;
+    const kind = String(input.kind ?? "");
+    if (!["wizard", "interview", "verify"].includes(kind)) throw new Error("unknown kind");
+    return D.jobCreate(kind) as T;
   }
   if (method === "GET" && seg[0] === "jobs" && seg.length === 2) {
-    return {
-      id: seg[1],
-      kind: "verify",
-      status: "done",
-      log: ["07:12:00 structural scan ok", "07:12:03 provers build ok"],
-      result: { pack: "research", level: 1, pass: true, level_reached: 1, problems: [] },
-    } as T;
+    const job = D.jobGet(seg[1]);
+    if (!job) notFound(path);
+    return job as T;
   }
 
   // ---- chat ----
   if (method === "POST" && path === "/chat") {
     const { taskID, text } = parseBody(body);
     if (!text) throw new Error("empty text");
-    if (!D.tasks.some((t) => t.id === Number(taskID))) throw new Error("unknown task");
-    return { accepted: true, taskID: Number(taskID) } as T;
+    const id = Number(taskID);
+    if (![...D.tasks, ...D.tasks2].some((t) => t.id === id)) throw new Error("unknown task");
+    // Journal the human turn immediately (worker "main"), then land a mocked
+    // assistant reply ~1.2s later — mockStreamSubscribe tails chatTails, so
+    // both reach the UI through the same merge path as real SSE frames.
+    D.chatTails.push({
+      id: D.chatEventID(),
+      task_id: id,
+      worker: "main",
+      kind: "user",
+      summary: String(text),
+      ts: new Date().toISOString(),
+    });
+    const replyText = String(text);
+    setTimeout(() => {
+      D.chatTails.push({
+        id: D.chatEventID(),
+        task_id: id,
+        worker: "main",
+        kind: "result",
+        summary: `Mock reply: graph tools are wired for task #${id}. You asked: "${replyText.slice(0, 80)}"`,
+        ts: new Date().toISOString(),
+      });
+    }, 1200);
+    return { accepted: true, taskID: id } as T;
   }
 
   notFound(`${method} ${path}`);
@@ -222,8 +246,11 @@ export function mockStreamSubscribe(
   onEvent: (e: StreamEvent) => void,
   onLive?: () => void,
 ): MockStreamHandle {
-  const backlog = D.activity41.filter((e) => e.id > after);
-  let nextId = D.activity41.length ? Math.max(...D.activity41.map((e) => e.id)) + 1 : 1;
+  // Backlog = the task's scripted transcript PLUS any chat rows already in the
+  // tail (activityFor is the same source the REST backlog serves, so the SSE
+  // replay and a late subscriber can never diverge).
+  const backlog = D.activityFor(taskID).filter((e) => e.id > after);
+  let cursor = Math.max(after, ...backlog.map((e) => e.id));
   let tick = 0;
   let closed = false;
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -233,36 +260,55 @@ export function mockStreamSubscribe(
   backlog.forEach((e, i) => {
     timers.push(setTimeout(() => !closed && onEvent({ ...e, task_id: taskID }), 20 * (i + 1)));
   });
+
+  const task = [...D.tasks, ...D.tasks2].find((t) => t.id === taskID);
   const startLive = Math.max(60, 20 * (backlog.length + 1));
-  for (let i = 0; i < 6; i++) {
+  if (task?.running) {
+    // Only RUNNING tasks emit the synthetic engine-loop verbs (a settled task's
+    // stream stays quiet, like the real server's).
+    for (let i = 0; i < 6; i++) {
+      timers2.push(
+        setTimeout(
+          () => {
+            if (closed) return;
+            onLive?.();
+            onEvent(liveVerbs[tick % liveVerbs.length](D.chatEventID(), tick++));
+          },
+          startLive + i * 900,
+        ),
+      );
+    }
+    // One overflow sentinel mid-stream so consumers exercise reconnect-with-gap.
     timers2.push(
       setTimeout(
         () => {
-          if (closed) return;
-          onLive?.();
-          onEvent(liveVerbs[tick % liveVerbs.length](nextId++, tick++));
+          if (!closed)
+            onEvent({
+              id: D.chatEventID(),
+              task_id: taskID,
+              worker: "engine",
+              kind: "__overflow__",
+              summary: "",
+              ts: new Date().toISOString(),
+            });
         },
-        startLive + i * 900,
+        startLive + 3 * 900,
       ),
     );
   }
-  // One overflow sentinel mid-stream so consumers exercise reconnect-with-gap.
-  timers2.push(
-    setTimeout(
-      () => {
-        if (!closed)
-          onEvent({
-            id: nextId++,
-            task_id: taskID,
-            worker: "engine",
-            kind: "__overflow__",
-            summary: "",
-            ts: new Date().toISOString(),
-          });
-      },
-      startLive + 3 * 900,
-    ),
-  );
+
+  // Chat tail poll: POST /chat appends rows to D.chatTails; emit anything the
+  // subscriber has not seen yet, mirroring the server's live fan-out.
+  const poll = setInterval(() => {
+    if (closed) return;
+    const fresh = D.chatTails.filter((e) => e.task_id === taskID && e.id > cursor);
+    for (const e of fresh) {
+      cursor = Math.max(cursor, e.id);
+      onLive?.();
+      onEvent({ ...e, task_id: taskID });
+    }
+  }, 600);
+  timers2.push(poll);
 
   return {
     close() {
