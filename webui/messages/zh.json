@@ -1,0 +1,103 @@
+{
+  "common": {
+    "appName": "ARTEX-anything",
+    "loading": "加载中…",
+    "error": "错误",
+    "retry": "重试",
+    "cancel": "取消",
+    "confirm": "确认",
+    "close": "关闭",
+    "refresh": "刷新",
+    "copy": "复制",
+    "copied": "已复制",
+    "live": "实时",
+    "notFound": "未找到"
+  },
+  "nav": {
+    "dashboard": "仪表盘",
+    "tasks": "任务",
+    "approvals": "审批",
+    "packs": "能力包",
+    "usage": "用量",
+    "settings": "设置"
+  },
+  "dashboard": {
+    "title": "仪表盘",
+    "subtitle": "服务器状态与最新任务的实时转录",
+    "health": "服务器状态",
+    "healthOk": "正常",
+    "healthDown": "无法连接",
+    "version": "版本",
+    "recentTasks": "最近任务",
+    "noTasks": "还没有任务",
+    "task": "任务",
+    "goal": "目标",
+    "pack": "能力包",
+    "status": "状态",
+    "created": "创建时间",
+    "running": "运行中",
+    "newestTaskTranscript": "实时转录 — 最新任务"
+  },
+  "transcript": {
+    "live": "实时流式中…",
+    "loading": "加载中…",
+    "empty": "暂无活动",
+    "roundFallback": "新一轮",
+    "toolFallback": "工具",
+    "running": "执行中…",
+    "failed": "失败",
+    "command": "命令",
+    "output": "输出",
+    "approval": {
+      "title": "审批请求",
+      "pending": "待审批",
+      "approved": "已允许",
+      "denied": "已拒绝"
+    },
+    "kinds": {
+      "round": "轮次",
+      "intent": "意图",
+      "tool_use": "工具调用",
+      "tool_result": "工具结果",
+      "usage": "用量",
+      "result": "总结",
+      "sweep": "清扫",
+      "hint": "提示",
+      "error": "错误",
+      "approval": "审批",
+      "user": "用户"
+    }
+  },
+  "graph": {
+    "empty": "暂无图数据",
+    "kinds": {
+      "goal": "目标",
+      "intent": "意图",
+      "fact": "事实",
+      "finding": "发现",
+      "hint": "提示",
+      "digest": "压缩"
+    },
+    "rels": {
+      "spawns": "派生",
+      "derived_from": "意图链",
+      "yields": "产出",
+      "proves": "证明",
+      "covers": "覆盖"
+    },
+    "detail": {
+      "attributes": "属性",
+      "kind": "类型",
+      "state": "状态",
+      "priority": "优先级",
+      "origin": "来源",
+      "updated": "更新时间",
+      "digestBody": "压缩结论",
+      "digestMembers": "压缩的节点（{count}）",
+      "membersMissing": "另有 {count} 个成员节点未随当前图加载",
+      "raw": "原始数据",
+      "copy": "复制",
+      "copied": "已复制"
+    }
+  }
+}

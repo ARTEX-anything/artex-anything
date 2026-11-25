@@ -1,0 +1,103 @@
+{
+  "common": {
+    "appName": "ARTEX-anything",
+    "loading": "Loading…",
+    "error": "Error",
+    "retry": "Retry",
+    "cancel": "Cancel",
+    "confirm": "Confirm",
+    "close": "Close",
+    "refresh": "Refresh",
+    "copy": "Copy",
+    "copied": "Copied",
+    "live": "Live",
+    "notFound": "Not found"
+  },
+  "nav": {
+    "dashboard": "Dashboard",
+    "tasks": "Tasks",
+    "approvals": "Approvals",
+    "packs": "Packs",
+    "usage": "Usage",
+    "settings": "Settings"
+  },
+  "dashboard": {
+    "title": "Dashboard",
+    "subtitle": "Server health and the newest task's live transcript",
+    "health": "Server health",
+    "healthOk": "OK",
+    "healthDown": "Unreachable",
+    "version": "Version",
+    "recentTasks": "Recent tasks",
+    "noTasks": "No tasks yet",
+    "task": "Task",
+    "goal": "Goal",
+    "pack": "Pack",
+    "status": "Status",
+    "created": "Created",
+    "running": "Running",
+    "newestTaskTranscript": "Live transcript — newest task"
+  },
+  "transcript": {
+    "live": "Streaming live…",
+    "loading": "Loading…",
+    "empty": "No activity yet",
+    "roundFallback": "New round",
+    "toolFallback": "tool",
+    "running": "Running…",
+    "failed": "failed",
+    "command": "Command",
+    "output": "Output",
+    "approval": {
+      "title": "Approval requested",
+      "pending": "Pending",
+      "approved": "Approved",
+      "denied": "Denied"
+    },
+    "kinds": {
+      "round": "Round",
+      "intent": "Intent",
+      "tool_use": "Tool call",
+      "tool_result": "Tool result",
+      "usage": "Usage",
+      "result": "Summary",
+      "sweep": "Sweep",
+      "hint": "Hint",
+      "error": "Error",
+      "approval": "Approval",
+      "user": "User"
+    }
+  },
+  "graph": {
+    "empty": "No graph data",
+    "kinds": {
+      "goal": "Goal",
+      "intent": "Intent",
+      "fact": "Fact",
+      "finding": "Finding",
+      "hint": "Hint",
+      "digest": "Digest"
+    },
+    "rels": {
+      "spawns": "Spawns",
+      "derived_from": "Derived from",
+      "yields": "Yields",
+      "proves": "Proves",
+      "covers": "Covers"
+    },
+    "detail": {
+      "attributes": "Attributes",
+      "kind": "Kind",
+      "state": "State",
+      "priority": "Priority",
+      "origin": "Origin",
+      "updated": "Updated",
+      "digestBody": "Digest conclusion",
+      "digestMembers": "Folded nodes ({count})",
+      "membersMissing": "{count} member nodes not loaded with the current graph",
+      "raw": "Raw data",
+      "copy": "Copy",
+      "copied": "Copied"
+    }
+  }
+}

@@ -1,0 +1,198 @@
+// Real backend client, ported from ARTEX's web/src/lib/api.ts (http<T> wrapper,
+// sseUrl helper) and rewritten against the ARTEX-anything CP3 contract
+// (docs/design/03-server-api.md). /api/* is proxied to the Go backend in dev
+// (next.config rewrites) and served same-origin in production (static export
+// embedded in `artex serve`).
+
+import { MOCK } from "@/lib/mock/enabled";
+import { mockHandle } from "@/lib/mock/handler";
+import type {
+  ActivityResponse,
+  ApprovalDecisionInput,
+  ApprovalDecisionResponse,
+  ApprovalsResponse,
+  AuthInitResponse,
+  AuthLoginResponse,
+  AuthMe,
+  AuthState,
+  ChatAccepted,
+  ChatSendInput,
+  EntitiesResponse,
+  GlobalUsageResponse,
+  GraphData,
+  GraphNode,
+  GraphOverview,
+  Health,
+  Job,
+  JobCreated,
+  JobCreateInput,
+  PacksResponse,
+  PasswordChange,
+  Task,
+  TaskCreateInput,
+  TaskUsageResponse,
+  Version,
+} from "@/lib/types";
+
+function getToken(): string | null {
+  if (typeof window === "undefined") return null;
+  return localStorage.getItem("artex_token");
+}
+
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  const token = getToken();
+  // credentials:"include" carries the artex_token cookie on same-origin and
+  // reverse-proxy deployments; the Bearer header is the fallback for clients
+  // that hold only the localStorage token (server accepts either).
+  const r = await fetch(`/api${path}`, {
+    ...init,
+    credentials: "include",
+    headers: {
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(init?.headers as Record<string, string> | undefined),
+    },
+  });
+  if (r.status === 401) {
+    if (typeof window !== "undefined") {
+      localStorage.removeItem("artex_token");
+      // biome-ignore lint/suspicious/noDocumentCookie: clearing the mirrored auth cookie on logout, same as ARTEX.
+      document.cookie = "artex_token=; path=/; max-age=0";
+      window.location.href = "/login";
+    }
+    throw new Error("unauthorized");
+  }
+  if (!r.ok) {
+    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
+    let message = fallback;
+    try {
+      const payload = (await r.json()) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) {
+        message = payload.error.trim();
+      }
+    } catch {
+      // Keep the status-based fallback for empty or non-JSON error responses.
+    }
+    throw new Error(message);
+  }
+  if (r.status === 204) return undefined as T;
+  return r.json();
+}
+
+// sseUrl builds a URL for Server-Sent Events streams.
+//
+// Production (static export embedded in `artex serve`): the Go backend serves
+// the web UI *and* the SSE streams on the same port, so we default to a
+// same-origin (relative) URL — reverse-proxy deploys keep working.
+//
+// Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that
+// proxy buffers the streamed response, so event frames never reach the browser.
+// In dev only we connect straight to the Go backend on :8787, whose CORS is
+// open. Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to
+// force same-origin). Token is appended as ?token= because EventSource cannot
+// set headers (server logs it as deprecated; cookies still win on resolution).
+export function sseUrl(path: string): string {
+  const base =
+    process.env.NEXT_PUBLIC_SSE_BASE ??
+    (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
+      ? `${window.location.protocol}//${window.location.hostname}:8787`
+      : "");
+  const token = getToken();
+  const sep = path.includes("?") ? "&" : "?";
+  return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
+}
+
+const get = <T>(p: string) => http<T>(p);
+const post = <T>(p: string, body?: unknown) =>
+  http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+const del = <T>(p: string, body?: unknown) =>
+  http<T>(p, { method: "DELETE", body: body ? JSON.stringify(body) : undefined });
+
+// Go serializes nil slices as JSON null — coerce to [].
+const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
+
+export interface ActivityQuery {
+  after?: number;
+  kind?: string;
+  limit?: number;
+  worker?: string;
+  detail?: boolean;
+}
+
+function activityQuery(q?: ActivityQuery): string {
+  const p = new URLSearchParams();
+  if (q?.after != null) p.set("after", String(q.after));
+  if (q?.kind) p.set("kind", q.kind);
+  if (q?.limit != null) p.set("limit", String(q.limit));
+  if (q?.worker) p.set("worker", q.worker);
+  if (q?.detail) p.set("detail", "1");
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
+
+export const api = {
+  // ---- meta ----
+  health: () => get<Health>("/health"),
+  version: () => get<Version>("/version"),
+
+  // ---- auth ----
+  authInit: (password: string) => post<AuthInitResponse>("/auth/init", { password }),
+  authLogin: (password: string) => post<AuthLoginResponse>("/auth/login", { password }),
+  authPassword: (input: PasswordChange) => post<{ ok: boolean }>("/auth/password", input),
+  authState: () => get<AuthState>("/auth/state"),
+  authMe: () => get<AuthMe>("/auth/me"),
+
+  // ---- tasks ----
+  tasks: (query?: { status?: string; limit?: number }) => {
+    const p = new URLSearchParams();
+    if (query?.status) p.set("status", query.status);
+    if (query?.limit != null) p.set("limit", String(query.limit));
+    const s = p.toString();
+    return get<{ tasks: Task[] }>(`/tasks${s ? `?${s}` : ""}`).then((r) => ({ tasks: arr(r.tasks) }));
+  },
+  task: (id: number) => get<Task>(`/tasks/${id}`),
+  taskCreate: (input: TaskCreateInput) => post<Task>("/tasks", input),
+  taskDelete: (id: number) => del<{ deleted: number }>(`/tasks/${id}`),
+  taskCancel: (id: number) => post<{ canceling: number }>(`/tasks/${id}/cancel`),
+
+  // ---- graph / data ----
+  taskGraph: (id: number) =>
+    get<GraphData>(`/tasks/${id}/graph`).then((r) => ({ nodes: arr(r.nodes), edges: arr(r.edges) })),
+  taskNode: (id: number, nodeID: string) => get<GraphNode>(`/tasks/${id}/nodes/${encodeURIComponent(nodeID)}`),
+  taskEntities: (id: number) =>
+    get<EntitiesResponse>(`/tasks/${id}/entities`).then((r) => ({ entities: arr(r.entities) })),
+  taskOverview: (id: number) => get<GraphOverview>(`/tasks/${id}/overview`),
+
+  // ---- activity ----
+  taskActivity: (id: number, query?: ActivityQuery) =>
+    get<ActivityResponse>(`/tasks/${id}/activity${activityQuery(query)}`).then((r) => ({
+      activity: arr(r.activity),
+    })),
+  // SSE stream paths (open via sseUrl() — EventSource can't set headers).
+  taskActivityStreamPath: (id: number, after?: number) =>
+    `/api/tasks/${id}/activity/stream${after != null ? `?after=${after}` : ""}`,
+  taskChatStreamPath: (id: number) => `/api/tasks/${id}/chat/stream`,
+
+  // ---- usage ----
+  taskUsage: (id: number) => get<TaskUsageResponse>(`/tasks/${id}/usage`),
+  usage: () => get<GlobalUsageResponse>("/usage"),
+
+  // ---- approvals ----
+  approvalsPending: () => get<ApprovalsResponse>("/approvals/pending").then((r) => ({ approvals: arr(r.approvals) })),
+  approvalDecide: (id: number, input: ApprovalDecisionInput) =>
+    post<ApprovalDecisionResponse>(`/approvals/${id}/decide`, input),
+
+  // ---- packs ----
+  packs: (validate?: boolean) =>
+    get<PacksResponse>(`/packs${validate ? "?validate=1" : ""}`).then((r) => ({ packs: arr(r.packs) })),
+
+  // ---- jobs ----
+  jobCreate: (input: JobCreateInput) => post<JobCreated>("/jobs", input),
+  job: (id: string) => get<Job>(`/jobs/${encodeURIComponent(id)}`),
+
+  // ---- chat ----
+  chatSend: (input: ChatSendInput) => post<ChatAccepted>("/chat", input),
+};
+
+export const MOCK_ENABLED = MOCK;

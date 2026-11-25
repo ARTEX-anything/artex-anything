@@ -1,0 +1,271 @@
+// Domain types for the ARTEX-anything server API (CP3 contract).
+//
+// Field names mirror the server's JSON exactly (docs/design/03-server-api.md) —
+// snake_case as serialized by Go. Do not rename to camelCase; the api client
+// passes these through verbatim.
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+export interface AuthInitResponse {
+  initialized: boolean;
+  token: string;
+  expires_at: string;
+}
+
+export interface AuthLoginResponse {
+  token: string;
+  expires_at: string;
+}
+
+export interface AuthState {
+  initialized: boolean;
+}
+
+export interface AuthMe {
+  authenticated: boolean;
+}
+
+export interface PasswordChange {
+  current: string;
+  new: string;
+}
+
+// ── Tasks ─────────────────────────────────────────────────────────────────────
+
+export type TaskStatus = string; // pack-defined; engine-settled values include done/error/stopped
+
+export type TaskResultReason = "goal_met" | "max_turns" | "timeout" | "error" | "stopped";
+
+export interface TaskResult {
+  reason: TaskResultReason;
+  goals_met: number;
+  goals_total: number;
+  intents_done: number;
+  intents_failed: number;
+  facts: number;
+  findings: number;
+  duration_ms: number;
+}
+
+export interface Task {
+  id: number;
+  pack: string;
+  goal: string;
+  description: string;
+  status: TaskStatus;
+  created_at: string;
+  running: boolean;
+  result?: TaskResult;
+}
+
+export interface TaskCreateInput {
+  pack: string;
+  goal?: string;
+  description?: string;
+  workdir?: string;
+}
+
+// ── Graph / data ──────────────────────────────────────────────────────────────
+
+// Reserved node kinds; packs may add extras — treat `kind` as open.
+export type NodeKind = "goal" | "intent" | "fact" | "finding" | "hint" | "digest" | (string & {});
+
+export interface GraphNode {
+  id: string;
+  kind: NodeKind;
+  state: string;
+  priority: number;
+  owner?: string;
+  origin?: string;
+  // Payload is pack-defined JSON — kept open. Historically a JSON string or an
+  // object; consumers parse defensively (see exploration-graph nodeSummary).
+  payload: unknown;
+  created_at: string;
+  updated_at: string;
+}
+
+export type EdgeRel = "spawns" | "derived_from" | "yields" | "proves" | "covers" | (string & {});
+
+export interface GraphEdge {
+  from: string;
+  rel: EdgeRel;
+  to: string;
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface Entity {
+  id: string;
+  type: string;
+  payload: unknown;
+}
+
+export interface EntitiesResponse {
+  entities: Entity[];
+}
+
+// graphtools graph_overview payload (windows with honest totals, metrics
+// coverage) — pack-defined shape, kept open.
+export type GraphOverview = Record<string, unknown>;
+
+// ── Activity & SSE ────────────────────────────────────────────────────────────
+
+export type EventKind =
+  | "round"
+  | "intent"
+  | "tool_use"
+  | "tool_result"
+  | "usage"
+  | "result"
+  | "sweep"
+  | "hint"
+  | "error"
+  | "approval"
+  | "user";
+
+// Worker values: planner | main | work-N | engine (pack extras possible).
+export type Worker = "planner" | "main" | "engine" | (string & {});
+
+// One engine-loop event == one persisted activity row. `detail` is omitted
+// from SSE frames; request it via GET /tasks/:id/activity?detail=1.
+export interface Event {
+  id: number;
+  task_id: number;
+  node_id?: string;
+  worker: Worker;
+  kind: EventKind;
+  tool?: string;
+  summary: string;
+  detail?: string;
+  is_error?: boolean;
+  ts: string;
+}
+
+export interface ActivityResponse {
+  activity: Event[];
+}
+
+// A slow SSE consumer is dropped with a sentinel frame whose kind is
+// "__overflow__" — not a persisted activity row. The transport layer (hook)
+// reconnects on it; consumers never store it.
+export type OverflowKind = "__overflow__";
+
+export interface StreamEvent extends Omit<Event, "kind"> {
+  kind: EventKind | OverflowKind;
+}
+
+// ── Usage ─────────────────────────────────────────────────────────────────────
+
+export interface UsageTotals {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  by_worker: Record<string, number>;
+  by_model: Record<string, number>;
+}
+
+export interface TaskUsageResponse extends UsageTotals {}
+
+export interface GlobalUsageResponse {
+  tasks: Record<string, UsageTotals>;
+  total: UsageTotals;
+}
+
+// ── Approvals ─────────────────────────────────────────────────────────────────
+
+export type ApprovalStatus = "pending" | "approved" | "denied";
+
+export interface Approval {
+  id: number;
+  task_id: number;
+  tool: string;
+  input: unknown;
+  status: ApprovalStatus;
+  reason?: string;
+  created_at: string;
+  timeout_at: string;
+}
+
+export interface ApprovalsResponse {
+  approvals: Approval[];
+}
+
+export interface ApprovalDecisionInput {
+  approve: boolean;
+  reason?: string;
+}
+
+export interface ApprovalDecisionResponse {
+  decided: number;
+  approved: boolean;
+}
+
+// ── Packs ─────────────────────────────────────────────────────────────────────
+
+export interface PackInfo {
+  dir: string;
+  name: string;
+  version: string;
+  description?: string;
+  keywords?: string[];
+  valid?: boolean;
+  problems?: string[];
+}
+
+export interface PacksResponse {
+  packs: PackInfo[];
+}
+
+// ── Jobs (wizard / interview / verify) ────────────────────────────────────────
+
+export type JobKind = "wizard" | "interview" | "verify";
+export type JobStatus = "running" | "done" | "error";
+
+export interface Job {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+  error?: string;
+  log: string[];
+  result?: unknown;
+}
+
+export interface JobCreateInput {
+  kind: JobKind;
+  params: Record<string, unknown>;
+}
+
+export interface JobCreated {
+  id: string;
+  kind: JobKind;
+  status: JobStatus;
+}
+
+// ── Chat (HITL main role) ─────────────────────────────────────────────────────
+
+export interface ChatSendInput {
+  taskID: number;
+  text: string;
+}
+
+export interface ChatAccepted {
+  accepted: boolean;
+  taskID: number;
+}
+
+// ── Meta ──────────────────────────────────────────────────────────────────────
+
+export interface Health {
+  ok: boolean;
+  version: string;
+}
+
+export interface Version {
+  name: string;
+  version: string;
+  model: string;
+  base_url: string;
+}
