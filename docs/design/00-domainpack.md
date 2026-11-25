@@ -153,7 +153,7 @@ Key shapes:
 
 ## 7. Open questions
 
-1. ~~**Licensing**~~ **Resolved (2026-11-26)**: norma is Apache-2.0 (per repo). ARTEX itself is AGPL-3.0; the engine is therefore being **written clean-room against ARTEX's documented semantics** (port map describes behavior, not copied code), so AGPL obligations do not attach to ARTEX-anything. If engine code is ever copied verbatim from ARTEX, revisit.
+1. ~~**Licensing**~~ **Resolved (2026-11-26; updated)**: the whole repository is published under **AGPL-3.0** (`LICENSE`). norma is Apache-2.0 (per repo). The engine (`engine/`, `pack/`, `wizard/`) remains **clean-room against ARTEX's documented semantics** (port map describes behavior, not copied code); `webui/` files copied from ARTEX's AGPL frontend are individually manifested in `webui/PROVENANCE.md`. If engine code is ever copied verbatim from ARTEX, update that manifest too.
 2. **`scheduled` prover semantics**: external data sources (analytics APIs) resolve late — poll-as-fact vs webhook model. Defer to Phase 2 with the dev pack; marketing will need it.
 3. **Multi-pack composition** (pack dependencies, `name@semver` refs): deferred — single-pack v1, marketplace later.
 4. **Intent execution strategies** (fixed sub-pipelines à la Agentless alongside free agent loops): speculative; minimum viable version is a goal/intent payload hint, not an interface.

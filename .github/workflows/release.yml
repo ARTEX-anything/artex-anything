@@ -1,0 +1,81 @@
+# Release automation — runs only on `v*` tags; inert on plain pushes and PRs.
+#
+# COORDINATION NOTE (Stage B1): this workflow calls scripts/build.sh with
+# ARTEX_TARGETS and expects it to produce dist/<os>-<arch>/artex* binaries with
+# CGO_ENABLED=0. Until B1's build.sh lands, the cross-compile step will fail on
+# a tag push — do not tag before it exists. Adjust the `archives` step below if
+# build.sh's dist layout differs from dist/<os>-<arch>/ subdirectories.
+#
+# The webui build is optional: when webui/package.json does not exist yet
+# (Stage C has not landed), those steps are skipped and the archives are
+# CLI-only.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      # Keep in sync with scripts/build.sh's default matrix.
+      ARTEX_TARGETS: "windows/amd64 linux/amd64 linux/arm64 darwin/arm64"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: set up Node (only once webui/package.json exists)
+        if: hashFiles('webui/package.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: webui build (static export for -tags embedui)
+        if: hashFiles('webui/package.json') != ''
+        working-directory: webui
+        run: |
+          npm ci
+          npm run build
+
+      - name: cross-compile (scripts/build.sh, CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: bash scripts/build.sh
+
+      - name: archives (tar.gz + zip per target directory)
+        run: |
+          cd dist
+          shopt -s nullglob
+          for dir in */; do
+            name="artex-${GITHUB_REF_NAME}-${dir%/}"
+            tar -czf "${name}.tar.gz" "${dir%/}"
+            zip -qr "${name}.zip" "${dir%/}"
+          done
+          [ -n "$(find . -maxdepth 1 -name '*.tar.gz')" ] || {
+            echo "no dist/<os>-<arch>/ directories found — scripts/build.sh layout mismatch?" >&2
+            exit 1
+          }
+
+      - name: checksums
+        working-directory: dist
+        run: sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
+
+      - name: attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+          generate_release_notes: true

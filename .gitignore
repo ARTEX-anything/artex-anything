@@ -7,8 +7,9 @@
 *.test
 *.out
 
-# Release archives / build output (scripts/build.sh, Stage B).
-dist/
+# Release archives / build output (scripts/build.sh, Stage B). Root-anchored:
+# webui/dist ships a .gitkeep placeholder and must stay trackable.
+/dist/
 
 # Local databases and scratch state (golden/verify runs default to $TEMP,
 # but keep stray files out anyway).
