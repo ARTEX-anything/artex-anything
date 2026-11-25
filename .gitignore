@@ -23,3 +23,4 @@ node_modules/
 # Editor / OS noise.
 .DS_Store
 Thumbs.db
+internal/server/webui/dist/
