@@ -1,75 +1,58 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { useEffect, useState } from "react";
 
-import Link from "next/link";
+import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
+import { api } from "@/lib/api";
+import { auth } from "@/lib/auth";
 
-import { LayoutDashboard, ListTodo, Package, ShieldCheck, Wallet } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { AppSidebar } from "./_components/app-sidebar";
+import { MainContent } from "./_components/main-content";
 
-import {
-  Sidebar,
-  SidebarContent,
-  SidebarGroup,
-  SidebarGroupContent,
-  SidebarHeader,
-  SidebarInset,
-  SidebarMenu,
-  SidebarMenuButton,
-  SidebarMenuItem,
-  SidebarProvider,
-  SidebarTrigger,
-} from "@/components/ui/sidebar";
-
-// Shell skeleton with a placeholder sidebar — C2 replaces this with the real
-// nav (ARTEX's app-sidebar pattern). Kept deliberately simple: one list, no
-// collapsible groups, no account switcher.
-const NAV = [
-  { href: "/dashboard", key: "dashboard", icon: LayoutDashboard },
-  { href: "/tasks", key: "tasks", icon: ListTodo },
-  { href: "/approvals", key: "approvals", icon: ShieldCheck },
-  { href: "/packs", key: "packs", icon: Package },
-  { href: "/usage", key: "usage", icon: Wallet },
-] as const;
+// Static export has no middleware/proxy layer, so the auth gate ARTEX did with
+// its Next proxy lives here as a client-side guard: no token → /login; token
+// but uninitialized instance → /setup. Render nothing until the check settles
+// so no protected UI (or its API calls) flashes for a signed-out visitor.
+type Gate = "checking" | "ready";
 
 export default function MainLayout({ children }: { children: ReactNode }) {
-  const t = useTranslations("nav");
-  const appName = useTranslations("common");
+  const [gate, setGate] = useState<Gate>("checking");
+
+  useEffect(() => {
+    if (!auth.getToken()) {
+      // Clear both token stores first: a stale mirrored cookie without a
+      // localStorage token must not survive into /login (it would make a
+      // cookie-only guard bounce the user straight back here).
+      auth.clearToken();
+      window.location.replace("/login");
+      return;
+    }
+    api
+      .authState()
+      .then((s) => {
+        if (!s.initialized) {
+          auth.clearToken();
+          window.location.replace("/setup");
+          return;
+        }
+        setGate("ready");
+      })
+      .catch(() => {
+        // 401 was already handled by http() (token cleared + hard bounce to
+        // /login). Any other failure (backend down) still renders the shell —
+        // individual pages surface the backend error themselves.
+        setGate("ready");
+      });
+  }, []);
+
+  if (gate === "checking") return null;
+
   return (
     <SidebarProvider>
-      <Sidebar>
-        <SidebarHeader>
-          <div className="flex items-center gap-2 px-2 py-1.5">
-            <span className="flex size-7 items-center justify-center rounded-md bg-primary text-primary-foreground font-bold text-xs">
-              AX
-            </span>
-            <span className="font-semibold truncate">{appName("appName")}</span>
-          </div>
-        </SidebarHeader>
-        <SidebarContent>
-          <SidebarGroup>
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {NAV.map((item) => (
-                  <SidebarMenuItem key={item.href}>
-                    <SidebarMenuButton asChild tooltip={t(item.key)}>
-                      <Link href={item.href}>
-                        <item.icon />
-                        <span>{t(item.key)}</span>
-                      </Link>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        </SidebarContent>
-      </Sidebar>
-      <SidebarInset>
-        <header className="flex h-12 items-center gap-2 border-b px-4">
-          <SidebarTrigger />
-        </header>
-        <main className="flex-1 p-4">{children}</main>
+      <AppSidebar />
+      <SidebarInset className="min-w-0 overflow-x-hidden">
+        <MainContent>{children}</MainContent>
       </SidebarInset>
     </SidebarProvider>
   );
