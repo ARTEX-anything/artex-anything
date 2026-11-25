@@ -1,0 +1,201 @@
+# 03 — Server API contract (CP3 snapshot)
+
+Status: **implemented** — this document is the contract the frontend builds
+against. A route-list test (`internal/server/routes_contract_test.go`) pins
+every route below to a registered mux pattern; drift fails `go test`.
+
+Implementation: `internal/server` (handlers) over `internal/manager`
+(per-pack stores, per-task engine runs, event fan-out, chat). The engine's
+event surface is `engine/loop.Event` with `Event.ID == activity row id`.
+
+## Conventions
+
+- JSON bodies; `Content-Type: application/json; charset=utf-8`.
+- Errors are `{"error": "<message>"}` with a 4xx/5xx status.
+- Task/ids are decimal integers (int64) in paths and bodies.
+- Times are RFC 3339 (`time.Time` JSON).
+- Unknown `/api/*` paths → **404 JSON**, never the SPA fallback.
+
+### Auth semantics
+
+- First run: exactly one `POST /api/auth/init` writes `<DataDir>/auth.json`
+  (bcrypt password hash + random JWT secret). Afterwards it returns **409**.
+- Sessions: **HMAC-SHA256 JWT**, 24h expiry. Token resolution order:
+  1. `artex_token` cookie,
+  2. `Authorization: Bearer <token>`,
+  3. `?token=<token>` query — exists for the SSE `EventSource` (which cannot
+     set headers); accepted but logged as deprecated.
+- Unauthenticated access to a protected route → `401 {"error":"unauthorized"}`.
+- Password minimum length: 8.
+- Password change keeps the JWT secret, so outstanding tokens survive it.
+- Public routes: `/api/health`, `/api/version`, `/api/auth/state`,
+  `/api/auth/init`, `/api/auth/login`. Everything else requires auth.
+
+## Auth
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/auth/init` | `{"password":"≥8 chars"}` | `{"initialized":true,"token":"…","expires_at":"…"}` | 400 short password; **409 already initialized** |
+| POST | `/api/auth/login` | `{"password":"…"}` | `{"token":"…","expires_at":"…"}` | 401 bad password |
+| POST | `/api/auth/password` | `{"current":"…","new":"≥8 chars"}` | `{"ok":true}` | 400 short; 403 wrong current |
+| GET | `/api/auth/state` | — | `{"initialized":bool}` | — (public) |
+| GET | `/api/auth/me` | — | `{"authenticated":true}` | 401 |
+
+## Tasks
+
+A task is `{"id","pack","goal","description","status","created_at","running","result"?}`.
+`running` is the live truth (a persisted `running` status can be a boot
+orphan awaiting the sweep). `result` (when present) is the last run's engine
+summary in this server process:
+`{"reason","goals_met","goals_total","intents_done","intents_failed","facts","findings","duration_ms"}`
+(`reason` ∈ `goal_met|max_turns|timeout|error|stopped`).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/tasks` | `{"pack","goal","description","workdir"?}` (`goal` or `description` required) | task (200) | 400 missing fields; 404 unknown pack; 409 **concurrency cap**; 422 pack fails to load |
+| GET | `/api/tasks?status=&limit=` | — | `{"tasks":[task…]}` (newest first) | — |
+| GET | `/api/tasks/:id` | — | task (+`result` when settled) | 400 bad id; 404 unknown |
+| DELETE | `/api/tasks/:id` | — | `{"deleted":id}` | 404; **409 while running** (cancel first) |
+| POST | `/api/tasks/:id/cancel` | — | 202 `{"canceling":id}` | 404 no live run |
+
+Cancel semantics: named cancel cause → the task settles to status
+`stopped` (never `done`), running intents are swept, and a `sweep` activity
+row plus a final engine `result` row land on the transcript. A timed-out
+approval keeps its pending row — the UI can still decide, but the decision
+is a no-op for the (already denied) run.
+
+## Graph / data
+
+Node shape: `{"id","kind","state","priority","owner"?,"origin"?,"payload","created_at","updated_at"}`
+(kind ∈ `goal|intent|fact|finding|hint|digest` + pack extras; edge shape
+`{"from","rel","to"}`).
+
+| Method | Path | Response | Errors |
+|---|---|---|---|
+| GET | `/api/tasks/:id/graph` | `{"nodes":[node…],"edges":[edge…]}` — the six reserved kinds only; edges between those ids (entities are provenance, not lineage) | 404 |
+| GET | `/api/tasks/:id/nodes/:nodeID` | one node (full payload) | 400/404 |
+| GET | `/api/tasks/:id/entities` | `{"entities":[{"id","type","payload"}]}` — entities in the task's scope | 404 |
+| GET | `/api/tasks/:id/overview` | graphtools `graph_overview` payload (windows with honest totals, `metrics` coverage) | 404/500 |
+
+## Activity & SSE
+
+Activity row DTO:
+`{"id","task_id","node_id"?,"worker","kind","tool"?,"summary","detail"?,"is_error"?,"ts"}`.
+Kinds: `round|intent|tool_use|tool_result|usage|result|sweep|hint|error|approval|user`.
+`detail` is **omitted from SSE frames**; include it on the REST endpoint with
+`?detail=1` (bounded at 8k chars by the engine).
+
+| Method | Path | Response | Errors |
+|---|---|---|---|
+| GET | `/api/tasks/:id/activity?after=&kind=&limit=&worker=&detail=1` | `{"activity":[row…]}` — rows with `id > after` ascending (TailActivity replay; `after=0` = from the start) | 404 |
+| GET | `/api/tasks/:id/activity/stream` | **SSE** (see below) | 401/404 |
+| GET | `/api/tasks/:id/chat/stream` | Same SSE, filtered `worker=main` | 401/404 |
+
+### SSE frame format
+
+```
+id: <activity id>\n
+data: <activity row JSON>\n
+\n
+```
+
+- `id` equals the persisted activity row id — SSE ids never diverge from the
+  ledger.
+- **Resume**: `Last-Event-ID` header (browser auto-reconnect) wins over the
+  `?after=` query. Subscribe happens BEFORE replay; overlap is deduped by
+  skipping ids ≤ the cursor.
+- Replay is batched (500 rows at a time) until caught up, then the live
+  tail flows from the manager fan-out.
+- Keep-alive: `: ping\n\n` comment frame every **20s**; one `Flush` per
+  frame; headers include `Content-Type: text/event-stream`,
+  `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+- A slow consumer is dropped with a sentinel event (kind `__overflow__`)
+  and a closed stream: reconnect with `Last-Event-ID` and the store replays
+  the gap (the DB, not the broadcast, is the source of truth).
+
+## Usage
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/tasks/:id/usage` | `{"input_tokens","output_tokens","cache_read_tokens","by_worker":{...},"by_model":{...}}` |
+| GET | `/api/usage` | `{"tasks":{"<taskID>":{…totals…}},"total":{…same shape…}}` (sum across every task in every pack store) |
+
+## Approvals
+
+Approval DTO: `{"id","task_id","tool","input","status","reason"?,"created_at","timeout_at"}`
+(`status` ∈ `pending|approved|denied`).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/approvals/pending` | — | `{"approvals":[approval…]}` (across all pack stores, oldest first) | — |
+| POST | `/api/approvals/:id/decide` | `{"approve":bool,"reason"?}` | `{"decided":id,"approved":bool}` | 400 bad id; 409 unknown or already decided (CAS) |
+
+A decision unblocks the engine's guard ask-poll (it polls every 500ms) and
+is persisted in the owning pack's DB.
+
+## Packs
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/packs?validate=1` | `{"packs":[{"dir","name","version","description"?,"keywords"?,"valid"?,"problems"?}]}` |
+
+`dir` is the PacksDir entry name — the `"pack"` value used by `/api/tasks`
+and the verify job. Without `?validate=1`, `valid`/`problems` are absent
+(on-demand validation; never cached). Validation failures still list the
+pack with `valid:false` and one-line problems.
+
+## Jobs (wizard / interview / verify)
+
+In-memory jobs (a server restart clears history). Job DTO:
+`{"id","kind","status","error"?,"log":["15:04:05 line",…],"result"?}`
+(`status` ∈ `running|done|error`; `log` is a tail capped at 400 lines).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/jobs` | `{"kind":"wizard"\|"interview"\|"verify","params":{…}}` | 202 `{"id","kind","status"}` | 400 unknown kind |
+| GET | `/api/jobs/:id` | — | job | 404 |
+
+- **wizard** — `params: {"answers":"<survey YAML string>"}`. Parses YAML,
+  validates the survey, generates the pack under `PacksDir/<domain.name>`,
+  runs the packfest validation. `result: {"pack","dir","problems":[]}`
+  (empty `problems` = valid). Validation failure ⇒ job `done` with
+  problems; YAML/schema errors ⇒ job `error`.
+- **interview** — `params: {"description":"…"}`. Non-interactive surveyor
+  (needs the LLM provider) then the wizard path above.
+- **verify** — `params: {"pack","level":0|1}`. Thin L0/L1 gate
+  (structural + provers build; reimplemented over pack/wizard/provers —
+  `cmd/verify-pack` is package main and not importable). L2 (golden run) is
+  intentionally a manager task (`POST /api/tasks`), not a job.
+  `result: {"pack","level","pass","level_reached","problems":[]}`.
+
+## Chat (HITL main role)
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/chat` | `{"taskID":id,"text":"…"}` | 202 `{"accepted":true,"taskID":id}` | 400 empty/missing; 404 unknown task |
+
+One turn = a fresh main-role session over `graphtools.MainTools()`
+(graph tools only in v1). The human turn lands as an activity row
+(`worker:"main"`, `kind:"user"`) immediately; the assistant reply lands as
+`kind:"result"` when the session settles; session failures land as
+`kind:"error"`. Conversation continuity rides the persisted transcript: the
+next turn's input carries the last **20** main-transcript turns. Watch the
+conversation live on `/api/tasks/:id/chat/stream`.
+
+Note: chat-session token usage is not yet journaled to the usage ledger
+(the engine loop's runs are).
+
+## Meta
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/health` | `{"ok":true,"version"}` (public) |
+| GET | `/api/version` | `{"name":"artex-anything","version","model","base_url"}` (public) |
+
+## Static UI (non-API)
+
+Mounted at `/` after every API route; ARTEX resolution order:
+exact file (`_next/*`, favicon) → route dir `index.html` → `<p>.html` → SPA
+fallback (`index.html`). The `/api/` catch-all 404 guarantees the fallback
+never swallows an API or SSE path (unit-tested). Builds without
+`-tags embedui` ship no UI: non-API paths 404.

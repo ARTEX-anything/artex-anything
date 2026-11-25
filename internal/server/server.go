@@ -1,0 +1,226 @@
+// Package server is the ARTEX-anything serve surface: a net/http (Go 1.22+
+// pattern mux) API over the manager, JWT-cookie auth, SSE activity streams,
+// and an optional embedded SPA (build tag embedui).
+//
+// Contract snapshot for the frontend: docs/design/03-server-api.md (CP3) —
+// every endpoint there has a handler here, and a route-list test keeps the
+// two from drifting.
+//
+// Config adapter note (Stage B): B1's internal/config lands in parallel, so
+// this package is config-agnostic — it consumes a Deps struct of primitives
+// (DataDir, PacksDir, Addr, Model, BaseURL). cmd/artex/serve maps
+// config.Config → Deps: DataDir←DataDir, Addr←ServerAddr, Model←Model,
+// BaseURL←BaseURL, PacksDir←PacksDir(), plus Manager built via
+// manager.New(manager.Options{...DBPath: cfg.DBPath}).
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/Autumn-27/norma/llm"
+
+	"github.com/artex-anything/artex-anything/internal/manager"
+)
+
+// Version is the build/version reported by /api/version (overridden via
+// Deps; release builds set it at link time).
+var Version = "dev"
+
+// Deps carries the server's configuration as primitives — deliberately
+// config-package-agnostic (see the package comment for the adapter mapping).
+type Deps struct {
+	// DataDir holds auth.json (and, via the manager, the per-pack DBs).
+	DataDir string
+	// PacksDir is the pack bundle root (packs page, wizard/interview jobs).
+	PacksDir string
+	// Addr is the listen address ("127.0.0.1:8080").
+	Addr string
+	// Model is the model name recorded on usage rows.
+	Model string
+	// BaseURL is the configured LLM endpoint (reported by /api/version).
+	BaseURL string
+	// Version overrides the reported build version ("dev" when empty).
+	Version string
+	// WorkDir is the default agents' working directory for tasks.
+	WorkDir string
+	// Concurrency overrides the manager's live-run cap (default 2).
+	Concurrency int
+	// NewProvider builds the shared LLM backend; nil → engine.ProviderFromEnv.
+	// Injectable for tests (scripted provider).
+	NewProvider func() (llm.Provider, error)
+	// Manager injects a pre-built manager (tests); nil → built from Deps.
+	Manager *manager.Manager
+	// UIHandler overrides the static UI handler (tests inject a fake SPA);
+	// nil → the built-in handler (embedui build: embedded webui/dist;
+	// otherwise a stub that 404s non-API paths).
+	UIHandler http.Handler
+	// Logf receives server logs; nil discards.
+	Logf func(format string, args ...any)
+}
+
+// Server holds the handler dependencies.
+type Server struct {
+	deps Deps
+	mgr  *manager.Manager
+	auth *authStore
+	jobs *jobTable
+	logf func(string, ...any)
+}
+
+// Handler builds the server's HTTP handler (and the Server handle, for
+// tests that poke internals).
+func Handler(deps Deps) (http.Handler, *Server, error) {
+	if deps.DataDir == "" {
+		return nil, nil, errors.New("server: Deps.DataDir is required")
+	}
+	if deps.PacksDir == "" {
+		deps.PacksDir = deps.DataDir
+	}
+	if deps.Version != "" {
+		Version = deps.Version
+	}
+	logf := deps.Logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	mgr := deps.Manager
+	if mgr == nil {
+		var err error
+		mgr, err = manager.New(manager.Options{
+			PacksDir:    deps.PacksDir,
+			DataDir:     deps.DataDir,
+			Model:       deps.Model,
+			Concurrency: deps.Concurrency,
+			WorkDir:     deps.WorkDir,
+			NewProvider: deps.NewProvider,
+			Logf:        logf,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("server: building manager: %w", err)
+		}
+	}
+	s := &Server{
+		deps: deps,
+		mgr:  mgr,
+		auth: loadAuth(deps.DataDir),
+		jobs: newJobTable(),
+		logf: logf,
+	}
+	return s.routes(), s, nil
+}
+
+// Run builds the handler and serves on deps.Addr until the process exits
+// (or ListenAndServe fails). Shutdown belongs to the caller's signal
+// handling: context-cancel it, then manager.Shutdown for the stores.
+func Run(deps Deps) error {
+	h, _, err := Handler(deps)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              deps.Addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	return srv.ListenAndServe()
+}
+
+// Shutdown stops the manager (cancel live runs, bounded wait, close stores).
+func (s *Server) Shutdown(ctx context.Context) error { return s.mgr.Shutdown(ctx) }
+
+// routes wires the mux. Registration order is documentation (the Go 1.22
+// mux resolves by pattern specificity, so /api/... always beats "/"), but
+// the ORDER-SENSITIVE invariant — the SPA fallback must never swallow /api
+// or SSE — is enforced by the /api/ catch-all 404 plus tests.
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// --- auth (public; /api/auth/me is behind requireAuth) ---
+	mux.HandleFunc("POST /api/auth/init", s.handleAuthInit)
+	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("POST /api/auth/password", s.requireAuth(s.handleAuthPassword))
+	mux.HandleFunc("GET /api/auth/state", s.handleAuthState)
+	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleAuthMe))
+
+	// --- meta ---
+	mux.HandleFunc("GET /api/health", s.handleHealth)
+	mux.HandleFunc("GET /api/version", s.handleVersion)
+
+	// --- tasks ---
+	mux.HandleFunc("POST /api/tasks", s.requireAuth(s.handleTaskCreate))
+	mux.HandleFunc("GET /api/tasks", s.requireAuth(s.handleTaskList))
+	mux.HandleFunc("GET /api/tasks/{id}", s.requireAuth(s.handleTaskGet))
+	mux.HandleFunc("DELETE /api/tasks/{id}", s.requireAuth(s.handleTaskDelete))
+	mux.HandleFunc("POST /api/tasks/{id}/cancel", s.requireAuth(s.handleTaskCancel))
+	mux.HandleFunc("GET /api/tasks/{id}/graph", s.requireAuth(s.handleTaskGraph))
+	mux.HandleFunc("GET /api/tasks/{id}/nodes/{nodeID}", s.requireAuth(s.handleTaskNode))
+	mux.HandleFunc("GET /api/tasks/{id}/entities", s.requireAuth(s.handleTaskEntities))
+	mux.HandleFunc("GET /api/tasks/{id}/overview", s.requireAuth(s.handleTaskOverview))
+	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.handleTaskActivity))
+	mux.HandleFunc("GET /api/tasks/{id}/activity/stream", s.requireAuth(s.handleActivityStream))
+	mux.HandleFunc("GET /api/tasks/{id}/chat/stream", s.requireAuth(s.handleChatStream))
+	mux.HandleFunc("GET /api/tasks/{id}/usage", s.requireAuth(s.handleTaskUsage))
+
+	// --- cross-task reads ---
+	mux.HandleFunc("GET /api/usage", s.requireAuth(s.handleUsageAll))
+	mux.HandleFunc("GET /api/approvals/pending", s.requireAuth(s.handleApprovalsPending))
+	mux.HandleFunc("POST /api/approvals/{id}/decide", s.requireAuth(s.handleApprovalDecide))
+
+	// --- packs & jobs ---
+	mux.HandleFunc("GET /api/packs", s.requireAuth(s.handlePacks))
+	mux.HandleFunc("POST /api/jobs", s.requireAuth(s.handleJobCreate))
+	mux.HandleFunc("GET /api/jobs/{id}", s.requireAuth(s.handleJobGet))
+
+	// --- chat (HITL main role) ---
+	mux.HandleFunc("POST /api/chat", s.requireAuth(s.handleChat))
+
+	// Unknown /api paths: JSON 404 — the SPA fallback must NEVER answer here.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeErr(w, http.StatusNotFound, "unknown API route: "+r.URL.Path)
+	})
+
+	// Static UI last: exact file → route-dir/index.html → .html → SPA
+	// fallback (webui_embed.go with the embedui tag; 404 stub without).
+	ui := s.deps.UIHandler
+	if ui == nil {
+		ui = builtInUI()
+	}
+	mux.Handle("/", ui)
+
+	return mux
+}
+
+// --- JSON helpers ------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	// Errors from a marshal of our own shapes are unreachable in practice.
+	_ = jsonEncode(w, v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+// taskIDOf parses the {id} path value.
+func taskIDOf(r *http.Request) (int64, bool) {
+	return pathID(r.PathValue("id"))
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": Version})
+}
+
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":     "artex-anything",
+		"version":  Version,
+		"model":    s.deps.Model,
+		"base_url": s.deps.BaseURL,
+	})
+}
