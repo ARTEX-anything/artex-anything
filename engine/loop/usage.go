@@ -1,0 +1,211 @@
+// usage.go: token-usage accounting (Stage A).
+//
+// WithUsageTracking wraps the run's llm.Provider so every model call —
+// planner sessions, worker sessions, and the judge prover's direct calls —
+// is journalled as one usage ledger row (an activity row of kind "usage")
+// plus the matching usage Event carrying the row id.
+//
+// Attribution: the calling session's role travels in the context
+// (WithRole; planner | worker-N | judge), so concurrent workers cannot
+// cross-tag each other's rows — each Prompt call carries its own context,
+// and the decorator reads the role off the context it was invoked with.
+//
+// Model name: llm.CompletionRequest carries no model and the Provider
+// interface exposes none, so the model is an explicit argument (Config.
+// Model; "unknown" when unset).
+package loop
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"iter"
+	"time"
+
+	"github.com/Autumn-27/norma/llm"
+)
+
+// roleKey is the context key carrying the session role for usage
+// attribution (unexported: only the loop sets it).
+type roleKey struct{}
+
+// WithRole tags ctx with the session role (planner | worker-N | judge).
+// The role is what usage rows are attributed to; without it a usage row
+// would be indistinguishable from another session's.
+func WithRole(ctx context.Context, role string) context.Context {
+	if role == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, roleKey{}, role)
+}
+
+// RoleFromContext returns the role WithRole tagged ctx with ("" when
+// untagged).
+func RoleFromContext(ctx context.Context) string {
+	if role, ok := ctx.Value(roleKey{}).(string); ok {
+		return role
+	}
+	return ""
+}
+
+// defaultUsageRole is the attribution for a provider call whose context
+// carries no role — the defensive fallback for callers outside the loop's
+// sessions (there should be none; every entry point tags its context).
+const defaultUsageRole = "engine"
+
+// WithUsageTracking wraps p so each completion is journalled through emit
+// with the model name and the call's token counts. The context emit
+// receives is the call's context (carry the session role with WithRole).
+// A call reporting an all-zero Usage (some test fakes) is not journalled.
+func WithUsageTracking(p llm.Provider, model string, emit func(ctx context.Context, d UsageDetail)) llm.Provider {
+	if p == nil {
+		return nil
+	}
+	return &usageProvider{inner: p, model: model, emit: emit}
+}
+
+type usageProvider struct {
+	inner llm.Provider
+	model string
+	emit  func(ctx context.Context, d UsageDetail)
+}
+
+func (u *usageProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, stop, usage, err := u.inner.Complete(ctx, req)
+	if err == nil {
+		u.report(ctx, usage)
+	}
+	return msg, stop, usage, err
+}
+
+// Stream wraps the inner iterator, accumulating the normalized usage
+// events (message_start carries input/cache counts, message_delta the
+// output count) and reporting once when the stream ends. The yielded
+// events pass through untouched.
+func (u *usageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	inner := u.inner.Stream(ctx, req)
+	return func(yield func(llm.StreamEvent, error) bool) {
+		var (
+			in, out, cache int64
+			seen           bool
+		)
+		defer func() {
+			if seen {
+				u.report(ctx, llm.Usage{
+					InputTokens:     int(in),
+					OutputTokens:    int(out),
+					CacheReadTokens: int(cache),
+				})
+			}
+		}()
+		for ev, err := range inner {
+			switch ev.Type {
+			case llm.SEMessageStart:
+				if ev.Usage.InputTokens > 0 || ev.Usage.CacheReadTokens > 0 {
+					in = int64(ev.Usage.InputTokens)
+					cache = int64(ev.Usage.CacheReadTokens)
+					seen = true
+				}
+			case llm.SEMessageDelta:
+				// Anthropic's message_delta output count is cumulative for
+				// the message; keep the max so deltas never double-count.
+				if tok := int64(ev.Usage.OutputTokens); tok > out {
+					out = tok
+					seen = true
+				}
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+// report forwards one call's usage to emit, skipping all-zero accounting.
+func (u *usageProvider) report(ctx context.Context, usage llm.Usage) {
+	if u.emit == nil {
+		return
+	}
+	d := UsageDetail{
+		Model:           u.model,
+		InputTokens:     int64(usage.InputTokens),
+		OutputTokens:    int64(usage.OutputTokens),
+		CacheReadTokens: int64(usage.CacheReadTokens),
+	}
+	if d.InputTokens == 0 && d.OutputTokens == 0 && d.CacheReadTokens == 0 {
+		return
+	}
+	u.emit(ctx, d)
+}
+
+// withSessionRole returns a provider that tags every call's context with
+// role before delegating — used for the judge prover, whose provider calls
+// do not flow through a role-tagged loop session.
+func withSessionRole(p llm.Provider, role string) llm.Provider {
+	return roleProvider{inner: p, role: role}
+}
+
+type roleProvider struct {
+	inner llm.Provider
+	role  string
+}
+
+func (r roleProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return r.inner.Complete(WithRole(ctx, r.role), req)
+}
+
+func (r roleProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return r.inner.Stream(WithRole(ctx, r.role), req)
+}
+
+// usageDetailJSON marshals the structured token counts in the exact shape
+// the store's AppendUsage/UsageTotals contract defines — usage rows are
+// activity rows of kind "usage" whose detail parses back into the totals.
+func usageDetailJSON(d UsageDetail) (string, error) {
+	b, err := json.Marshal(map[string]any{
+		"model":             d.Model,
+		"input_tokens":      d.InputTokens,
+		"output_tokens":     d.OutputTokens,
+		"cache_read_tokens": d.CacheReadTokens,
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// recordUsage appends one usage ledger row and emits the usage Event with
+// the row's id (the emit contract: Event.ID == the persisted activity id).
+//
+// The row is written through AppendActivity — not AppendUsage — because
+// AppendUsage returns no row id, and Event.ID must be the persisted id the
+// SSE stream replays. It writes the same kind ("usage"), the same
+// detail-JSON contract, and the same empty tool/summary columns as
+// AppendUsage, so UsageTotals aggregates the two paths identically.
+func (s *state) recordUsage(ctx context.Context, d UsageDetail) {
+	role := RoleFromContext(ctx)
+	if role == "" {
+		role = defaultUsageRole
+	}
+	detail, err := usageDetailJSON(d)
+	if err != nil {
+		s.logf("usage row: marshalling counts: %v", err)
+		return
+	}
+	summary := fmt.Sprintf("usage: model=%s in=%d out=%d cache_read=%d",
+		d.Model, d.InputTokens, d.OutputTokens, d.CacheReadTokens)
+	// Usage rows must land even when the calling session's context was
+	// cancelled mid-flight (settle grace), hence WithoutCancel.
+	id, err := s.store.AppendActivity(context.WithoutCancel(ctx), s.cfg.TaskID, 0,
+		role, EventUsage, "", summary, detail)
+	if err != nil {
+		s.logf("usage row for %s: %v", role, err)
+		return
+	}
+	counted := d
+	s.emit(Event{
+		ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+		Kind: EventUsage, Worker: role, Tool: d.Model,
+		Summary: summary, Detail: detail, Usage: &counted,
+	})
+}

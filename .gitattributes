@@ -1,0 +1,8 @@
+# LF everywhere the tooling cares about: bash chokes on CRLF in .sh,
+# and gofmt-diffed Go should not flip line endings per platform.
+*.sh text eol=lf
+*.go text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.md text eol=lf

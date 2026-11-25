@@ -1,0 +1,941 @@
+// Package loop implements the ARTEX-anything event-driven planner/worker
+// engine loop (Phase 2 port of ARTEX server/engine.go + server/manager.go).
+//
+// Process model (docs/design/02-architecture.md): one process, one engine
+// instance per task — 1 planner loop + N worker goroutines; event-driven wake
+// on graph change with debounce, heartbeat fallback, CAS frontier claiming,
+// named cancellation causes.
+//
+// NOTE on package placement: the loop consumes store.GraphStore and
+// graphtools, and both frozen packages import package engine — so this code
+// cannot itself live in package engine (import cycle). It lives in
+// engine/loop (package loop) instead; ProviderFromEnv stays in package
+// engine (engine/provider.go).
+package loop
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/tool"
+
+	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/graphtools"
+	"github.com/artex-anything/artex-anything/engine/guard"
+	"github.com/artex-anything/artex-anything/engine/provers"
+	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/pack"
+)
+
+// AbortCause names why the engine cancelled agent runs (ARTEX
+// agent/cancelcause.go pattern, trimmed to Phase-2 causes).
+type AbortCause struct {
+	Code  string
+	Short string
+	Text  string
+}
+
+func (c *AbortCause) Error() string { return c.Text }
+
+var (
+	// AbortGoalMet fires when every goal is met (possibly via autoProve):
+	// running workers are cancelled; after a bounded settle grace the loop
+	// sweeps intents still `running` to `stopped` (see complete) so a
+	// settled task never shows intents stuck in flight.
+	AbortGoalMet = &AbortCause{Code: "goal_met", Short: "all goals met",
+		Text: "planner judged all goals met; task complete"}
+	// AbortMaxRounds fires when the planner exhausts Config.MaxRounds.
+	AbortMaxRounds = &AbortCause{Code: "max_rounds", Short: "planner round budget exhausted",
+		Text: "planner round budget exhausted"}
+	// AbortGoalless fires when the task has no open goal and no active
+	// intent (goalless branch: nothing left to wait for or plan).
+	AbortGoalless = &AbortCause{Code: "goalless", Short: "no open goal, no active intent",
+		Text: "no open goal and no active intent; task settled"}
+	// AbortEngineError fires when session construction fails (prompt render,
+	// tool wiring): an engine bug or misconfiguration, not a task outcome.
+	AbortEngineError = &AbortCause{Code: "engine_error", Short: "engine infrastructure error",
+		Text: "engine infrastructure error; task failed"}
+)
+
+// Tuning defaults (ARTEX values; docs/design/00-domainpack.md §4). The
+// heartbeat default here is 60s — Phase 2 runs small tasks; the pack schema
+// default of 600s applies when a pack explicitly wants long heartbeats.
+const (
+	DefaultDebounceMs       = 800
+	DefaultHeartbeatSeconds = 60
+	DefaultWorkers          = 2
+	DefaultFrontierTopN     = 20
+	DefaultMaxRounds        = 25
+)
+
+// doneChannelSize bounds the NotifyDone buffer (graphtools Deps.NotifyDone
+// sends non-blocking; overflow is dropped with a log line).
+const doneChannelSize = 64
+
+// settleGrace bounds how long complete waits for cancelled workers to land
+// intents they can still finish before sweeping the leftovers (a worker
+// between turns settles its intent normally; one stuck inside a
+// ctx-ignoring tool is swept instead of hanging the run).
+const settleGrace = 2 * time.Second
+
+// Config configures one engine run over one pre-created task.
+//
+// The task must already exist: the caller (e.g. cmd/golden) calls
+// store.CreateTask and passes TaskID — Run does not create it. graphtools
+// seeds the origin fact if absent.
+type Config struct {
+	// Pack is the loaded domain pack.
+	Pack *pack.Pack
+	// PackDir is the pack bundle directory (prompt paths resolve against
+	// it). Leave empty when roles declare no prompt files.
+	PackDir string
+	// Store is the graph store (sqlite in Phase 2; tests may fake it).
+	Store store.GraphStore
+	// TaskID is the pre-created task to run.
+	TaskID int64
+	// Provider is the LLM backend shared by planner and workers
+	// (engine.ProviderFromEnv, or a fake in tests).
+	Provider llm.Provider
+	// WorkDir is the agents' bash/tool working directory (the target repo
+	// for the dev pack). Empty defaults to the process working directory.
+	WorkDir string
+	// ArtifactsDir is where agents spill bulky outputs (rendered into the
+	// code-owned prompt tail). Empty defaults to <WorkDir>/.artex/task-<id>.
+	ArtifactsDir string
+	// MaxRounds caps planner rounds; <=0 uses DefaultMaxRounds (25).
+	MaxRounds int
+	// Tuning carries the pack's engine constants; zero values fall back to
+	// the ARTEX defaults above.
+	Tuning pack.TuningSpec
+	// SeedOriginGoal seeds an open goal node from the task's Goal when the
+	// graph has none (criteria=task goal, prover=pack goalTemplate.prover),
+	// so the run can settle as goal_met instead of a goalless stop that
+	// verifies nothing. Off by default: callers that drive tasks from free
+	// text goals (e.g. cmd/golden) opt in; goalless exploration tasks keep
+	// their no-goal semantics.
+	SeedOriginGoal bool
+	// Logf receives progress logs; nil defaults to the standard logger.
+	Logf func(format string, args ...any)
+	// SettleGrace bounds how long complete (and the final Run backstop) wait
+	// for cancelled workers to land in-flight intents before sweeping or
+	// abandoning them. <=0 uses the default (2s). Servers and tests may
+	// shorten it.
+	SettleGrace time.Duration
+	// Model is the model name recorded on usage rows. llm.CompletionRequest
+	// carries no model, so the usage decorator cannot read it from the
+	// request; attribution only (empty = "unknown").
+	Model string
+
+	// Events receives one Event per activity row the loop appends (Event.ID
+	// is the persisted row id) — the live event stream for SSE consumers.
+	// nil (default) = no events, current CLI behavior.
+	Events func(Event)
+	// Hints is an optional channel of human hints injected mid-run. A
+	// arriving hint is a wake trigger selected alongside done events and
+	// the heartbeat; the pending texts are drained into the next planner
+	// wake message as "HUMAN HINT: <text>" lines. nil = never fires.
+	Hints <-chan engine.HintEvent
+	// Guard evaluates pack.GuardSpec rules against non-graph tool calls
+	// (pack CLI tools and the norma built-ins). nil = allow-all.
+	Guard *guard.Evaluator
+	// AskPolicy decides what guard "ask" rules do: AskDeny (default, CLI
+	// headless) denies; AskQueue blocks on a persisted approval.
+	AskPolicy AskPolicy
+	// Approvals is the persistence + decision surface for queued ask rules.
+	// Used only when AskPolicy == AskQueue; nil degrades queue mode to
+	// allow. See StoreApprovalSink for the store-backed implementation.
+	Approvals ApprovalSink
+}
+
+type tuned struct {
+	debounce     time.Duration
+	heartbeat    time.Duration
+	workers      int
+	frontierTopN int
+}
+
+func tune(t pack.TuningSpec) tuned {
+	out := tuned{
+		debounce:     time.Duration(t.DebounceMs) * time.Millisecond,
+		heartbeat:    time.Duration(t.HeartbeatSeconds) * time.Second,
+		workers:      t.Workers,
+		frontierTopN: t.FrontierTopN,
+	}
+	if out.debounce <= 0 {
+		out.debounce = DefaultDebounceMs * time.Millisecond
+	}
+	if out.heartbeat <= 0 {
+		out.heartbeat = DefaultHeartbeatSeconds * time.Second
+	}
+	if out.heartbeat < time.Second {
+		out.heartbeat = time.Second // floor: sub-second heartbeats burn LLM rounds
+	}
+	if out.workers <= 0 {
+		out.workers = DefaultWorkers
+	}
+	if out.frontierTopN <= 0 {
+		out.frontierTopN = DefaultFrontierTopN
+	}
+	return out
+}
+
+// state is one engine instance (one task).
+type state struct {
+	cfg          Config
+	tuning       tuned
+	store        store.GraphStore
+	gt           *graphtools.GraphTools
+	taskGoal     string
+	taskDesc     string
+	artifactsDir string
+	doneCh       chan engine.DoneEvent
+	errCh        chan error // fatal infrastructure errors (prompt render etc.)
+	// droppedErrs counts infrastructure errors that arrived after errCh was
+	// already full (the planner aborts on the first one it receives; the
+	// rest cannot be delivered). They are logged at drop time and reported
+	// on the settle line so a silent drop is impossible.
+	droppedErrs atomic.Int64
+	cancel      context.CancelCauseFunc
+	workers     *workerSet // set by Run before the first worker starts
+	grace       time.Duration
+	start       time.Time
+	logf        func(format string, args ...any)
+	askPolicy   AskPolicy
+	hints       []string // drained into the next planner wake message
+}
+
+// Run drives the task to a terminal state and returns its result. See
+// Config for the contract (pre-created task, pack, store, provider).
+func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
+	if cfg.Pack == nil {
+		return engine.EngineResult{}, errors.New("loop: Config.Pack is nil")
+	}
+	if cfg.Store == nil {
+		return engine.EngineResult{}, errors.New("loop: Config.Store is nil")
+	}
+	if cfg.Provider == nil {
+		return engine.EngineResult{}, errors.New("loop: Config.Provider is nil")
+	}
+	if cfg.TaskID <= 0 {
+		return engine.EngineResult{}, errors.New("loop: Config.TaskID must be a pre-created task id")
+	}
+	if cfg.WorkDir == "" {
+		cfg.WorkDir, _ = os.Getwd()
+	}
+	if cfg.MaxRounds <= 0 {
+		cfg.MaxRounds = DefaultMaxRounds
+	}
+	if cfg.AskPolicy == "" {
+		cfg.AskPolicy = AskDeny
+	}
+	logf := cfg.Logf
+	if logf == nil {
+		logf = func(format string, args ...any) { fmt.Printf("[engine] "+format+"\n", args...) }
+	}
+
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	s := &state{
+		cfg:       cfg,
+		tuning:    tune(cfg.Tuning),
+		store:     cfg.Store,
+		doneCh:    make(chan engine.DoneEvent, doneChannelSize),
+		errCh:     make(chan error, 8),
+		grace:     cfg.SettleGrace,
+		cancel:    cancel,
+		start:     time.Now(),
+		logf:      logf,
+		askPolicy: cfg.AskPolicy,
+	}
+
+	// Usage tracking: every provider call the loop makes — planner and
+	// worker sessions (role-tagged in their context, see WithRole) and the
+	// judge prover (tagged judge below) — routes through the decorator,
+	// which appends one usage ledger row and emits the usage Event per
+	// model call.
+	s.cfg.Provider = WithUsageTracking(cfg.Provider, cfg.Model, s.recordUsage)
+
+	// Artifacts directory: agents spill bulky outputs here (prompt tail).
+	s.artifactsDir = cfg.ArtifactsDir
+	if s.artifactsDir == "" {
+		s.artifactsDir = filepath.Join(cfg.WorkDir, ".artex", fmt.Sprintf("task-%d", cfg.TaskID))
+	}
+	if err := os.MkdirAll(s.artifactsDir, 0o755); err != nil {
+		return engine.EngineResult{}, fmt.Errorf("loop: creating artifacts dir: %w", err)
+	}
+
+	// Task context for prompts ({{.Task.Goal}} etc.); best-effort.
+	if t, err := cfg.Store.GetTask(ctx, cfg.TaskID); err == nil {
+		s.taskGoal = t.Goal
+		s.taskDesc = t.Description
+	}
+
+	// Prover registry: provers.NewRegistry is strict — kinds without a
+	// builtin implementation (manual/scheduled/custom) fail the whole
+	// build, so filter to the builtin kinds first and log the skips. The
+	// judge kind shares the run's LLM provider and resolves its rubric
+	// against the pack dir.
+	buildable := make([]pack.ProverSpec, 0, len(cfg.Pack.Provers))
+	for _, sp := range cfg.Pack.Provers {
+		switch sp.Kind {
+		case "command", "test-parser", "judge":
+			buildable = append(buildable, sp)
+		default:
+			logf("prover %q (kind %s) skipped: kind %s has no builtin implementation (manual/scheduled/custom)", sp.Name, sp.Kind, sp.Kind)
+		}
+	}
+	reg, err := provers.NewRegistry(buildable,
+		provers.WithArtifactsDir(s.artifactsDir),
+		provers.WithTimeout(10*time.Minute),
+		provers.WithProvider(withSessionRole(s.cfg.Provider, "judge")),
+		provers.WithPackDir(cfg.PackDir))
+	if err != nil {
+		return engine.EngineResult{}, fmt.Errorf("loop: building prover registry: %w", err)
+	}
+
+	// One GraphTools per task; NotifyDone wakes the planner loop (edge
+	// trigger), Provers plugs the pack-declared provers into prove_goal.
+	gt, err := graphtools.Build(cfg.Pack, cfg.Store, cfg.TaskID, graphtools.Deps{
+		NotifyDone:    s.notifyDone,
+		NotifyFinding: func(intentID int64, summary string) { logf("finding from intent #%d: %s", intentID, summary) },
+		Provers:       &proverResolver{reg: reg, pack: cfg.Pack, logf: logf},
+	})
+	if err != nil {
+		return engine.EngineResult{}, fmt.Errorf("loop: building graphtools: %w", err)
+	}
+	s.gt = gt
+
+	// Seed the origin goal (mirror of graphtools' origin fact): every task
+	// has a top-level goal, and without at least one goal node the run can
+	// never settle as goal_met — only as a goalless stop that verifies
+	// nothing. The pack's goalTemplate supplies the default prover, so
+	// autoProve can verify this goal exactly like any planner-set one.
+	// Planner-created goals (set_goals) suppress the seed.
+	if cfg.SeedOriginGoal && s.taskGoal != "" {
+		if goals, err := cfg.Store.ListByKind(ctx, cfg.TaskID, "goal", 1); err == nil && len(goals) == 0 {
+			payload := map[string]any{"criteria": s.taskGoal}
+			if prover := cfg.Pack.Domain.Nodes.GoalTemplate.Prover; prover != "" {
+				payload["prover"] = prover
+			}
+			if _, err := cfg.Store.AddNode(ctx, cfg.TaskID, "goal", payload, 0, "open", "origin"); err != nil {
+				logf("seeding origin goal: %v", err)
+			} else {
+				logf("seeded origin goal: %s", truncRunes(s.taskGoal, 120))
+			}
+		}
+	}
+
+	if err := cfg.Store.SetTaskStatus(ctx, cfg.TaskID, "running"); err != nil {
+		logf("setting task status running: %v", err)
+	}
+
+	// Workers: N goroutines claiming from the frontier (CAS; first success
+	// wins). They exit when the run context is cancelled.
+	ws := newWorkerSet()
+	s.workers = ws
+	ws.start(s.tuning.workers)
+	for i := 0; i < s.tuning.workers; i++ {
+		go func(n int) {
+			defer ws.finish()
+			s.workerLoop(ctx, fmt.Sprintf("worker-%d", n))
+		}(i)
+	}
+
+	res, rerr := s.plannerLoop(ctx)
+
+	// Backstop: complete() already cancelled the workers under a named
+	// cause, waited the settle grace, and swept leftover running intents;
+	// this bounds any path that ever returns without completing.
+	cancel(completionCause(res.Reason, rerr))
+	waitTimeout(s.workers, s.grace, logf)
+	return res, rerr
+}
+
+// workerSet tracks the worker pool. done is closed by the LAST worker to
+// exit, so the bounded wait below is a plain select with no monitor
+// goroutine of its own — a timed-out wait leaves nothing behind, and
+// repeated runs whose workers are stuck in ctx-ignoring tools accumulate
+// only the stuck workers themselves (the old sync.WaitGroup + wg.Wait()
+// monitor leaked one blocked goroutine per Run).
+type workerSet struct {
+	mu   sync.Mutex
+	live int
+	done chan struct{}
+}
+
+func newWorkerSet() *workerSet {
+	return &workerSet{done: make(chan struct{})}
+}
+
+// start registers n workers before any of them is spawned.
+func (ws *workerSet) start(n int) {
+	ws.mu.Lock()
+	ws.live += n
+	ws.mu.Unlock()
+}
+
+// finish is each worker's exit path; the last one closes done.
+func (ws *workerSet) finish() {
+	ws.mu.Lock()
+	ws.live--
+	last := ws.live == 0
+	ws.mu.Unlock()
+	if last {
+		close(ws.done)
+	}
+}
+
+// waitTimeout waits up to d for the worker pool to drain, reporting whether
+// it did. A worker stuck in a ctx-ignoring tool is abandoned rather than
+// hanging the run; because ws.done is closed by the exiting worker itself,
+// the abandoned wait leaves no goroutine behind.
+func waitTimeout(ws *workerSet, d time.Duration, logf func(string, ...any)) bool {
+	if ws == nil {
+		return true
+	}
+	select {
+	case <-ws.done:
+		return true
+	case <-time.After(d):
+		logf("workers did not settle within %s; abandoning", d)
+		return false
+	}
+}
+
+func completionCause(reason engine.TerminalReason, rerr error) error {
+	if rerr != nil {
+		return rerr
+	}
+	switch reason {
+	case engine.TerminalGoalMet:
+		return AbortGoalMet
+	case engine.TerminalMaxTurns:
+		return AbortMaxRounds
+	case engine.TerminalStopped:
+		return AbortGoalless
+	}
+	return nil
+}
+
+// notifyDone is the graphtools Deps.NotifyDone callback: buffered,
+// non-blocking send; the planner loop drains it with a debounce window.
+func (s *state) notifyDone(ev engine.DoneEvent) {
+	select {
+	case s.doneCh <- ev:
+	default:
+		s.logf("done channel full; dropping DoneEvent for intent #%d", ev.IntentID)
+	}
+}
+
+// failInfra records a worker infrastructure failure (prompt render, tool
+// wiring). Every failure is logged HERE — not only the one the planner
+// drains — because errCh has a fixed buffer and the planner aborts on the
+// first error it receives: any further failure would vanish silently. A
+// failure that found no buffer room is additionally counted and reported
+// on the settle line (infra_errors_dropped), so a drop is never invisible.
+func (s *state) failInfra(err error) {
+	s.logf("infrastructure failure: %v", err)
+	select {
+	case s.errCh <- err:
+		return
+	default:
+	}
+	n := s.droppedErrs.Add(1)
+	s.logf("error channel full; infrastructure error #%d never reached the planner (surfaced on the settle line)", n)
+}
+
+// plannerLoop is the event-driven wake loop: seed round at entry, then edge
+// (DoneEvent) with debounce drain and heartbeat fallback.
+func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
+	heartbeat := time.NewTimer(s.tuning.heartbeat)
+	defer heartbeat.Stop()
+
+	var pending []engine.DoneEvent
+	rounds := 0
+
+	// Seed round (ARTEX Run kicks the first plan unless the frontier is
+	// already populated): a fresh task has no events and no heartbeat due,
+	// so the first wake happens here, unconditionally.
+	if done, res, rerr := s.wake(ctx, nil, true, &rounds); done {
+		return res, rerr
+	}
+
+	for {
+		var events []engine.DoneEvent
+		select {
+		case <-ctx.Done():
+			cause := context.Cause(ctx)
+			return s.complete(ctx, reasonForCause(cause), statusForReason(reasonForCause(cause)), nil), nil
+		case err := <-s.errCh:
+			// A worker hit an infrastructure failure (prompt render, tool
+			// wiring): abort the run as failed rather than idling. The error
+			// itself was already logged where it occurred (failInfra — every
+			// failure, delivered or dropped).
+			s.logf("aborting run on worker infrastructure failure")
+			return s.complete(ctx, engine.TerminalError, "failed", AbortEngineError), fmt.Errorf("loop: %v", err)
+		case ev := <-s.doneCh:
+			pending = append(pending, ev)
+			// Debounce: coalesce the burst of completions into one round
+			// (ARTEX runRound drain window; fixed from drain start).
+			timer := time.NewTimer(s.tuning.debounce)
+		drain:
+			for {
+				select {
+				case ev := <-s.doneCh:
+					pending = append(pending, ev)
+				case <-timer.C:
+					break drain
+				case <-ctx.Done():
+					timer.Stop()
+					cause := context.Cause(ctx)
+					return s.complete(ctx, reasonForCause(cause), statusForReason(reasonForCause(cause)), nil), nil
+				}
+			}
+			events = pending
+			pending = nil
+		case <-heartbeat.C:
+			events = nil
+		case ev := <-s.cfg.Hints:
+			// Human hint: a wake trigger alongside done events and the
+			// heartbeat. Drain everything already queued, then wake with no
+			// done events — the pending texts reach the planner as
+			// "HUMAN HINT: <text>" lines in the wake message.
+			s.queueHint(ev.Text)
+			for {
+				select {
+				case more := <-s.cfg.Hints:
+					s.queueHint(more.Text)
+					continue
+				default:
+				}
+				break
+			}
+			events = nil
+		}
+
+		// Re-arm the heartbeat after every wake (ARTEX resetPlannerTimer).
+		if !heartbeat.Stop() {
+			select {
+			case <-heartbeat.C:
+			default:
+			}
+		}
+		heartbeat.Reset(s.tuning.heartbeat)
+
+		done, res, rerr := s.wake(ctx, events, false, &rounds)
+		if done {
+			return res, rerr
+		}
+	}
+}
+
+// wake runs one planner round (or settles the task without one).
+func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool, rounds *int) (bool, engine.EngineResult, error) {
+	// 1. Goal check first: a fully-met goal graph settles the task no
+	// matter what fired this wake (also guards the goalless branch below
+	// from misreading met goals as "no open goal").
+	if met, gm, gt, err := s.gt.GoalMet(ctx); err != nil {
+		s.logf("goal check: %v", err)
+	} else if met && gt > 0 {
+		s.logf("all goals met (%d/%d)", gm, gt)
+		return true, s.complete(ctx, engine.TerminalGoalMet, "done", AbortGoalMet), nil
+	}
+
+	// 2. Goalless branch (ARTEX runRound): no open goal at all. On the very
+	// first wake we still force one planner round (the seed round — the
+	// planner turns the task description into goals/intents).
+	active, _ := s.store.HasActiveIntent(ctx, s.cfg.TaskID)
+	openGoal, _ := s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	if !first && !openGoal && !active {
+		return true, s.complete(ctx, engine.TerminalStopped, "done", AbortGoalless), nil
+	}
+
+	// 3. Round budget.
+	if *rounds >= s.cfg.MaxRounds {
+		s.logf("planner round budget (%d) exhausted", s.cfg.MaxRounds)
+		return true, s.complete(ctx, engine.TerminalMaxTurns, "stopped", AbortMaxRounds), nil
+	}
+
+	// 4. Hard floor: goal still open, nothing running or queued → the task
+	// is stalled; the planner MUST emit an intent this round.
+	stalled := openGoal && !active
+
+	// 5. Run the round.
+	*rounds++
+	roundSummary := fmt.Sprintf("planner round %d (%s)", *rounds, wakeSource(events, stalled))
+	if id, err := s.store.AppendActivity(ctx, s.cfg.TaskID, 0, "planner", "round", "", roundSummary, ""); err != nil {
+		s.logf("round activity: %v", err)
+	} else {
+		s.emit(Event{
+			ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+			Kind: EventRound, Worker: "planner", Summary: roundSummary,
+		})
+	}
+	if err := s.runPlannerRound(ctx, events, stalled); err != nil {
+		if ctx.Err() != nil {
+			return true, s.complete(ctx, reasonForCause(context.Cause(ctx)), statusForReason(reasonForCause(context.Cause(ctx))), nil), nil
+		}
+		if isInfra(err) {
+			// Session construction failed (prompt render, tool wiring): this
+			// is an engine bug or misconfiguration — fail the task instead of
+			// settling it as a normal stop.
+			s.logf("planner round %d infrastructure failure: %v", *rounds, err)
+			return true, s.complete(ctx, engine.TerminalError, "failed", AbortEngineError), fmt.Errorf("loop: planner round %d failed: %w", *rounds, err)
+		}
+		// Provider/API-level errors stay round-level: the next wake (edge or
+		// heartbeat) retries.
+		s.logf("planner round %d failed: %v", *rounds, err)
+	}
+
+	// 6. Post-round settle check: goal met → done; planner added nothing
+	// and nothing is running → goalless done (avoids idling until the next
+	// heartbeat just to notice the frontier drained).
+	if met, gm, gt, err := s.gt.GoalMet(ctx); err == nil && met && gt > 0 {
+		s.logf("all goals met after round %d (%d/%d)", *rounds, gm, gt)
+		return true, s.complete(ctx, engine.TerminalGoalMet, "done", AbortGoalMet), nil
+	}
+	active, _ = s.store.HasActiveIntent(ctx, s.cfg.TaskID)
+	openGoal, _ = s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	if !openGoal && !active {
+		return true, s.complete(ctx, engine.TerminalStopped, "done", AbortGoalless), nil
+	}
+	return false, engine.EngineResult{}, nil
+}
+
+func wakeSource(events []engine.DoneEvent, stalled bool) string {
+	switch {
+	case len(events) > 0:
+		return fmt.Sprintf("edge, %d done event(s)", len(events))
+	case stalled:
+		return "stalled"
+	default:
+		return "heartbeat/startup"
+	}
+}
+
+// complete settles the task: cancels workers (via the run context cause),
+// gives them a bounded grace to land finishable intents, sweeps any intent
+// still `running` to `stopped`, THEN persists the terminal status and
+// assembles the result from graphtools counts + store queries.
+func (s *state) complete(ctx context.Context, reason engine.TerminalReason, status string, cause error) engine.EngineResult {
+	s.cancel(cause)
+	// Settle grace: cancelled workers get a short window to finish intents
+	// they can still land (a worker between turns settles its intent
+	// normally through this window). Bounded: a worker stuck in a
+	// ctx-ignoring tool must not hang the run.
+	if s.workers != nil {
+		waitTimeout(s.workers, s.grace, s.logf)
+	}
+	// Sweep before the task is marked done: after the grace there is no
+	// worker left that could progress a running intent, so leaving it
+	// `running` would make the trail claim work is in flight on a finished
+	// task.
+	s.sweepRunningIntents()
+	qctx := context.WithoutCancel(ctx) // queries outlive the cancelled run context
+	if err := s.store.SetTaskStatus(qctx, s.cfg.TaskID, status); err != nil {
+		s.logf("setting task status %s: %v", status, err)
+	}
+	res := engine.EngineResult{
+		TaskID:   s.cfg.TaskID,
+		Reason:   reason,
+		Duration: time.Since(s.start),
+	}
+	if _, gm, gt, err := s.gt.GoalMet(qctx); err == nil {
+		res.GoalsMet, res.GoalsTotal = gm, gt
+	}
+	wc := s.gt.WriteCounts()
+	res.Facts, res.Findings = wc.Facts, wc.Findings
+	if intents, err := s.store.ListByKind(qctx, s.cfg.TaskID, "intent", 1000); err == nil {
+		for _, in := range intents {
+			switch in.State {
+			case "done":
+				res.IntentsDone++
+			case "blocked", "exhausted", "stopped":
+				res.IntentsFailed++
+			}
+		}
+	}
+	s.logf("task %d settled: reason=%s status=%s intents done=%d failed=%d facts=%d findings=%d infra_errors_dropped=%d in %s",
+		s.cfg.TaskID, reason, status, res.IntentsDone, res.IntentsFailed, res.Facts, res.Findings, s.droppedErrs.Load(), res.Duration)
+	return res
+}
+
+// sweepRunningIntents CASes every intent still in state `running` to
+// `stopped` (the existing ARTEX terminal taxonomy — no new state). Called
+// from complete after the worker pool has been cancelled and its settle
+// grace expired: a `running` intent at this point belongs to a worker that
+// will never return (cancelled mid-intent, or stuck in a ctx-ignoring
+// tool), and leaving it `running` strands the trail with phantom in-flight
+// work. Each sweep is logged and journalled to the activity log. CAS (not a
+// blind write) so an intent a worker lands concurrently in the grace window
+// is left untouched.
+func (s *state) sweepRunningIntents() {
+	qctx := context.WithoutCancel(context.Background()) // outlives the cancelled run context
+	intents, err := s.store.ListByKind(qctx, s.cfg.TaskID, "intent", 1000)
+	if err != nil {
+		s.logf("sweep: listing intents: %v", err)
+		return
+	}
+	for _, in := range intents {
+		if in.State != "running" {
+			continue
+		}
+		ok, err := s.store.CompareAndSetIntentState(qctx, s.cfg.TaskID, in.ID, "running", "stopped")
+		if err != nil {
+			s.logf("sweep: intent #%d running→stopped: %v", in.ID, err)
+			continue
+		}
+		if !ok {
+			continue // a worker landed it during the grace window after all
+		}
+		s.logf("sweep: intent #%d (%s) running→stopped: worker did not settle before task completion", in.ID, nodeSummary(in))
+		sweepSummary := fmt.Sprintf("intent #%d swept running→stopped at task settle", in.ID)
+		if id, err := s.store.AppendActivity(qctx, s.cfg.TaskID, in.ID, "engine", "sweep", "", sweepSummary, ""); err != nil {
+			s.logf("sweep: activity for intent #%d: %v", in.ID, err)
+		} else {
+			s.emit(Event{
+				ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+				Kind: EventSweep, Worker: "engine", NodeID: in.ID, Summary: sweepSummary,
+			})
+		}
+	}
+}
+
+// queueHint parks a human hint text for the next planner wake message
+// (plannerWakeMessage drains it). Called from the planner loop's Hints
+// branch only — single goroutine, no lock needed.
+func (s *state) queueHint(text string) {
+	if text == "" {
+		return
+	}
+	s.hints = append(s.hints, text)
+	s.logf("hint received: %s", truncRunes(text, 120))
+}
+
+// takeHints drains the pending hints (single consumer).
+func (s *state) takeHints() []string {
+	if len(s.hints) == 0 {
+		return nil
+	}
+	out := s.hints
+	s.hints = nil
+	return out
+}
+
+// reasonForCause maps a cancellation cause to a terminal reason.
+func reasonForCause(err error) engine.TerminalReason {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return engine.TerminalTimeout
+	}
+	var ab *AbortCause
+	if errors.As(err, &ab) {
+		switch ab.Code {
+		case AbortGoalMet.Code:
+			return engine.TerminalGoalMet
+		case AbortMaxRounds.Code:
+			return engine.TerminalMaxTurns
+		case "engine_error":
+			return engine.TerminalError
+		}
+	}
+	return engine.TerminalStopped
+}
+
+func statusForReason(reason engine.TerminalReason) string {
+	switch reason {
+	case engine.TerminalGoalMet, engine.TerminalStopped:
+		return "done"
+	case engine.TerminalError, engine.TerminalTimeout:
+		return "failed"
+	default:
+		return "stopped"
+	}
+}
+
+// --- prover resolution adapter ------------------------------------------------
+//
+// graphtools.ProverRunner.Run carries no prover name; the goal's payload
+// (or the pack goalTemplate default) names it. proverResolver bridges the
+// two against a provers.Registry built from the pack's builtin-runnable
+// specs (kind command | test-parser | judge).
+
+type proverResolver struct {
+	reg  *provers.Registry
+	pack *pack.Pack
+	logf func(format string, args ...any)
+}
+
+// Run resolves the goal's prover name and executes it.
+func (r *proverResolver) Run(ctx context.Context, taskID int64, goal engine.Node, evidence []engine.Node) (bool, string, error) {
+	name, _ := goal.Payload["prover"].(string)
+	if name == "" {
+		name = r.pack.Domain.Nodes.GoalTemplate.Prover
+	}
+	if name == "" {
+		return false, "goal declares no prover and the pack has no goalTemplate.prover default; cannot measure acceptance", nil
+	}
+	return r.reg.Run(ctx, name, taskID, goal, evidence)
+}
+
+// --- pack CLI tools ----------------------------------------------------------
+
+// packCLITools builds tool.CoreTools for the pack's kind:cli tools bound to
+// the given role (Roles empty = all roles). Other kinds (mcp, inprocess,
+// override) are Phase-3 surface and skipped with a log line.
+func (s *state) packCLITools(roleKey string) []tool.CoreTool {
+	policy := s.runPolicy()
+	var out []tool.CoreTool
+	for _, spec := range s.cfg.Pack.Tools {
+		if spec.Kind != "cli" {
+			s.logf("pack tool %q (kind %s) skipped: only kind:cli is wired in Phase 2", spec.Name, spec.Kind)
+			continue
+		}
+		if !roleMatches(spec.Roles, roleKey) {
+			continue
+		}
+		out = append(out, cliTool(spec, policy, s.cfg.WorkDir, s.logf))
+	}
+	return out
+}
+
+func roleMatches(roleList []string, role string) bool {
+	if len(roleList) == 0 {
+		return true
+	}
+	for _, r := range roleList {
+		if r == role {
+			return true
+		}
+	}
+	return false
+}
+
+// cliTool wraps one pack ToolSpec (kind:cli) as a norma CoreTool: fixed
+// command from the spec, optional "args" array appended, run in the agents'
+// working directory, output captured and size-bounded via tool.Capture.
+// Guard rules (policy) govern the call: allow passes, deny replies with the
+// rule's reason, ask denies headless or blocks on a persisted approval.
+func cliTool(spec pack.ToolSpec, policy *guardPolicy, workDir string, logf func(string, ...any)) tool.CoreTool {
+	schema := spec.Schema
+	if schema == nil {
+		schema = map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"args": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "extra arguments appended to the fixed command",
+				},
+			},
+		}
+	}
+	timeout := time.Duration(spec.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	readOnly := spec.ReadOnly != nil && *spec.ReadOnly
+	return tool.Build(tool.Spec{
+		Name:        spec.Name,
+		Description: spec.Description,
+		Prompt:      spec.Description,
+		Schema:      schema,
+		ReadOnly:    func(json.RawMessage) bool { return readOnly },
+		Permissions: func(ctx context.Context, in json.RawMessage, _ permission.Context) permission.Decision {
+			return policy.decide(ctx, spec.Name, in)
+		},
+		Run: func(ctx context.Context, in json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
+			var parsed struct {
+				Args []string `json:"args"`
+			}
+			if len(in) > 0 {
+				if err := json.Unmarshal(in, &parsed); err != nil {
+					return tool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
+				}
+			}
+			argv := append(append([]string{}, spec.Command...), parsed.Args...)
+			dir := workDir
+			if tc != nil && tc.WorkingDir != "" {
+				dir = tc.WorkingDir
+			}
+			if spec.Workdir != "" {
+				dir = filepath.Join(dir, filepath.FromSlash(spec.Workdir))
+			}
+			out, runErr := runCommand(ctx, argv, dir, timeout)
+			text := out
+			if runErr != nil {
+				text += "\n[exit] " + runErr.Error()
+				return tool.Errorf(tool.Capture(tc, text)), nil
+			}
+			return tool.Text(tool.Capture(tc, text)), nil
+		},
+	})
+}
+
+// --- shared helpers ----------------------------------------------------------
+
+// runCommand executes argv in dir with a timeout, capturing combined output.
+// The error (when non-nil) carries the exit status; output is returned
+// separately either way.
+func runCommand(ctx context.Context, argv []string, dir string, timeout time.Duration) (string, error) {
+	if len(argv) == 0 {
+		return "", errors.New("empty command")
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
+	cmd.Dir = dir
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	cmd.Env = os.Environ()
+	runErr := cmd.Run()
+	out := buf.String()
+	if runErr != nil {
+		return out, fmt.Errorf("%w (dir=%s)", runErr, dir)
+	}
+	return out, nil
+}
+
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + " …(truncated)"
+}
+
+func firstLine(s string) string {
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// nodeSummary extracts an intent's one-line summary from its payload.
+func nodeSummary(n engine.Node) string {
+	if s, ok := n.Payload["summary"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := n.Payload["title"].(string); ok && s != "" {
+		return s
+	}
+	if len(n.Payload) > 0 {
+		if b, err := json.Marshal(n.Payload); err == nil {
+			return truncRunes(string(b), 200)
+		}
+	}
+	return "?"
+}

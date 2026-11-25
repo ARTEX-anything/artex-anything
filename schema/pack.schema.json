@@ -1,0 +1,276 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://artex-anything.dev/schemas/2026-11-26/pack.schema.json",
+  "title": "ARTEX-anything domain pack manifest",
+  "type": "object",
+  "required": ["apiVersion", "name", "version"],
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": { "const": "artex-anything.dev/v1alpha1" },
+    "$schema": { "type": "string", "format": "uri" },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
+      "maxLength": 64
+    },
+    "version": { "type": "string", "$comment": "SemVer; refined by semantic pass" },
+    "requires": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "engine": { "type": "string", "$comment": "Terraform-style constraint, e.g. '>=0.1 <1.0'" }
+      }
+    },
+    "description": { "type": "string", "maxLength": 1024 },
+    "license": { "type": "string", "$comment": "SPDX expression" },
+    "keywords": { "type": "array", "items": { "type": "string" }, "maxItems": 10 },
+    "author": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "properties": { "name": { "type": "string" }, "email": { "type": "string" }, "url": { "type": "string" } }
+        }
+      ]
+    },
+
+    "domain": { "$ref": "#/definitions/domain" },
+    "roles": { "type": "array", "items": { "$ref": "#/definitions/role" }, "minItems": 3 },
+    "tools": { "type": "array", "items": { "$ref": "#/definitions/tool" } },
+    "provers": { "type": "array", "items": { "$ref": "#/definitions/prover" } },
+    "enrichment": { "type": "array", "items": { "$ref": "#/definitions/enrichJob" } },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" },
+          "builtin": { "type": "boolean" },
+          "fromProver": { "type": "string" }
+        }
+      }
+    },
+    "guard": { "$ref": "#/definitions/guard" },
+    "tuning": { "$ref": "#/definitions/tuning" },
+    "variables": { "type": "array", "items": { "$ref": "#/definitions/variable" } }
+  },
+
+  "definitions": {
+    "entityType": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+        "label": { "type": "string" },
+        "description": { "type": "string" },
+        "dedupKey": {
+          "type": "array",
+          "items": { "type": "string", "$comment": "payload field path; must resolve against payloadSchema or engine common fields (semantic pass)" },
+          "minItems": 1
+        },
+        "softIdentity": { "type": "boolean", "default": false },
+        "parents": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "domain": {
+      "type": "object",
+      "required": ["entities"],
+      "additionalProperties": false,
+      "properties": {
+        "entities": { "type": "array", "items": { "$ref": "#/definitions/entityType" } },
+        "nodes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "payloadSchemas": {
+              "type": "object",
+              "$comment": "keys limited to the six reserved kinds (semantic pass)",
+              "propertyNames": { "enum": ["goal", "intent", "fact", "finding", "hint", "digest"] },
+              "additionalProperties": { "type": "object", "$comment": "JSON Schema for the kind's payload" }
+            },
+            "stateExtensions": {
+              "type": "object",
+              "propertyNames": { "enum": ["goal", "intent", "fact", "finding", "hint", "digest"] },
+              "additionalProperties": { "type": "array", "items": { "type": "string", "pattern": "^[a-z-]+$" } }
+            },
+            "goalTemplate": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "prover": { "type": "string" },
+                "autoProve": { "type": "boolean", "default": false },
+                "fields": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["name", "type"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "type": { "enum": ["string", "number", "boolean", "object", "array"] },
+                      "required": { "type": "boolean" },
+                      "description": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "edges": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "extraRelations": {
+              "type": "array",
+              "items": { "type": "string", "pattern": "^[a-z_]+$", "$comment": "reserved: spawns derived_from yields proves covers" }
+            }
+          }
+        }
+      }
+    },
+    "role": {
+      "type": "object",
+      "required": ["key", "kind", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "$comment": "reserved: planner worker main" },
+        "kind": { "enum": ["planner", "worker", "main", "custom"] },
+        "prompt": { "type": "string", "$comment": "path relative to pack root; must exist (semantic pass)" },
+        "tools": { "type": "array", "items": { "type": "string" } },
+        "phases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "tools"],
+            "properties": { "name": { "type": "string" }, "tools": { "type": "array", "items": { "type": "string" } } }
+          }
+        },
+        "maxTurns": { "type": "integer", "minimum": 1 },
+        "runSeconds": { "type": "integer", "minimum": 30 },
+        "llmProfile": { "type": "string" },
+        "wrapup": { "type": "string", "$comment": "settlement prompt path" }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "required": ["name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+        "kind": { "enum": ["mcp", "cli", "inprocess", "override"] },
+        "description": { "type": "string" },
+        "schema": { "type": "object", "$comment": "JSON Schema" },
+        "roles": { "type": "array", "items": { "type": "string" } },
+        "readOnly": { "type": "boolean" },
+        "deferred": { "type": "boolean", "default": false },
+        "defaults": { "type": "object" },
+        "builtin": { "type": "string", "$comment": "kind: inprocess — engine builtin handler id, e.g. verified-edit" },
+        "feedback": { "type": "string", "$comment": "verified-mutation feedback formatter id" },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "workdir": { "type": "string" },
+        "outputFormat": { "enum": ["text", "go-test-json", "junit", "jest", "json"] },
+        "timeoutSec": { "type": "integer", "minimum": 1 },
+        "mcpServer": { "type": "string" },
+        "mcpTool": { "type": "string" },
+        "target": { "type": "string", "$comment": "kind: override — engine tool name being overridden" }
+      }
+    },
+    "prover": {
+      "type": "object",
+      "required": ["name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+        "kind": { "enum": ["command", "test-parser", "judge", "manual", "scheduled", "custom"] },
+        "cost": { "enum": ["cheap", "moderate", "expensive"], "default": "moderate" },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "workdir": { "type": "string" },
+        "passWhen": { "enum": ["exitZero", "parse"] },
+        "format": { "enum": ["go-test-json", "junit", "jest"] },
+        "baseline": { "type": "boolean", "default": false },
+        "rubric": { "type": "string", "$comment": "kind: judge — policy body path (semantic pass: must exist)" },
+        "model": { "type": "object" },
+        "approvers": { "type": "array", "items": { "type": "string" } },
+        "handler": { "type": "string", "$comment": "kind: custom — registered Go prover name" }
+      }
+    },
+    "enrichJob": {
+      "type": "object",
+      "required": ["name", "entityTypes"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string" },
+        "entityTypes": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "cooldownSeconds": { "type": "integer", "minimum": 30, "default": 300 },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "builtin": { "type": "string" }
+      }
+    },
+    "guard": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabledTools": { "type": "array", "items": { "type": "string" } },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["action", "match"],
+            "additionalProperties": false,
+            "properties": {
+              "action": { "enum": ["allow", "ask", "deny"] },
+              "match": {
+                "type": "object",
+                "properties": {
+                  "tool": { "type": "string" },
+                  "input": { "type": "string", "$comment": "regex or substring over serialized input" }
+                }
+              },
+              "reason": { "type": "string" },
+              "timeoutSeconds": { "type": "integer" }
+            }
+          }
+        },
+        "judgePolicy": { "type": "string", "$comment": "policy body path; envelope engine-owned" }
+      }
+    },
+    "tuning": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "debounceMs": { "type": "integer", "minimum": 100, "default": 800 },
+        "heartbeatSeconds": { "type": "integer", "minimum": 60, "default": 600 },
+        "frontierTopN": { "type": "integer", "minimum": 1, "default": 20 },
+        "workers": { "type": "integer", "minimum": 1, "default": 3 },
+        "coldRounds": { "type": "integer", "minimum": 1, "default": 6 },
+        "coldMinGroup": { "type": "integer", "minimum": 2, "default": 2 },
+        "overviewCaps": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "openIntents": { "type": "integer", "default": 30 },
+            "recentDone": { "type": "integer", "default": 12 },
+            "facts": { "type": "integer", "default": 20 },
+            "findings": { "type": "integer", "default": 10 },
+            "digests": { "type": "integer", "default": 15 }
+          }
+        }
+      }
+    },
+    "variable": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$" },
+        "description": { "type": "string" },
+        "default": { "type": "string" },
+        "required": { "type": "boolean" },
+        "secret": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}

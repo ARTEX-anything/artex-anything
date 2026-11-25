@@ -1,0 +1,79 @@
+# CI quality gate — mirrors scripts/verify.sh (the local gate) plus -race.
+#
+# NOTE: `go test -race` runs here only. The primary design machine is
+# Windows with no C toolchain (CGO_ENABLED=0), and -race requires cgo;
+# ubuntu-latest has gcc, so the race detector runs on CI Linux.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: no tracked binaries
+        # A committed binary rots instantly and bloats clones forever; the
+        # same check runs as step 0 of scripts/verify.sh.
+        run: |
+          tracked="$(git ls-files | grep -E '\.(exe|dll|so|dylib)$' || true)"
+          if [ -n "$tracked" ]; then
+            echo "tracked binaries found in git's index:" >&2
+            printf '%s\n' "$tracked" >&2
+            exit 1
+          fi
+
+      - name: grep-lint: no runtime.Caller(0) outside tests
+        # Source-location defaults (runtime.Caller) only work for `go run`
+        # from a source checkout; installed binaries must resolve paths from
+        # flags, environment, or the working directory. Tests may still use
+        # it to locate fixtures.
+        run: |
+          hits="$(grep -rn --include='*.go' 'runtime\.Caller(0)' . | grep -v '_test\.go:' || true)"
+          if [ -n "$hits" ]; then
+            echo "runtime.Caller(0) found outside _test.go files:" >&2
+            printf '%s\n' "$hits" >&2
+            exit 1
+          fi
+
+      - name: gofmt (no unformatted files allowed)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt found unformatted files:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: staticcheck
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@latest
+          "$(go env GOPATH)/bin/staticcheck" ./...
+
+      - name: build
+        run: go build ./...
+
+      - name: test (race, CGO_ENABLED=1)
+        # -race is CI-only (see header comment); CGO must be enabled for it.
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+      - name: test (CGO_ENABLED=0, matches local gate)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...

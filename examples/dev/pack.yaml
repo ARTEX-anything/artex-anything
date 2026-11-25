@@ -1,0 +1,155 @@
+# ARTEX-anything domain pack: software development (Phase 2 reference pack)
+# Skeleton — the first hand-built pack; becomes the few-shot exemplar for
+# the Phase-4 onboarding agent. Success oracle: the repository's own tests.
+
+apiVersion: artex-anything.dev/v1alpha1
+$schema: https://artex-anything.dev/schemas/2026-11-26/pack.schema.json
+name: software-dev
+version: 0.1.0
+requires:
+  engine: ">=0.1 <1.0"
+description: Autonomous software development — implement, fix, and verify changes on a real repository.
+license: Apache-2.0
+keywords: [coding, refactoring, bugfix]
+
+domain:
+  entities:
+    - name: repo
+      label: Repository
+      dedupKey: [remote_url]
+      description: A target repository (the "company" analogue)
+    - name: file
+      label: Source file
+      dedupKey: [repo, path]
+      parents: [repo]
+      description: A file in a target repository, repo-relative path
+    - name: symbol
+      label: Symbol
+      dedupKey: [file, qualname]
+      parents: [file]
+      description: Function/type/class, identity via tree-sitter qualname
+    - name: test
+      label: Test
+      dedupKey: [file, name]
+      parents: [file]
+      description: A named test, identity from go test -json / JUnit output
+    - name: commit
+      dedupKey: [repo, sha]
+      parents: [repo]
+    - name: defect
+      label: Defect instance
+      softIdentity: true            # weakest identity; advisory dedup
+      parents: [symbol]
+      description: A bug instance; identity by repro signature, merged manually
+
+  nodes:
+    payloadSchemas:
+      finding:
+        type: object
+        required: [title]
+        properties:
+          title: {type: string}
+          artifact: {type: string, description: path to diff/patch produced}
+          root_cause: {type: string}
+    stateExtensions:
+      finding: [hypothesized, fixed, false-cause]
+    goalTemplate:
+      prover: tests
+      autoProve: true
+      fields:
+        - {name: criteria, type: string, required: true, description: observable acceptance criteria}
+        - {name: quant, type: object, description: 'e.g. {"tests_passing_pct": 100, "lint_clean": true}'}
+
+  edges:
+    extraRelations: [regressed]     # fact --regressed--> test (a fix that broke it)
+
+roles:
+  - key: planner
+    kind: planner
+    prompt: prompts/planner.md
+    tools: [graph_overview, set_goals, add_intent, prove_goal, list_facts, node_detail,
+            get_worker_trace, search_all_worker_traces, run_tests]
+    maxTurns: 40
+    phases:
+      - {name: triage, tools: [graph_overview, list_facts, node_detail, run_tests]}
+  - key: worker
+    kind: worker
+    prompt: prompts/worker.md
+    tools: [edit_file, run_build, run_tests, record_fact, insert_entities,
+            search_all_worker_traces]
+    maxTurns: 60
+  - key: main
+    kind: main
+    prompt: prompts/main.md
+
+tools:
+  - name: edit_file                  # the verified mutation tool (ACI-critical)
+    kind: inprocess
+    builtin: verified-edit
+    feedback: syntax-check           # revert + report on syntax failure
+    roles: [worker]
+  - name: run_build
+    kind: cli
+    command: [go, build, ./...]
+    outputFormat: text
+    timeoutSec: 120
+    roles: [worker]
+  - name: run_tests
+    kind: cli
+    command: [go, test, "-json", ./...]
+    outputFormat: go-test-json       # structured per-test results
+    timeoutSec: 600
+    roles: [worker, planner]
+  - name: git_commit
+    kind: cli
+    command: [git, commit]           # permission-gated via guard rules
+    roles: [worker]
+
+provers:
+  - name: build
+    kind: command
+    command: [go, build, ./...]
+    passWhen: exitZero
+    cost: cheap
+  - name: tests
+    kind: test-parser
+    command: [go, test, "-json", ./...]
+    format: go-test-json
+    baseline: true                   # fail-to-pass / pass-to-pass diffing
+    cost: expensive
+  - name: readability
+    kind: judge                      # fuzzy goals ("refactor for readability")
+    rubric: policies/readability-rubric.md
+    cost: expensive
+  - name: human-signoff
+    kind: manual
+    approvers: [main]
+
+enrichment:
+  - name: symbol-index
+    entityTypes: [file]
+    cooldownSeconds: 300
+    command: [tools/symindex, "{{ARTIFACTS_DIR}}"]   # emits JSON entity payloads
+  - name: ci-status
+    entityTypes: [commit]
+    builtin: github-ci
+
+metrics:
+  - {name: coverage, builtin: true}              # scoped entities ⋈ fact-anchored
+  - {name: tests_passing, fromProver: tests}
+
+guard:
+  enabledTools: [Bash, Edit, Write, MultiEdit, edit_file, run_tests, run_build, git_commit]
+  rules:
+    - {action: deny, match: {tool: Bash, input: "rm\\s+-rf\\s+/"}, reason: destructive outside workdir}
+    - {action: deny, match: {tool: Bash, input: "git push --force"}, reason: history rewrite}
+    - {action: ask,  match: {tool: git_commit}, reason: creates a commit}
+    - {action: deny, match: {tool: Bash, input: "curl|wget"}, reason: offline mode}
+  judgePolicy: policies/tool-judge.md
+
+tuning:
+  workers: 2              # smaller tasks than pentests; fewer parallel intents
+
+variables:
+  - {name: GITHUB_TOKEN, secret: true, required: false, description: for ci-status enrichment}
+  - {name: TEST_TIMEOUT, default: "300"}

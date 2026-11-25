@@ -1,0 +1,24 @@
+# Go build artifacts — binaries never get committed (verify.sh step 0 and CI
+# grep for tracked *.exe/*.dll/*.so/*.dylib).
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Release archives / build output (scripts/build.sh, Stage B).
+dist/
+
+# Local databases and scratch state (golden/verify runs default to $TEMP,
+# but keep stray files out anyway).
+*.db
+*.log
+
+# Node (webui arrives in Stage C). NOTE: webui/dist is deliberately NOT
+# ignored — it will carry a .gitkeep placeholder so the directory ships.
+node_modules/
+
+# Editor / OS noise.
+.DS_Store
+Thumbs.db

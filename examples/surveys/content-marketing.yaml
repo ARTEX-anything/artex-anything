@@ -1,0 +1,93 @@
+# content-marketing — example wizard answers (survey/v1alpha1)
+#
+# A content-marketing domain: the engine researches, drafts and measures
+# content for campaigns. Publishing itself stays OUT of the pack — it is an
+# external effect with side effects in the live CMS; the pack only drafts
+# and reads analytics. Re-play non-interactively with:
+#
+#   go run ./cmd/wizard -answers examples/surveys/content-marketing.yaml -out my-pack
+apiVersion: artex-anything.dev/survey/v1alpha1
+
+domain:
+  name: content-marketing
+  description: >
+    Autonomous content-marketing operations: research a campaign's audience,
+    draft content assets, and record measured performance as ground truth.
+    The agent plans and drafts; humans publish.
+  keywords: [campaign, content, audience, analytics, seo]
+  language: en
+
+entities:
+  # A campaign is identity-stable across systems: platform + campaign id.
+  - name: campaign
+    label: Campaign
+    description: A marketing campaign run on one platform, identified by the platform's own campaign id.
+    dedupKey: [platform, campaign_id]
+    softIdentity: false
+
+  # A content asset is the same thing wherever it is referenced: by url.
+  - name: content_asset
+    label: Content Asset
+    description: One published or drafted piece of content, identified by its canonical url.
+    dedupKey: [url]
+    softIdentity: false
+
+  # Audience segments are analytical constructs (taxonomy-dependent, fuzzy
+  # borders): advisory identity only — the engine dedups by resemblance and
+  # a human can merge.
+  - name: audience_segment
+    label: Audience Segment
+    description: A grouping of the audience (e.g. "returning mobile readers"); borders depend on the analytics taxonomy.
+    softIdentity: true
+
+finding:
+  extraFields:
+    - name: evidence_url
+      type: string
+      required: true
+      description: Url of the analytics report or document backing this finding.
+    - name: channel
+      type: string
+      required: false
+      description: Distribution channel the finding concerns (organic, email, social, ...).
+
+goal:
+  # Judgment domain: "the campaign analysis is good enough to act on" has no
+  # exit code — a judge prover scores it against the generated rubric (the
+  # human edits the rubric stub after generation, before first run).
+  autoProve: true
+  proverKind: judge
+  proverName: judge
+
+tools:
+  # Read-only measurement: pull a platform analytics report as JSON.
+  - name: fetch_analytics
+    description: Fetch a campaign analytics report (JSON) from the analytics CLI for a date range.
+    command: [analytics-cli, report]
+    roles: [worker]
+    outputFormat: json
+    timeoutSec: 120
+
+  # NOTE: there is deliberately NO publish tool. Publishing reaches the live
+  # CMS — an external effect the engine must not trigger autonomously; the
+  # pack stops at drafting.
+  - name: draft_content
+    description: Draft a content asset with the content CLI; writes a draft file, never publishes.
+    command: [content-cli, draft]
+    roles: [worker]
+    timeoutSec: 300
+
+guard:
+  denyPatterns:
+    - "rm -rf"
+    - "git push --force"
+  askPatterns:
+    # Network fetches leave the local workspace — ask a human first.
+    - "curl"
+    - "wget"
+
+variables:
+  - name: ANALYTICS_TOKEN
+    description: API token for the analytics CLI (read-only scope).
+    secret: true
+    required: true

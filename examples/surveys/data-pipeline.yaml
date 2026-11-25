@@ -1,0 +1,67 @@
+# data-pipeline — example wizard answers (survey/v1alpha1)
+#
+# A data-engineering domain: the engine operates and verifies data
+# pipelines, recording datasets, tables and runs as ground truth. The goal
+# has a hard, free success oracle (`make check` exits zero), so no judge is
+# needed. Re-play non-interactively with:
+#
+#   go run ./cmd/wizard -answers examples/surveys/data-pipeline.yaml -out my-pack
+apiVersion: artex-anything.dev/survey/v1alpha1
+
+domain:
+  name: data-pipeline
+  description: >
+    Autonomous data-pipeline operations: run pipelines, verify table health
+    with the repo's check suite, and record datasets, tables and runs as an
+    evolving ground-truth graph.
+  keywords: [dataset, table, pipeline, etl, data-quality]
+  language: en
+
+entities:
+  - name: dataset
+    label: Dataset
+    description: A named collection of tables in the warehouse (one project/database).
+    dedupKey: [name]
+    softIdentity: false
+
+  # A table belongs to its dataset via lineage (parents), but identity is
+  # its own qualified name.
+  - name: table
+    label: Table
+    description: One table in a dataset, identified by dataset + table name.
+    dedupKey: [dataset, name]
+    parents: [dataset]
+    softIdentity: false
+
+  - name: pipeline_run
+    label: Pipeline Run
+    description: One execution of a pipeline over a table, identified by pipeline + run id.
+    dedupKey: [pipeline, run_id]
+    parents: [table]
+    softIdentity: false
+
+goal:
+  # Hard success oracle: the repo's check suite. The engine runs it via
+  # autoProve on evidence links — pass = exit code zero, nothing subjective.
+  autoProve: true
+  proverKind: command
+  command: [make, check]
+  passWhen: exitZero
+
+tools:
+  - name: run_pipeline
+    description: Run one data pipeline via the repo Makefile (make run PIPELINE=<name>).
+    command: [make, run]
+    roles: [worker]
+    outputFormat: text
+    timeoutSec: 600
+
+guard:
+  denyPatterns:
+    # Destructive warehouse / workspace operations are never autonomous.
+    - "DROP TABLE"
+    - "rm -rf /"
+
+tuning:
+  # Pipeline runs are CPU/IO heavy; two workers, no more.
+  workers: 2

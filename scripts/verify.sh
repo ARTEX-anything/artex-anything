@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# verify.sh — the local quality gate for ARTEX-anything.
+#
+# Runs the same checks as CI (.github/workflows/ci.yml), minus -race:
+#   0. tracked binaries: no *.exe/*.dll/*.so/*.dylib in git's index
+#   1. gofmt: no unformatted files (alignment/format is enforced, not judged)
+#   2. go vet ./...
+#   3. go build ./...
+#   4. CGO_ENABLED=0 go test -count=1 ./...
+#
+# `go test -race` runs in CI only: the design machine has no C toolchain
+# (CGO_ENABLED=0), and -race requires cgo. See ci.yml for the CI side.
+#
+# Works from any cwd: resolves the repo root from the script's location.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+# Keep the Go toolchain on PATH even when invoked from non-interactive
+# shells (cron, CI without a login profile).
+if ! command -v go >/dev/null 2>&1 && [ -d "/c/Program Files/Go/bin" ]; then
+    PATH="/c/Program Files/Go/bin:$PATH"
+fi
+command -v go >/dev/null 2>&1 || { echo "verify.sh: 'go' not found on PATH" >&2; exit 1; }
+
+fail=0
+
+echo "==> tracked binaries (step 0)"
+# A committed binary rots instantly and bloats clones forever; also the
+# exact check CI runs. Skipped gracefully when git is unavailable (or the
+# tree is not a work tree) — gofmt/vet/build/test still apply.
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    tracked_bins="$(git ls-files | grep -E '\.(exe|dll|so|dylib)$' || true)"
+    if [ -n "$tracked_bins" ]; then
+        echo "tracked binaries found in git's index:" >&2
+        printf '%s\n' "$tracked_bins" >&2
+        echo "remove them: git rm --cached <file> (and check .gitignore)" >&2
+        fail=1
+    else
+        echo "    clean"
+    fi
+else
+    echo "    skipped (git unavailable or not a work tree)"
+fi
+
+echo "==> gofmt"
+unformatted="$(gofmt -l .)"
+if [ -n "$unformatted" ]; then
+    echo "gofmt found unformatted files:" >&2
+    printf '%s\n' "$unformatted" >&2
+    echo "run: gofmt -w <files>  (or: gofmt -l . && gofmt -w .)" >&2
+    fail=1
+else
+    echo "    clean"
+fi
+
+echo "==> go vet ./..."
+go vet ./...
+
+echo "==> go build ./..."
+go build ./...
+
+echo "==> go test -count=1 ./... (CGO_ENABLED=0)"
+CGO_ENABLED=0 go test -count=1 ./...
+
+if [ "$fail" -ne 0 ]; then
+    echo "verify.sh: FAILED (see output above)" >&2
+    exit 1
+fi
+echo "verify.sh: OK"
