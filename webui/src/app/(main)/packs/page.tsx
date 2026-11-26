@@ -66,9 +66,13 @@ function answersPackName(yaml: string): string | null {
 function JobSummary({ job }: { job: Job }) {
   const t = useTranslations("packs.history");
   if (job.status === "failed" && job.error) {
+    const providerIssue = job.error.includes("building provider");
     return (
       <span className="max-w-md truncate text-destructive text-xs" title={job.error}>
         {job.error}
+        {providerIssue && (
+          <span className="ml-1 text-muted-foreground"> — {t("providerHint")}</span>
+        )}
       </span>
     );
   }

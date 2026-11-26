@@ -406,7 +406,8 @@
       "noLog": "暂无日志输出",
       "inPacksHint": "已显示在上方能力包列表中",
       "verifyPassed": "校验通过 · 达到 L{level}",
-      "verifyFailed": "校验失败 · {count} 个问题"
+      "verifyFailed": "校验失败 · {count} 个问题",
+      "providerHint": "在服务端环境设置 ANTHROPIC_AUTH_TOKEN 并重启 serve"
     },
     "wizard": {
       "title": "向导 — 生成能力包",

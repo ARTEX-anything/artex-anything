@@ -406,7 +406,8 @@
       "noLog": "No log output yet",
       "inPacksHint": "Shown in the packs list above",
       "verifyPassed": "Verify passed · L{level} reached",
-      "verifyFailed": "Verify failed · {count} problems"
+      "verifyFailed": "Verify failed · {count} problems",
+      "providerHint": "set ANTHROPIC_AUTH_TOKEN in the server environment and restart serve"
     },
     "wizard": {
       "title": "Wizard — generate a pack",
