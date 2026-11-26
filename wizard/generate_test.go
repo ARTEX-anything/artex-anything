@@ -641,7 +641,7 @@ func TestZhVariantIsFullyLocalized(t *testing.T) {
 		t.Fatal(err)
 	}
 	for marker, raw := range map[string][]byte{
-		"hard floor": eplanner, "Decompose into": eplanner,
+		"hard floor": eplanner, "Decompose the task goal into": eplanner,
 		"single mandate": eworker, "acceptance criteria": eworker,
 	} {
 		if !strings.Contains(string(raw), marker) {
@@ -655,6 +655,115 @@ func TestZhVariantIsFullyLocalized(t *testing.T) {
 	}
 	if !strings.Contains(string(zraw), SurveyAPIVersion) {
 		t.Error("zh REVIEW.md lost the answers snapshot")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Doctrine: outcome goals only. The planner prompts pin the anti-process-goal
+// rules (task-2 run analysis: planners invented fact-count quotas, "a
+// validation script exists" goals, and duplicate intents); the worker prompt
+// pins the no-engine-DB rule. The same markers must appear in the shipped
+// dev-pack prompts so the exemplar and the templates stay in lockstep.
+// ---------------------------------------------------------------------------
+
+var outcomeGoalMarkers = []string{
+	// 1. goals are user-visible outcomes, never process metrics.
+	"measure the PROCESS instead of the DELIVERABLE",
+	"fact-count quotas",
+	// 2. goal cap.
+	"at most 2 additional goals",
+	// 3. means are intents, not goals.
+	"are INTENTS (worker work), never goals",
+	// 4. write-first-verify-once.
+	"verify ONCE with the cheapest sufficient check",
+	// 5. duplicate-intent guard.
+	"never dispatch two intents whose deliverable is the same file or artifact",
+	// fact discipline scoped to decision-changing facts.
+	"Facts serve decisions, not volume",
+}
+
+var outcomeGoalMarkersZh = []string{
+	"度量**过程**而非**交付物**的目标",
+	"事实数量配额",
+	"最多 2 个额外目标",
+	"都是**意图**（worker 的工作），绝不是目标",
+	"然后用最省的足够检查只验证一次",
+	"绝不要派发两个交付物指向同一文件或产物的意图",
+	"事实为决策服务，而不是数量",
+}
+
+var noEngineDBMarker = "do NOT attempt to inspect the engine database"
+var noEngineDBMarkerZh = "绝不要去查看引擎数据库"
+
+// doctrineContains matches a doctrine marker modulo line wrapping: prompts
+// are hand-wrapped prose, so markers are pinned as phrases, not lines.
+func doctrineContains(haystack, marker string) bool {
+	norm := func(s string) string {
+		return strings.Join(strings.Fields(s), " ")
+	}
+	return strings.Contains(norm(haystack), norm(marker))
+}
+
+func TestPlannerDoctrineOutcomeGoalsOnly(t *testing.T) {
+	for _, lang := range []string{"en", "zh"} {
+		t.Run(lang, func(t *testing.T) {
+			dir := gen(t, baseAnswers(answersOpts{kind: "command", lang: lang, withTools: true}))
+			planner, err := os.ReadFile(filepath.Join(dir, "prompts", "planner.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker, err := os.ReadFile(filepath.Join(dir, "prompts", "worker.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			markers := outcomeGoalMarkers
+			dbMarker := noEngineDBMarker
+			if lang == "zh" {
+				markers, dbMarker = outcomeGoalMarkersZh, noEngineDBMarkerZh
+			}
+			for _, marker := range markers {
+				if !doctrineContains(string(planner), marker) {
+					t.Errorf("planner prompt (%s) lost doctrine marker %q", lang, marker)
+				}
+			}
+			if !doctrineContains(string(worker), dbMarker) {
+				t.Errorf("worker prompt (%s) lost doctrine marker %q", lang, dbMarker)
+			}
+		})
+	}
+}
+
+// TestDevPackPromptsCarryDoctrineMarkers keeps examples/dev (the exemplar the
+// templates were adapted from) in lockstep with the wizard templates: both
+// must teach outcome-goals-only planning and the no-engine-DB worker rule.
+func TestDevPackPromptsCarryDoctrineMarkers(t *testing.T) {
+	planner, err := os.ReadFile(filepath.Join("..", "examples", "dev", "prompts", "planner.md"))
+	if err != nil {
+		t.Fatalf("read dev planner prompt: %v", err)
+	}
+	worker, err := os.ReadFile(filepath.Join("..", "examples", "dev", "prompts", "worker.md"))
+	if err != nil {
+		t.Fatalf("read dev worker prompt: %v", err)
+	}
+	for _, marker := range outcomeGoalMarkers {
+		if !doctrineContains(string(planner), marker) {
+			t.Errorf("dev planner prompt lost doctrine marker %q", marker)
+		}
+	}
+	if !doctrineContains(string(worker), noEngineDBMarker) {
+		t.Errorf("dev worker prompt lost doctrine marker %q", noEngineDBMarker)
+	}
+	// Positive control: zh markers must be absent from the en doctrine (they
+	// are distinct strings, so a lockstep regression cannot hide).
+	enPlanner := gen(t, baseAnswers(answersOpts{kind: "command", lang: "en"}))
+	raw, err := os.ReadFile(filepath.Join(enPlanner, "prompts", "planner.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, marker := range outcomeGoalMarkersZh {
+		if strings.Contains(string(raw), marker) {
+			t.Errorf("en planner prompt contains zh marker %q", marker)
+		}
 	}
 }
 

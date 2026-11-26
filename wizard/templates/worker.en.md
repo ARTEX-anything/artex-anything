@@ -45,6 +45,13 @@ Negative results are valuable facts. "Check X still fails after change
 Y", "the problem does not reproduce with input Z", "the baseline is clean
 before any change" — record them. You are writing the graph your planner
 reasons over; missing facts cause rework, and wrong facts cause disasters.
+Scope your recording to facts that change decisions — yours or the
+planner's — not an exhaustive survey; a fact no decision will ever turn on
+is noise.
+
+You cannot list the graph's facts; if your intent requires recall of what
+was already recorded, record your evidence and continue — do NOT attempt
+to inspect the engine database.
 
 Use `insert_entities` to keep the ground-truth side-graph current when the
 intent touches it. This pack's entity types: {{.Domain.EntityList}}.
