@@ -14,6 +14,7 @@ import type {
   MCPServer,
   MCPTool,
   MCPToolsResponse,
+  MCPUserServer,
   PackInfo,
   Task,
   UsageTotals,
@@ -1011,13 +1012,15 @@ export function usageFor(taskID: number): UsageTotals {
 // Mirrors the server's read-side registry: declarations merged with a cache
 // mirror. One enabled+cached stdio server, one disabled http server, one
 // enabled-but-dead stdio server (cached tools survive the death — the mirror
-// is only overwritten by a successful refresh).
+// is only overwritten by a successful refresh). Pack rows carry
+// source:"pack" — read-only on the registry page.
 
 export const mcpServers: MCPServer[] = [
   {
     name: "filesystem",
     pack: "research",
     dir: "research",
+    source: "pack",
     transport: "stdio",
     enabled: true,
     command: "npx -y @modelcontextprotocol/server-filesystem /data",
@@ -1029,6 +1032,7 @@ export const mcpServers: MCPServer[] = [
     name: "websearch",
     pack: "research",
     dir: "research",
+    source: "pack",
     transport: "http",
     enabled: false,
     url: "https://mcp.example.com/mcp",
@@ -1038,6 +1042,7 @@ export const mcpServers: MCPServer[] = [
     name: "dbtools",
     pack: "refactor",
     dir: "refactor",
+    source: "pack",
     transport: "stdio",
     enabled: true,
     command: "dbtools-mcp --dsn postgres://localhost/metrics",
@@ -1050,6 +1055,65 @@ export const mcpServers: MCPServer[] = [
     },
   },
 ];
+
+// ── user-level MCP servers (GET/PUT/DELETE /api/mcp/user) ────────────────────
+// Mutable in-memory store behind the three user endpoints; mcpRegistryAll()
+// merges them into the registry rows with source:"user". The seed carries
+// ${VAR} templates verbatim on purpose — the UI must show them exactly as
+// stored (never expanded, never masked).
+
+export const mcpUserServers: MCPUserServer[] = [
+  {
+    name: "zai-websearch",
+    transport: "sse",
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: ${VAR} templates are stored verbatim — the server interpolates them from its environment at connect time.
+    url: "https://api.z.ai/api/mcp/web_search/mcp?Authorization=${ZAI_WEB_SEARCH_TOKEN}",
+    headers: {
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: ${VAR} templates are stored verbatim — the server interpolates them from its environment at connect time.
+      "X-Api-Key": "${ZAI_API_KEY}",
+    },
+    enabled: true,
+  },
+];
+
+// Upsert by name (the URL identity); returns the stored spec.
+export function mcpUserPut(spec: MCPUserServer): MCPUserServer {
+  const i = mcpUserServers.findIndex((s) => s.name === spec.name);
+  if (i >= 0) {
+    mcpUserServers[i] = spec;
+  } else {
+    mcpUserServers.push(spec);
+  }
+  return spec;
+}
+
+export function mcpUserDelete(name: string): void {
+  const i = mcpUserServers.findIndex((s) => s.name === name);
+  if (i < 0) throw new Error(`unknown user server ${name}`);
+  mcpUserServers.splice(i, 1);
+}
+
+// The registry view (GET /api/mcp): pack fixtures + user rows projected onto
+// MCPServer. User rows have no pack/dir and never carry a cache mirror.
+export function mcpRegistryAll(): MCPServer[] {
+  return [
+    ...mcpServers,
+    ...mcpUserServers.map((s) => ({
+      name: s.name,
+      source: "user" as const,
+      transport: s.transport,
+      enabled: s.enabled,
+      ...(s.url ? { url: s.url } : {}),
+      ...(s.command ? { command: s.command } : {}),
+      ...(s.args?.length ? { args: s.args } : {}),
+      ...(s.env ? { env: s.env } : {}),
+      ...(s.headers ? { headers: s.headers } : {}),
+      ...(s.insecure ? { insecure: true } : {}),
+      ...(s.roles?.length ? { roles: s.roles } : {}),
+      tool_count: 0,
+    })),
+  ];
+}
 
 // Cache mirrors: key is "pack/server" (the refresh/tools routes accept the
 // canonical pack name or the dir — both map to the same key here).
@@ -1087,7 +1151,7 @@ export function mcpToolsFor(pack: string, server: string): MCPToolsResponse | nu
   const tools = mcpToolCache[`${entry.pack}/${entry.name}`];
   if (!entry.updated_at || !tools) return null; // no cache yet → 404 upstream
   return {
-    pack: entry.pack,
+    pack: entry.pack ?? entry.dir ?? pack,
     server: entry.name,
     transport: entry.transport,
     updated_at: entry.updated_at,
@@ -1109,7 +1173,7 @@ export function mcpRefresh(pack: string, server: string): MCPToolsResponse {
   entry.updated_at = new Date().toISOString();
   entry.last_health = { ok: true, checked_at: new Date().toISOString() };
   return {
-    pack: entry.pack,
+    pack: entry.pack ?? entry.dir ?? pack,
     server: entry.name,
     transport: entry.transport,
     updated_at: entry.updated_at,
@@ -1130,7 +1194,7 @@ export function mcpHealthFor(pack: string, server: string): MCPHealthCheck {
     ...(ok ? {} : { error: entry.last_health?.error ?? "connect failed" }),
   };
   return {
-    pack: entry.pack,
+    pack: entry.pack ?? entry.dir ?? pack,
     server: entry.name,
     ok,
     ...(ok ? {} : { error: entry.last_health.error }),

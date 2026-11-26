@@ -2,28 +2,46 @@
 
 import * as React from "react";
 
-import { Activity, RefreshCw, Wrench } from "lucide-react";
+import { Activity, Pencil, Plus, RefreshCw, Trash2, Wrench } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { fmtRel, fmtTime } from "@/components/function/format";
 import { SystemPageHeader } from "@/components/system-page-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { MCPHealthCheck, MCPServer, MCPTool } from "@/lib/types";
+import type { MCPHealthCheck, MCPServer, MCPTool, MCPUserServer } from "@/lib/types";
+
+import { ServerDialog } from "./server-dialog";
 
 // MCP registry: a read-side view over every pack's mcp.json, merged with the
-// pack's on-disk tools cache (GET /api/mcp). The registry never connects on
-// read — Refresh (POST …/refresh) and Health (GET …/health) are the only
-// on-demand connects; Tools reads the cache via GET /api/mcp/tools.
+// pack's on-disk tools cache (GET /api/mcp), plus user-level declarations
+// (source "user") which are editable via PUT/DELETE /api/mcp/user/{name}.
+// The registry never connects on read — Refresh (POST …/refresh) and Health
+// (GET …/health) are the only on-demand connects; Tools reads the cache via
+// GET /api/mcp/tools (pack-scoped routes, so user rows get Edit/Delete only).
 // Page structure (server table + right Sheet for the tools list + spin-on-busy
 // refresh buttons) is adapted from ARTEX's system/mcp page — see
 // webui/PROVENANCE.md; the data layer is this repo's CP3 contract.
 
-const keyOf = (s: Pick<MCPServer, "pack" | "name">) => `${s.pack}/${s.name}`;
+const keyOf = (s: Pick<MCPServer, "pack" | "name" | "source">) => `${s.pack ?? s.source ?? "?"}/${s.name}`;
+
+// The refresh/health/tools routes are pack-scoped; the UI only invokes them on
+// pack rows (user rows get Edit/Delete instead), so the fallback never fires.
+const packOf = (s: MCPServer): string => s.pack ?? "";
 
 const okBadge = "w-fit border-emerald-500/50 text-emerald-600 dark:text-emerald-400";
 const failBadge = "w-fit border-destructive/50 text-destructive";
@@ -125,6 +143,7 @@ function ToolsSheet({ server, tools, updatedAt, refreshing, onRefresh, onClose }
 
 export default function SystemMCPPage() {
   const tn = useTranslations("nav");
+  const tc = useTranslations("common");
   const t = useTranslations("system.mcp");
   const [servers, setServers] = React.useState<MCPServer[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
@@ -135,6 +154,12 @@ export default function SystemMCPPage() {
   const [toolsFor, setToolsFor] = React.useState<MCPServer | null>(null);
   const [tools, setTools] = React.useState<MCPTool[] | null>(null);
   const [toolsUpdatedAt, setToolsUpdatedAt] = React.useState("");
+  // Add/Edit dialog state: editing === null means "add".
+  const [dialogOpen, setDialogOpen] = React.useState(false);
+  const [editing, setEditing] = React.useState<MCPUserServer | null>(null);
+  // Row pending deletion (confirm dialog), plus the in-flight flag.
+  const [deleting, setDeleting] = React.useState<MCPServer | null>(null);
+  const [deletingBusy, setDeletingBusy] = React.useState(false);
 
   const load = React.useCallback(() => {
     api
@@ -153,7 +178,7 @@ export default function SystemMCPPage() {
   async function onRefresh(s: MCPServer) {
     setRefreshing(keyOf(s));
     try {
-      const r = await api.mcpRefresh(s.pack, s.name);
+      const r = await api.mcpRefresh(packOf(s), s.name);
       toast.success(t("refreshOk", { count: r.count }));
       load();
     } catch (e) {
@@ -166,7 +191,7 @@ export default function SystemMCPPage() {
   async function onHealth(s: MCPServer) {
     setProbing(keyOf(s));
     try {
-      const r = await api.mcpHealth(s.pack, s.name);
+      const r = await api.mcpHealth(packOf(s), s.name);
       setHealth((h) => ({ ...h, [keyOf(s)]: r }));
     } catch (e) {
       toast.error(`${t("healthFail")}: ${(e as Error).message}`);
@@ -182,7 +207,7 @@ export default function SystemMCPPage() {
     setTools(null);
     setToolsUpdatedAt("");
     try {
-      const r = await api.mcpTools(s.pack, s.name);
+      const r = await api.mcpTools(packOf(s), s.name);
       setTools(r.tools);
       setToolsUpdatedAt(r.updated_at);
     } catch {
@@ -194,7 +219,7 @@ export default function SystemMCPPage() {
   async function refreshToolsInSheet(s: MCPServer) {
     await onRefresh(s);
     try {
-      const r = await api.mcpTools(s.pack, s.name);
+      const r = await api.mcpTools(packOf(s), s.name);
       setTools(r.tools);
       setToolsUpdatedAt(r.updated_at);
     } catch {
@@ -206,6 +231,45 @@ export default function SystemMCPPage() {
     setToolsFor(null);
     setTools(null);
     setToolsUpdatedAt("");
+  }
+
+  function openAdd() {
+    setEditing(null);
+    setDialogOpen(true);
+  }
+
+  // A registry row back into the editable spec. Fields absent on the wire
+  // stay absent (undefined vs. empty distinguishes "unset" from "empty").
+  function openEdit(s: MCPServer) {
+    setEditing({
+      name: s.name,
+      transport: s.transport as MCPUserServer["transport"],
+      ...(s.url ? { url: s.url } : {}),
+      ...(s.command ? { command: s.command } : {}),
+      ...(s.args?.length ? { args: s.args } : {}),
+      ...(s.env ? { env: s.env } : {}),
+      ...(s.headers ? { headers: s.headers } : {}),
+      ...(s.insecure ? { insecure: true } : {}),
+      ...(s.roles?.length ? { roles: s.roles } : {}),
+      enabled: s.enabled,
+    });
+    setDialogOpen(true);
+  }
+
+  async function onDelete() {
+    const row = deleting;
+    if (!row) return;
+    setDeletingBusy(true);
+    try {
+      await api.mcpUserDelete(row.name);
+      toast.success(t("deleted", { name: row.name }));
+      setDeleting(null);
+      load();
+    } catch (e) {
+      toast.error(`${t("deleteFail")}: ${(e as Error).message}`);
+    } finally {
+      setDeletingBusy(false);
+    }
   }
 
   let tableBody: React.ReactNode;
@@ -229,6 +293,8 @@ export default function SystemMCPPage() {
     tableBody = servers.map((s) => {
       const key = keyOf(s);
       const busy = refreshing === key || probing === key;
+      // User-level rows are editable; pack rows are read-only declarations.
+      const isUser = s.source === "user";
       return (
         <TableRow key={key} className={s.enabled ? undefined : "opacity-60"}>
           <TableCell>
@@ -239,7 +305,15 @@ export default function SystemMCPPage() {
               </code>
             )}
           </TableCell>
-          <TableCell className="text-muted-foreground text-sm">{s.pack}</TableCell>
+          <TableCell>
+            {s.pack ? (
+              <span className="text-muted-foreground text-sm">{s.pack}</span>
+            ) : (
+              <Badge variant="outline" className="text-muted-foreground">
+                {t("sourceUser")}
+              </Badge>
+            )}
+          </TableCell>
           <TableCell>
             <Badge variant="outline" className="uppercase">
               {s.transport}
@@ -258,31 +332,54 @@ export default function SystemMCPPage() {
             {s.updated_at ? `${fmtTime(s.updated_at)} (${fmtRel(s.updated_at)})` : "—"}
           </TableCell>
           <TableCell>
-            <div className="flex justify-end gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-8"
-                disabled={!s.enabled || busy}
-                onClick={() => void onRefresh(s)}
-              >
-                <RefreshCwIcon spin={refreshing === key} />
-                {t("refresh")}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-8"
-                disabled={!s.enabled || busy}
-                onClick={() => void onHealth(s)}
-              >
-                <ActivityIcon spin={probing === key} />
-                {t("health")}
-              </Button>
-              <Button size="sm" variant="outline" className="h-8" onClick={() => void openTools(s)}>
-                <Wrench />
-                {t("tools")}
-              </Button>
+            <div className="flex items-center justify-end gap-1.5">
+              {isUser ? (
+                <>
+                  <Button size="sm" variant="outline" className="h-8" onClick={() => openEdit(s)}>
+                    <Pencil />
+                    {tc("edit")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 border-destructive/50 text-destructive"
+                    onClick={() => setDeleting(s)}
+                  >
+                    <Trash2 />
+                    {tc("delete")}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8"
+                    disabled={!s.enabled || busy}
+                    onClick={() => void onRefresh(s)}
+                  >
+                    <RefreshCwIcon spin={refreshing === key} />
+                    {t("refresh")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8"
+                    disabled={!s.enabled || busy}
+                    onClick={() => void onHealth(s)}
+                  >
+                    <ActivityIcon spin={probing === key} />
+                    {t("health")}
+                  </Button>
+                  <Button size="sm" variant="outline" className="h-8" onClick={() => void openTools(s)}>
+                    <Wrench />
+                    {t("tools")}
+                  </Button>
+                  <Badge variant="outline" className="text-muted-foreground">
+                    {t("packChip")}
+                  </Badge>
+                </>
+              )}
             </div>
           </TableCell>
         </TableRow>
@@ -292,7 +389,13 @@ export default function SystemMCPPage() {
 
   return (
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
-      <SystemPageHeader title={tn("mcp")} subtitle={t("subtitle")} />
+      <div className="flex items-start justify-between gap-4">
+        <SystemPageHeader title={tn("mcp")} subtitle={t("subtitle")} />
+        <Button onClick={openAdd}>
+          <Plus />
+          {t("addServer")}
+        </Button>
+      </div>
 
       <div className="rounded-lg border">
         <Table>
@@ -322,6 +425,31 @@ export default function SystemMCPPage() {
           onClose={closeTools}
         />
       )}
+
+      <ServerDialog open={dialogOpen} server={editing} onOpenChange={setDialogOpen} onSaved={load} />
+
+      <AlertDialog open={deleting !== null} onOpenChange={(o) => !o && setDeleting(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("deleteTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>{t("deleteDescription", { name: deleting?.name ?? "" })}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingBusy}>{tc("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deletingBusy}
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={(e) => {
+                // Keep the dialog mounted while the DELETE is in flight.
+                e.preventDefault();
+                void onDelete();
+              }}
+            >
+              {tc("delete")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

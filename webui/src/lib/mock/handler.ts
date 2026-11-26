@@ -4,7 +4,7 @@
 // rendering empty states. Reached via api.ts's http() when ?mock=1 (or
 // NEXT_PUBLIC_MOCK=1); component tests import mockHandle directly.
 
-import type { Event, LogLine, StreamEvent } from "@/lib/types";
+import type { Event, LogLine, MCPUserServer, StreamEvent } from "@/lib/types";
 
 import * as D from "./data";
 
@@ -178,7 +178,34 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   }
 
   // ---- mcp registry ----
-  if (method === "GET" && path === "/mcp") return { servers: D.mcpServers } as T;
+  if (method === "GET" && path === "/mcp") return { servers: D.mcpRegistryAll() } as T;
+  // ---- mcp user servers (add/edit/delete demo) ----
+  // The name in the URL is the identity; PUT upserts the full spec verbatim
+  // (${VAR} templates included), DELETE removes it. Registry rows re-derive
+  // on the next GET /mcp via mcpRegistryAll().
+  if (method === "GET" && path === "/mcp/user") return { servers: D.mcpUserServers } as T;
+  if (method === "PUT" && seg[0] === "mcp" && seg[1] === "user" && seg.length === 3) {
+    const input = parseBody(body);
+    const name = decodeURIComponent(seg[2]);
+    if (name !== String(input.name ?? "")) throw new Error("body name must match the URL name");
+    const transport = String(input.transport ?? "");
+    if (!["stdio", "http", "sse"].includes(transport)) throw new Error(`unknown transport ${transport}`);
+    if (transport === "stdio" && !String(input.command ?? "").trim()) throw new Error("command is required");
+    if (transport !== "stdio" && !String(input.url ?? "").trim()) throw new Error("url is required");
+    const spec: Record<string, unknown> = { name, transport, enabled: input.enabled !== false };
+    if (typeof input.command === "string" && input.command.trim()) spec.command = input.command.trim();
+    if (typeof input.url === "string" && input.url.trim()) spec.url = input.url.trim();
+    if (Array.isArray(input.args) && input.args.length > 0) spec.args = input.args.map(String);
+    if (input.env && typeof input.env === "object") spec.env = input.env;
+    if (input.headers && typeof input.headers === "object") spec.headers = input.headers;
+    if (input.insecure === true) spec.insecure = true;
+    if (Array.isArray(input.roles) && input.roles.length > 0) spec.roles = input.roles.map(String);
+    return D.mcpUserPut(spec as unknown as MCPUserServer) as T;
+  }
+  if (method === "DELETE" && seg[0] === "mcp" && seg[1] === "user" && seg.length === 3) {
+    D.mcpUserDelete(decodeURIComponent(seg[2]));
+    return { ok: true } as T;
+  }
   if (method === "GET" && seg[0] === "mcp" && seg[1] === "tools" && seg.length === 2) {
     const pack = query.get("pack");
     const server = query.get("server");

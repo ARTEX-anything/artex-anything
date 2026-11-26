@@ -306,17 +306,52 @@ export interface MCPHealthInfo {
   error?: string;
 }
 
+// Wire transport of an MCP server declaration.
+export type MCPTransport = "stdio" | "http" | "sse";
+
+// One user-level MCP server (GET/PUT/DELETE /api/mcp/user). Values are stored
+// verbatim: ${VAR} templates stay exactly as written — the server interpolates
+// them from its own process environment at connect time, so the UI must show
+// them as-is (never expand, never mask).
+export interface MCPUserServer {
+  name: string;
+  transport: MCPTransport;
+  url?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  insecure?: boolean;
+  // Restrict the server's tools to these roles (planner|worker|main);
+  // absent/empty = every role.
+  roles?: string[];
+  enabled: boolean;
+}
+
+export interface MCPUserServersResponse {
+  servers: MCPUserServer[];
+}
+
 // One registry entry: an mcp.json declaration merged with the pack's cache
-// mirror. tool_count 0 / absent updated_at = never refreshed.
+// mirror, or (source "user") a user-level declaration from /api/mcp/user.
+// tool_count 0 / absent updated_at = never refreshed.
 export interface MCPServer {
   name: string;
   // Canonical pack.yaml name; `dir` is the bundle directory under PacksDir.
-  pack: string;
-  dir: string;
+  // User-level rows (source "user") have no pack — both are absent.
+  pack?: string;
+  dir?: string;
+  // "pack" rows are read-only pack declarations; "user" rows are editable.
+  source?: "user" | "pack";
   transport: string; // stdio | http | sse
   enabled: boolean;
   url?: string;
   command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  headers?: Record<string, string>;
+  insecure?: boolean;
+  roles?: string[];
   tool_count: number;
   updated_at?: string;
   last_health?: MCPHealthInfo;

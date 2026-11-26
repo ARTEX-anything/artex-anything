@@ -31,6 +31,8 @@ import type {
   MCPHealthCheck,
   MCPRegistryResponse,
   MCPToolsResponse,
+  MCPUserServer,
+  MCPUserServersResponse,
   PacksResponse,
   PasswordChange,
   Task,
@@ -227,6 +229,18 @@ export const api = {
     post<MCPToolsResponse>(`/mcp/${encodeURIComponent(pack)}/${encodeURIComponent(server)}/refresh`),
   mcpHealth: (pack: string, server: string) =>
     get<MCPHealthCheck>(`/mcp/${encodeURIComponent(pack)}/${encodeURIComponent(server)}/health`),
+
+  // ---- mcp user servers ----
+  // User-level declarations live outside any pack; the name is the identity
+  // (in the URL), the body is the full spec (upsert). ${VAR} templates go over
+  // the wire verbatim — interpolation is server-side at connect time.
+  mcpUserList: () => get<MCPUserServersResponse>("/mcp/user").then((r) => ({ servers: arr(r.servers) })),
+  mcpUserPut: (name: string, spec: MCPUserServer) =>
+    http<MCPUserServer>(`/mcp/user/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify(spec),
+    }),
+  mcpUserDelete: (name: string) => del<void>(`/mcp/user/${encodeURIComponent(name)}`),
 
   // ---- server logs ----
   // SSE stream path (open via sseUrl() — EventSource can't set headers). The
