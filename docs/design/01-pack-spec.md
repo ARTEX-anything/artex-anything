@@ -102,6 +102,7 @@ tools:
     mcpServer: repo-index           # server must exist in mcp.json
     mcpTool: search
     roles: [worker, planner]
+    deferred: true                  # advertise the name, withhold the schema (see below)
   - name: run_tests                 # override existing engine tool prose
     kind: override
     description: Run the test suite; returns structured pass/fail per test.
@@ -227,6 +228,67 @@ carries no MCP keys. Format is Claude Code `.mcp.json`-compatible:
   whose `mcpServer` is not declared here is a validation error.
 - `${ENV_VAR}` expansion is reserved for command args and header values at
   runtime (same namespace as CLI tool commands — never prompts).
+
+### Role visibility & attachment (`kind: mcp`)
+
+A `kind: mcp` tool reaches a role's session only when **both** dimensions
+line up (engine/loop assembly, decision CP3-C):
+
+- **Visibility** (pack scoping): the tool's `roles:` list names the role,
+  **or** that role's `tools:` list names the tool. If neither matches, the
+  tool is not scoped to the role at all and is silently absent.
+- **Attachment** (server wiring): the server must be *attached* for the
+  role — directly bound (a `role.Tools` entry names the tool) or
+  skill-gated (a visible skill's `mcps:` frontmatter names the server).
+
+**Roles-only scoping with no attachment is skipped by design** — the engine
+journals a warning naming the tool, the role, and the server, and assembles
+without it. Rationale: an mcp tool whose server no role ever binds could
+never appear in the session's tool list anyway; a loud skip beats a silent
+phantom binding.
+
+The resulting disclosure classes for a `kind: mcp` tool:
+
+| Binding | `deferred: true` | Effect |
+|---|---|---|
+| `role.Tools` entry | no | eager — schema advertised, directly callable |
+| `role.Tools` entry | yes | deferred — name advertised, schema withheld (see below) |
+| skill `mcps:` only | no/yes | **locked** — name advertised, schema withheld, not callable until the skill is invoked |
+
+A non-deferred `kind: cli` tool is eager with `roles:` scoping alone —
+`locked` is an MCP-only class, because only a skill's `mcps:` can unlock a
+server and cli tools have no server.
+
+### Deferred tools (advertised vs unlocked)
+
+`deferred: true` on a `cli` or `mcp` tool changes disclosure, not
+permission: the schema is withheld from the model's tool list while the
+**name** is advertised in a deferred-tools block appended as the last
+system-prompt segment. The model can discover the tool (names only) and
+call it through the harness's extra-tool execution path; the session's
+`UnlockSet` gates which advertised tools are actually callable.
+
+The `UnlockSet` is always constructed explicitly during assembly. A nil set
+combined with advertised names would auto-unlock everything in the harness,
+silently defeating skill gating — so "advertised" and "unlocked" are
+independent states, and `deferred` tools are seeded unlocked while locked
+(skill-gated) tools stay out until their skill fires.
+
+### Skills (`skills/`)
+
+- Directory of [agentskills.io](https://agentskills.io) `SKILL.md` packs;
+  the directory name is the skill name and must match the frontmatter.
+- Frontmatter `mcps:` lists MCP server names (from `mcp.json`) the skill
+  gates. Servers named there are attached to every role that can see the
+  skill, and their tools assemble in the `locked` class: advertised by
+  name, schema withheld, not callable until the skill is invoked — which
+  reveals them in a follow-up block and adds them to the session's
+  `UnlockSet`. This is the lazy-load pattern: a pack can ship a server's
+  whole tool surface without paying its schema tokens until a skill call
+  asks for it.
+- Chat (fresh session per turn) replays persisted `Skill` tool_use rows
+  from the transcript so skills invoked on prior turns re-unlock their
+  tools for the new session.
 
 ## Variables & secrets
 - `secret: true` variables resolve **only from the environment** at runtime; they are never defaulted, never logged, never persisted by the loader.

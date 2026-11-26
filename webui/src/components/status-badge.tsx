@@ -1,3 +1,5 @@
+import { useTranslations } from "next-intl";
+
 import { type StatusDomain, statusMeta, type Tone, toneClasses, toneDot } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
@@ -12,7 +14,9 @@ export function StatusBadge({
   dot?: boolean;
   className?: string;
 }) {
+  const t = useTranslations("status");
   const meta = statusMeta(domain, value);
+  const label = meta.key ? t(meta.key) : value;
   return (
     <span
       className={cn(
@@ -22,7 +26,7 @@ export function StatusBadge({
       )}
     >
       {dot && <span className={cn("size-1.5 rounded-full", toneDot[meta.tone])} />}
-      {meta.label}
+      {label}
     </span>
   );
 }

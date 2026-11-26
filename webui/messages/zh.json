@@ -486,5 +486,76 @@
     "byWorker": "按 worker — 任务 #{id}",
     "byModel": "按模型 — 任务 #{id}",
     "rawTotals": "全局总量（原始）"
+  },
+  "aria": {
+    "sortDesc": "按{label}倒序排序",
+    "sortActive": "{label}当前{order}，点击切换排序方向",
+    "orderAsc": "正序",
+    "orderDesc": "倒序"
+  },
+  "status": {
+    "intent": {
+      "open": "待领",
+      "running": "执行中",
+      "paused": "已暂停",
+      "done": "已完成",
+      "blocked": "执行出错",
+      "exhausted": "预算耗尽",
+      "stopped": "已停止",
+      "deleted": "已删除"
+    },
+    "task": {
+      "created": "已创建",
+      "queued": "排队中",
+      "running": "运行中",
+      "paused": "已暂停",
+      "done": "已完成",
+      "failed": "失败",
+      "timeout": "已超时"
+    },
+    "severity": {
+      "critical": "严重",
+      "high": "高危",
+      "medium": "中危",
+      "low": "低危"
+    },
+    "finding": {
+      "pending": "待处理",
+      "in_progress": "处理中",
+      "confirmed": "已确认",
+      "resolved": "已处理",
+      "fixed": "已修复",
+      "false_positive": "误报",
+      "ignored": "忽略",
+      "duplicate": "重复",
+      "risk_accepted": "风险接受"
+    },
+    "engine": {
+      "exploring": "探索中",
+      "paused": "已暂停",
+      "stalled": "停滞",
+      "idle": "空闲"
+    },
+    "goal": {
+      "open": "进行中",
+      "met": "已达成",
+      "abandoned": "已放弃"
+    },
+    "audit": {
+      "allow": "放行",
+      "block": "拦截"
+    },
+    "node": {
+      "observed": "观测",
+      "confirmed": "确认",
+      "tombstoned": "废弃"
+    },
+    "delivery": {
+      "pending": "待发送",
+      "sending": "发送中",
+      "sent": "已送达",
+      "failed": "失败",
+      "skipped": "已跳过"
+    }
   }
 }

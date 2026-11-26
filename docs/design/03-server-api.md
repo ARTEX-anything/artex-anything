@@ -277,16 +277,23 @@ precedence).
 |---|---|---|---|---|
 | POST | `/api/chat` | `{"taskID":id,"text":"…"}` | 202 `{"accepted":true,"taskID":id}` | 400 empty/missing; 404 unknown task |
 
-One turn = a fresh main-role session over `graphtools.MainTools()`
-(graph tools only in v1). The human turn lands as an activity row
+One turn = a fresh main-role session assembled by the **same** engine
+assembly pass the planner and worker sessions use: graph tools, pack
+cli/mcp tools over a per-turn MCP pool, deferred disclosure + skills
+(a skill invoked on a prior turn re-unlocks its MCP tools via transcript
+replay), the norma built-ins wrapped in the pack's guard policy (ask rules
+queue on the shared approval ledger), and token-usage tracking into the
+same usage ledger engine runs write (`by_worker` attribution
+`worker:"main"`). The human turn lands as an activity row
 (`worker:"main"`, `kind:"user"`) immediately; the assistant reply lands as
 `kind:"result"` when the session settles; session failures land as
-`kind:"error"`. Conversation continuity rides the persisted transcript: the
-next turn's input carries the last **20** main-transcript turns. Watch the
-conversation live on `/api/tasks/:id/chat/stream`.
+`kind:"error"`. Tool traffic is journalled as `tool_use`/`tool_result`
+rows too — the transcript has full parity with engine sessions.
 
-Note: chat-session token usage is not yet journaled to the usage ledger
-(the engine loop's runs are).
+Conversation continuity rides the persisted transcript: the next turn's
+input carries the last **20** main-transcript turns; durable context lives
+in the reasoning graph, which the main tools read. Watch the conversation
+live on `/api/tasks/:id/chat/stream`.
 
 ## Meta
 

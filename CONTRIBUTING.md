@@ -15,8 +15,8 @@ Thanks for looking at ARTEX-anything. Short rules, no bureaucracy:
   the exact prefix.
 - **Scope discipline:** keep PRs focused; design changes start as a short note in
   `docs/design/` before code.
-- **webui i18n (forward-looking):** no hardcoded user-facing strings outside `webui/messages/` —
-  the UI is bilingual (en/zh) from day one, and CI will grep-lint for violations.
+- **webui i18n:** no hardcoded user-facing strings outside `webui/messages/` —
+  the UI is bilingual (en/zh) from day one, and CI grep-lints for violations.
 
 The whole repository is AGPL-3.0; by contributing you agree your contributions are licensed
 under it as well. See the README License section for provenance rules (`webui/` copied files

@@ -22,7 +22,8 @@ domain-specific piece pluggable via a **declarative domain-pack system**. The fi
 Prerequisites:
 
 - **Go 1.26+** (the only hard requirement; everything below works with no Node, no cgo, no Docker).
-- Optional: **Node.js** — only needed to build the web UI once `webui/` lands.
+- Optional: **Node.js** — only needed to rebuild the embedded web UI (`webui/`; the server
+  binary ships without it unless built with `-tags embedui`).
 - An LLM provider credential (see configuration emitted by `artex init`; secrets stay in
   environment variables, never in the config file).
 
@@ -75,9 +76,9 @@ evidence-based (`prove_goal` links a fact to a goal), never a bare LLM assertion
 | Documentation | Contents |
 |---|---|
 | [00-domainpack.md](docs/design/00-domainpack.md) | DomainPack interface, decision record, reserved vocabularies |
-| [01-pack-spec.md](docs/design/01-pack-spec.md) | Pack directory layout, `pack.yaml` reference, variables & secrets, validation |
+| [01-pack-spec.md](docs/design/01-pack-spec.md) | Pack directory layout, `pack.yaml` reference, `mcp.json` format, deferred tools & skills, variables & secrets, validation |
 | [02-architecture.md](docs/design/02-architecture.md) | ARTEX module → engine module mapping, DB schema strategy |
-| [03-server-api.md](docs/design/03-server-api.md) | HTTP/SSE API contract (lands with the server stage) |
+| [03-server-api.md](docs/design/03-server-api.md) | HTTP/SSE API contract (implemented; a route-list test pins every route) |
 | [docs/guides/wizard.md](docs/guides/wizard.md) | Building a pack with the wizard or the interview agent |
 
 ## Domain packs
@@ -96,6 +97,48 @@ A pack is a declarative bundle that turns the generic engine into a domain exper
 Start from [`examples/dev`](examples/dev) (software development), the survey exemplars in
 [`examples/surveys`](examples/surveys), or generate a new pack by interview — see
 [docs/guides/wizard.md](docs/guides/wizard.md).
+
+## MCP & agent tooling
+
+Packs declare external agent tooling in a sibling **`mcp.json`**
+(Claude Code `.mcp.json`-compatible), next to `pack.yaml`:
+
+```json
+{
+  "mcpServers": {
+    "repo-index": {"command": "./bin/indexer", "args": ["--port", "9"], "env": {"IDX_TOKEN": "t"}},
+    "web-search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${KEY}"}},
+    "legacy-sse": {"url": "https://old.example.com/sse", "type": "sse", "insecure": false}
+  }
+}
+```
+
+Transports are `stdio` | `http` | `sse`, inferred from shape (`command` ⇒
+stdio, `url` ⇒ http) and overridable with an explicit `type`. For remote
+servers, `env` doubles as headers — one spec shape serves both.
+
+- **Per-role binding** — a `kind: mcp` pack tool surfaces for a role only
+  when its `roles:` list (or a `role.Tools` entry) scopes it **and** the
+  server is attached: bound by a role tool list, or named by a visible
+  skill's `mcps:` frontmatter. Skills are the lazy-load gate: a skill-gated
+  server's tools are advertised by name but locked until the skill is
+  invoked.
+- **Deferred disclosure** — `deferred: true` on a cli/mcp tool advertises
+  the name with the schema withheld; the session's `UnlockSet` gates what is
+  callable, and skill invocation unlocks its tools mid-session.
+- **Registry & health API** — `GET /api/mcp` merges every pack's
+  declarations with the on-disk cache mirror (a page load never spawns a
+  stdio subprocess); `POST /api/mcp/{pack}/{server}/refresh` connects and
+  lists tools (45s bound, mirror written); `GET /api/mcp/{pack}/{server}/health`
+  reports failures as data, never a 5xx. See
+  [docs/design/03-server-api.md](docs/design/03-server-api.md).
+- **UI** — the web UI's System → MCP page renders the registry with
+  per-server refresh, health probes, and cached tool lists; System → Logs
+  tails the server's log ring live over SSE.
+
+Broken servers never fail a run: connect failures journal a warning row and
+the role assembles without them. Format reference and attachment semantics:
+[docs/design/01-pack-spec.md](docs/design/01-pack-spec.md).
 
 ## Development
 
@@ -116,11 +159,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
 - [x] Setup wizard + agentic interview onboarding + judge prover + pack verification
 - [x] Hardening sweep (goroutine-leak and event-drop fixes, guard evaluator, store hardening,
       bounded diffs, judge JSON extraction)
-- [ ] **In progress — this stage:** consolidated `artex` CLI (`init` / `run` / `wizard` /
-      `interview` / `verify` / `serve`), config layer, HTTP/SSE server with JWT auth and an
-      approval queue, release automation
-- [ ] Web UI (`webui/`, Next.js) — a full mirror of ARTEX's frontend, adapted to the generalized
-      API, bilingual en/zh; lands after the server contract freezes
+- [x] Consolidated `artex` CLI (`init` / `run` / `wizard` / `interview` / `verify` / `serve`),
+      config layer, HTTP/SSE server with JWT auth + approval queue, release automation
+- [x] Phase 6 cleanup — legacy CLIs removed (−2.7k lines), shared helpers deduped, noise
+      comments pruned, bug register cleared (judge dedup, per-goal rubric, phantom bindings,
+      chat parity/usage, status surfacing, CI webui job)
+- [x] MCP / agent tooling — `mcp.json` pack config, stdio + Streamable HTTP/SSE clients,
+      deferred tools + skill-gated unlocking, chat parity, registry + logs API and UI
+- [x] Web UI (`webui/`, Next.js) — bilingual en/zh mirror of ARTEX's frontend over the
+      generalized API (dashboard, tasks, chat, findings, entities, approvals, packs, LLM
+      config & records, MCP registry, logs, settings)
 
 ## License
 
