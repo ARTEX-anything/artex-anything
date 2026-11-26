@@ -164,22 +164,44 @@ validation; never cached). Validation failures still list the pack with
 
 ## Jobs (wizard / interview / verify)
 
-In-memory jobs (a server restart clears history). Job DTO:
-`{"id","kind","status","error"?,"log":["15:04:05 line",…],"result"?}`
-(`status` ∈ `running|done|error`; `log` is a tail capped at 400 lines).
+Jobs persist: each job mirrors its full state to
+`<DataDir>/jobs/<id>.json` (`{id, kind, status, created_at, params, log,
+result, error}`), so history survives a page refresh and a server restart.
+At boot the server replays the state dir and marks any job found in a
+non-terminal state `failed` with error `"interrupted by server restart"`
+(the process that ran it is gone). Job DTO:
+`{"id","kind","status","created_at","params"?,"log":["15:04:05 line",…],"result"?,"error"?}`
+(`status` ∈ `pending|running|done|failed`; `log` is a tail capped at 400
+lines).
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
 | POST | `/api/jobs` | `{"kind":"wizard"\|"interview"\|"verify","params":{…}}` | 202 `{"id","kind","status"}` | 400 unknown kind |
+| GET | `/api/jobs` | — | `{"jobs":[job…]}` newest first, capped at 100 | — |
 | GET | `/api/jobs/:id` | — | job | 404 |
 
-- **wizard** — `params: {"answers":"<survey YAML string>"}`. Parses YAML,
-  validates the survey, generates the pack under `PacksDir/<domain.name>`,
-  runs the packfest validation. `result: {"pack","dir","problems":[]}`
-  (empty `problems` = valid). Validation failure ⇒ job `done` with
-  problems; YAML/schema errors ⇒ job `error`.
-- **interview** — `params: {"description":"…"}`. Non-interactive surveyor
-  (needs the LLM provider) then the wizard path above.
+- **wizard** — `params: {"answers":"<survey YAML string>","overwrite"?:
+  bool}`. Parses YAML, validates the survey, generates the pack under
+  `PacksDir/<domain.name>`, runs the packfest validation.
+  `result: {"packName","packDir","validation":{"pass","problems":[]}}`
+  (`pack`/`dir` remain as back-compat aliases; empty `problems` = valid).
+  Validation failure ⇒ job `done` with `validation.pass:false`; YAML/schema
+  errors ⇒ job `failed`.
+- **interview** — `params: {"description":"…","overwrite"?: bool}`. Builds
+  the real LLM provider (`engine.ProviderFromEnv(model)`), runs the
+  surveyor non-interactively with the description as seed (the survey
+  transcript, including `ask_user` NOT_AVAILABLE defaults, streams into the
+  job `log`), then the wizard path above. The pack name comes from the
+  answers' `domain.name` (a slug of the description is the fallback if the
+  surveyor returned none).
+- **Overwrite safety (wizard + interview)**: if the target directory under
+  PacksDir already exists and holds files, the job fails cleanly (status
+  `failed`; `result` carries `packDir` and a `reason`, `error` repeats it)
+  unless the directory is wizard-generated (carries the
+  `.generated-by-wizard` marker) AND the request passed
+  `overwrite:true` — only that combination regenerates via
+  `wizard.AllowRegenerate()`. Human-created directories are never
+  overwritten, with or without `overwrite`.
 - **verify** — `params: {"pack","level":0|1,"workdir"?}`. Thin L0/L1 gate
   (structural + provers build; reimplemented over pack/wizard/provers —
   `cmd/verify-pack` is package main and not importable). L2 (golden run) is

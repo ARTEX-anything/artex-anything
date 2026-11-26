@@ -1,7 +1,9 @@
 // jobs.go: the packs-page job seam (wizard / interview / verify from the
-// UI). POST /api/jobs runs the corresponding library call in a goroutine and
-// tracks status in-memory; GET /api/jobs/:id reports status, a log tail, and
-// the result. Wizard/interview write the generated pack under PacksDir.
+// UI). POST /api/jobs runs the corresponding library call in a goroutine;
+// GET /api/jobs lists persisted jobs (newest first) and GET /api/jobs/:id
+// reports status, a log tail, and the result. Job state persists under
+// <DataDir>/jobs/<id>.json (jobs_store.go), so history survives a refresh
+// and a server restart; boot orphans are marked failed.
 //
 // NOTE on verify: cmd/verify-pack is package main, so its levels.go cannot
 // be imported — these are thin re-implementations of L0 (structural) and L1
@@ -18,7 +20,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/tool"
@@ -31,102 +32,6 @@ import (
 
 // jobLogMax bounds the retained log tail per job.
 const jobLogMax = 400
-
-// jobStatus values.
-const (
-	jobRunning = "running"
-	jobDone    = "done"
-	jobError   = "error"
-)
-
-// job is one in-memory job record.
-type job struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Status string `json:"status"`
-	Err    string `json:"error,omitempty"`
-
-	mu      sync.Mutex
-	log     []string
-	result  any
-	created time.Time
-	updated time.Time
-}
-
-// Result and Log are read under the table lock (handlers) — the job holds
-// its own mu only for the log ring.
-func (j *job) addLogf(format string, args ...any) {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.log = append(j.log, time.Now().Format("15:04:05 ")+fmt.Sprintf(format, args...))
-	if len(j.log) > jobLogMax {
-		j.log = j.log[len(j.log)-jobLogMax:]
-	}
-}
-
-func (j *job) logTail() []string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	out := make([]string, len(j.log))
-	copy(out, j.log)
-	return out
-}
-
-func (j *job) resultOf() any {
-	return j.result
-}
-
-// jobTable is the in-memory job registry (v1: no persistence — a server
-// restart loses job history, which the packs page can simply re-run).
-type jobTable struct {
-	mu   sync.Mutex
-	jobs map[string]*job
-	seq  int
-}
-
-func newJobTable() *jobTable { return &jobTable{jobs: map[string]*job{}} }
-
-func (t *jobTable) create(kind string) *job {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.seq++
-	j := &job{
-		ID:      fmt.Sprintf("job-%d-%d", time.Now().Unix(), t.seq),
-		Kind:    kind,
-		Status:  jobRunning,
-		created: time.Now(),
-		updated: time.Now(),
-	}
-	t.jobs[j.ID] = j
-	return j
-}
-
-func (t *jobTable) get(id string) *job {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.jobs[id]
-}
-
-func (t *jobTable) finish(j *job, result any, err error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	j.updated = time.Now()
-	if err != nil {
-		j.Status = jobError
-		j.Err = err.Error()
-		return
-	}
-	j.Status = jobDone
-	j.result = result
-}
-
-// runJob executes fn on a goroutine, wiring its logf into the job ring.
-func (t *jobTable) run(j *job, fn func(logf func(string, ...any)) (any, error)) {
-	go func() {
-		res, err := fn(j.addLogf)
-		t.finish(j, res, err)
-	}()
-}
 
 // --- HTTP handlers ------------------------------------------------------------
 
@@ -157,20 +62,19 @@ func (s *Server) handleJobCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, map[string]any{"id": j.ID, "kind": j.Kind, "status": j.Status})
 }
 
+// handleJobList serves the persisted job history, newest first — what lets
+// the packs page find a job again after a refresh or a server restart.
+func (s *Server) handleJobList(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": s.jobs.list()})
+}
+
 func (s *Server) handleJobGet(w http.ResponseWriter, r *http.Request) {
 	j := s.jobs.get(r.PathValue("id"))
 	if j == nil {
 		writeErr(w, http.StatusNotFound, "unknown job")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id":     j.ID,
-		"kind":   j.Kind,
-		"status": j.Status,
-		"error":  j.Err,
-		"log":    j.logTail(),
-		"result": j.resultOf(),
-	})
+	writeJSON(w, http.StatusOK, j.record())
 }
 
 // paramString reads a string param.
@@ -189,7 +93,9 @@ func paramInt(params map[string]any, key string, def int) int {
 	return def
 }
 
-// packOutDir is where a wizard/interview job writes its pack.
+// packOutDir is where a wizard/interview job writes its pack: under the
+// configured PacksDir (never the process cwd — a generated pack must land
+// where the packs page lists it).
 func (s *Server) packOutDir(name string) string {
 	return filepath.Join(s.deps.PacksDir, name)
 }
@@ -197,7 +103,7 @@ func (s *Server) packOutDir(name string) string {
 // createWizardJob parses an answers YAML string → Generate → ValidatePack.
 func (s *Server) createWizardJob(params map[string]any) *job {
 	yamlStr := paramString(params, "answers")
-	j := s.jobs.create("wizard")
+	j := s.jobs.create("wizard", params)
 	s.jobs.run(j, func(logf func(string, ...any)) (any, error) {
 		var a wizard.Answers
 		if err := yaml.Unmarshal([]byte(yamlStr), &a); err != nil {
@@ -211,22 +117,20 @@ func (s *Server) createWizardJob(params map[string]any) *job {
 				fmt.Errorf("answers failed validation (%d problems)", len(problems))
 		}
 		logf("answers valid (domain %s)", a.Domain.Name)
-		outDir := s.packOutDir(a.Domain.Name)
-		if err := wizard.GenerateWith(&a, outDir); err != nil {
-			return nil, fmt.Errorf("generating pack: %w", err)
-		}
-		logf("pack generated at %s", outDir)
-		problems := s.validateGeneratedPack(outDir, logf)
-		return map[string]any{"pack": a.Domain.Name, "dir": outDir, "problems": problems}, nil
+		return s.generateFromAnswers(j, &a, params, logf)
 	})
 	return j
 }
 
 // createInterviewJob runs the surveyor non-interactively (provider needed)
-// and generates + validates from the produced answers.
+// and generates + validates from the produced answers. The provider is the
+// real shared backend (engine.ProviderFromEnv(model) in production wiring —
+// manager.Provider), so the interview consumes API-key env vars exactly like
+// a task run; the survey's transcript (ask_user NOT_AVAILABLE defaults and
+// all) streams into the job log.
 func (s *Server) createInterviewJob(params map[string]any) *job {
 	description := paramString(params, "description")
-	j := s.jobs.create("interview")
+	j := s.jobs.create("interview", params)
 	s.jobs.run(j, func(logf func(string, ...any)) (any, error) {
 		prov, err := s.mgr.Provider()
 		if err != nil {
@@ -244,15 +148,70 @@ func (s *Server) createInterviewJob(params map[string]any) *job {
 		if err != nil {
 			return nil, fmt.Errorf("interview: %w", err)
 		}
-		outDir := s.packOutDir(a.Domain.Name)
-		if err := wizard.GenerateWith(a, outDir); err != nil {
-			return nil, fmt.Errorf("generating pack: %w", err)
-		}
-		logf("pack generated at %s", outDir)
-		problems := s.validateGeneratedPack(outDir, logf)
-		return map[string]any{"pack": a.Domain.Name, "dir": outDir, "problems": problems}, nil
+		return s.generateFromAnswers(j, a, params, logf)
 	})
 	return j
+}
+
+// generateFromAnswers is the shared wizard/interview generation tail: pick
+// the target dir under PacksDir, honor the overwrite contract, generate, and
+// validate. The pack name comes from the answers' domain.name; an interview
+// whose surveyor returned an empty name falls back to a slug of the
+// description. Result shape (the contract):
+// {"packName","packDir","validation":{"pass","problems"}} (plus "pack"/"dir"
+// back-compat aliases).
+func (s *Server) generateFromAnswers(j *job, a *wizard.Answers, params map[string]any, logf func(string, ...any)) (any, error) {
+	name := a.Domain.Name
+	if name == "" {
+		name = slugPackName(paramString(params, "description"))
+		logf("answers carry no domain.name; deriving pack name from the description: %s", name)
+		a.Domain.Name = name
+	}
+	outDir := s.packOutDir(name)
+
+	// Overwrite contract: regeneration is allowed ONLY when the target is a
+	// wizard-generated directory (the .generated-by-wizard marker) AND the
+	// request explicitly passed overwrite:true. Anything else that already
+	// exists fails the job with the path and the reason — never a clobber.
+	overwrite := paramBool(params, "overwrite")
+	marked := wizard.IsWizardMarked(outDir)
+	if !overwrite {
+		if entries, err := os.ReadDir(outDir); err == nil && len(entries) > 0 {
+			reason := "target directory already exists"
+			if marked {
+				reason = "target directory is wizard-generated; pass overwrite:true to regenerate it"
+			}
+			logf("generation refused: %s (%s)", outDir, reason)
+			return map[string]any{
+				"stage": "generate", "pack": name, "dir": outDir,
+				"packName": name, "packDir": outDir, "reason": reason,
+			}, fmt.Errorf("generation refused: %s (%s)", outDir, reason)
+		}
+	} else if !marked {
+		logf("generation refused: overwrite requested but %s is not wizard-generated", outDir)
+		return map[string]any{
+			"stage": "generate", "pack": name, "dir": outDir,
+			"packName": name, "packDir": outDir,
+			"reason": "overwrite requested but the target directory is not wizard-generated (no " + wizard.MarkerFileName + " marker)",
+		}, fmt.Errorf("overwrite requested but %s is not wizard-generated; refusing to overwrite human work", outDir)
+	}
+
+	opts := []wizard.Option{}
+	if overwrite && marked {
+		opts = append(opts, wizard.AllowRegenerate())
+		logf("regenerating wizard-generated pack at %s (overwrite)", outDir)
+	}
+	if err := wizard.GenerateWith(a, outDir, opts...); err != nil {
+		return nil, fmt.Errorf("generating pack: %w", err)
+	}
+	logf("pack generated at %s", outDir)
+	problems := s.validateGeneratedPack(outDir, logf)
+	return map[string]any{
+		"pack": name, "dir": outDir, // back-compat aliases
+		"packName":   name,
+		"packDir":    outDir,
+		"validation": map[string]any{"pass": len(problems) == 0, "problems": problems},
+	}, nil
 }
 
 // rctx is intentionally gone; the interview uses context.Background.
@@ -280,7 +239,7 @@ func (s *Server) createVerifyJob(params map[string]any) *job {
 	if level > 1 {
 		level = 1 // L2 is a manager task, not a job (see the package note)
 	}
-	j := s.jobs.create("verify")
+	j := s.jobs.create("verify", params)
 	s.jobs.run(j, func(logf func(string, ...any)) (any, error) {
 		// Resolve first: an unknown ref is a problems-listing verdict (job
 		// done, pass=false), not a job error — the packs page surfaces it.

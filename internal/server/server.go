@@ -109,7 +109,7 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 		deps: deps,
 		mgr:  mgr,
 		auth: loadAuth(deps.DataDir),
-		jobs: newJobTable(),
+		jobs: newJobTable(deps.DataDir),
 		logf: logf,
 	}
 	return s.routes(), s, nil
@@ -175,6 +175,7 @@ func (s *Server) routes() http.Handler {
 	// --- packs & jobs ---
 	mux.HandleFunc("GET /api/packs", s.requireAuth(s.handlePacks))
 	mux.HandleFunc("POST /api/jobs", s.requireAuth(s.handleJobCreate))
+	mux.HandleFunc("GET /api/jobs", s.requireAuth(s.handleJobList))
 	mux.HandleFunc("GET /api/jobs/{id}", s.requireAuth(s.handleJobGet))
 
 	// --- LLM config ---

@@ -38,6 +38,7 @@ var registeredRoutes = []string{
 	"POST /api/approvals/{id}/decide",
 	"GET /api/packs",
 	"POST /api/jobs",
+	"GET /api/jobs",
 	"GET /api/jobs/{id}",
 	"GET /api/llm",
 	"PUT /api/llm",

@@ -86,6 +86,22 @@ var (
 	ErrNotRegenerable = errors.New("wizard: directory is not wizard-generated (no " + markerFileName + " marker)")
 )
 
+// MarkerFileName is the file that marks a directory as wizard-generated
+// (and therefore the only kind of directory AllowRegenerate may touch).
+// Exported so callers (the server's wizard/interview jobs) can check the
+// marker before deciding to pass AllowRegenerate.
+const MarkerFileName = markerFileName
+
+// IsWizardMarked reports whether dir carries the .generated-by-wizard
+// marker, i.e. was produced by this wizard and may be regenerated.
+func IsWizardMarked(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(dir, markerFileName))
+	return err == nil
+}
+
 // Option customizes GenerateWith.
 type Option func(*genOptions)
 

@@ -49,7 +49,7 @@ func waitForJob(t *testing.T, f *serverFixture, id string, d time.Duration) map[
 			t.Fatalf("job get: %d %s", res.Code, res.Body.String())
 		}
 		decodeInto(t, res, &out)
-		if s, _ := out["status"].(string); s == "done" || s == "error" {
+		if s, _ := out["status"].(string); s == jobDone || s == jobFailed {
 			return out
 		}
 		time.Sleep(25 * time.Millisecond)
