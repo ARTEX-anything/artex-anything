@@ -288,7 +288,7 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 			}
 			fmt.Fprintf(&b, "- intent #%d %s: %s → %s\n", ev.IntentID, mark, ev.IntentSummary, ev.Conclusion)
 		}
-		b.WriteString("（细节可用 node_detail / get_worker_trace 等工具再查。）\n")
+		b.WriteString("（细节可用 node_detail 等工具再查。）\n")
 	}
 	if ov, err := s.gt.OverviewJSON(ctx); err == nil {
 		if j, merr := json.Marshal(ov); merr == nil {

@@ -236,7 +236,14 @@ type state struct {
 	start       time.Time
 	logf        func(format string, args ...any)
 	askPolicy   AskPolicy
+	usage       *UsageRecorder
 	hints       []string // drained into the next planner wake message
+	// proverSkips records the pack prover specs the registry build filtered
+	// out (manual/scheduled/custom — no builtin). Each entry was journalled
+	// as a warning activity row at Run start (see the skip loop below); the
+	// list is repeated on the settle line so the skip survives after the log
+	// has scrolled away. Same goroutine writes and reads; no lock.
+	proverSkips []string
 }
 
 // Run drives the task to a terminal state and returns its result. See
@@ -301,6 +308,7 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 		logf:      logf,
 		askPolicy: cfg.AskPolicy,
 	}
+	s.usage = NewUsageRecorder(cfg.Store, cfg.TaskID, s.emit, logf)
 
 	// Usage tracking: every provider call the loop makes — planner and
 	// worker sessions (role-tagged in their context, see WithRole) and the
@@ -326,22 +334,37 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 
 	// Prover registry: provers.NewRegistry is strict — kinds without a
 	// builtin implementation (manual/scheduled/custom) fail the whole
-	// build, so filter to the builtin kinds first and log the skips. The
-	// judge kind shares the run's LLM provider and resolves its rubric
-	// against the pack dir.
+	// build, so filter to the builtin kinds first and journal the skips as
+	// persistent task warnings (bug 11 fix: a pack relying on manual
+	// approval must be able to see why its goals can never auto-prove,
+	// not just read a log line). The judge kind shares the run's LLM
+	// provider and resolves its rubric against the pack dir.
 	buildable := make([]pack.ProverSpec, 0, len(cfg.Pack.Provers))
 	for _, sp := range cfg.Pack.Provers {
 		switch sp.Kind {
 		case "command", "test-parser", "judge":
 			buildable = append(buildable, sp)
 		default:
-			logf("prover %q (kind %s) skipped: kind %s has no builtin implementation (manual/scheduled/custom)", sp.Name, sp.Kind, sp.Kind)
+			summary := fmt.Sprintf("prover %q (kind %s) skipped: kind %s has no builtin implementation; goals bound to it can never auto-prove (manual/approval-based acceptance needs a human or host runner)", sp.Name, sp.Kind, sp.Kind)
+			s.proverSkips = append(s.proverSkips, fmt.Sprintf("%s (%s)", sp.Name, sp.Kind))
+			s.warnTask(summary)
 		}
 	}
 	reg, err := provers.NewRegistry(buildable,
 		provers.WithArtifactsDir(s.artifactsDir),
 		provers.WithTimeout(10*time.Minute),
 		provers.WithProvider(withSessionRole(s.cfg.Provider, "judge")),
+		// Judge model binding (bug 13 fix): a judge spec that explicitly
+		// declares spec.Model["model"] gets a provider built for that model.
+		// The host provider is reused when the declared model IS the host
+		// model (usage tracking + role tagging stay on the shared path);
+		// anything else resolves from the environment like the host did.
+		provers.WithProviderForModel(func(model string) (llm.Provider, error) {
+			if model == cfg.Model {
+				return s.cfg.Provider, nil
+			}
+			return engine.ProviderFromEnv(model)
+		}),
 		provers.WithPackDir(cfg.PackDir))
 	if err != nil {
 		return engine.EngineResult{}, fmt.Errorf("loop: building prover registry: %w", err)
@@ -352,7 +375,15 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	gt, err := graphtools.Build(cfg.Pack, cfg.Store, cfg.TaskID, graphtools.Deps{
 		NotifyDone:    s.notifyDone,
 		NotifyFinding: func(intentID int64, summary string) { logf("finding from intent #%d: %s", intentID, summary) },
-		Provers:       &proverResolver{reg: reg, pack: cfg.Pack, logf: logf},
+		// Judge dedup (D4): Memoize wraps the registry so a re-prove with an
+		// identical evidence set reuses the cached verdict (zero model calls)
+		// and only evidence growth re-judges.
+		Provers: &proverResolver{provers: provers.Memoize(reg), pack: cfg.Pack, logf: logf},
+		// Phantom role-tool bindings warn per unresolved name (bug 3 fix)
+		// into the same persistent warning ledger as the prover skips.
+		Warn: func(format string, args ...any) {
+			s.warnTask(fmt.Sprintf(format, args...))
+		},
 	})
 	if err != nil {
 		return engine.EngineResult{}, fmt.Errorf("loop: building graphtools: %w", err)
@@ -380,7 +411,12 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	}
 
 	if err := cfg.Store.SetTaskStatus(ctx, cfg.TaskID, "running"); err != nil {
-		logf("setting task status running: %v", err)
+		// Bug 6 fix (start site): a failed status write would leave the task
+		// visually "open" while the engine plans over it. Journal the failure
+		// as an error row and fail the run BEFORE any session runs — at this
+		// point no workers exist yet, so returning is clean.
+		s.journalError(ctx, fmt.Sprintf("setting task status running: %v", err))
+		return engine.EngineResult{}, fmt.Errorf("loop: setting task status running: %w", err)
 	}
 
 	// Workers: N goroutines claiming from the frontier (CAS; first success
@@ -745,8 +781,14 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 	// task.
 	s.sweepRunningIntents()
 	qctx := context.WithoutCancel(ctx) // queries outlive the cancelled run context
-	if err := s.store.SetTaskStatus(qctx, s.cfg.TaskID, status); err != nil {
-		s.logf("setting task status %s: %v", status, err)
+	// Bug 6 fix (settle site): the run is already terminal and its result
+	// assembled — returning an error here would discard good work, so the
+	// failure is journaled as an error activity row, logged, and named on
+	// the settle line instead. (The caller-visible error stays reserved for
+	// infrastructure failures that abort the run, like the start site.)
+	statusErr := s.store.SetTaskStatus(qctx, s.cfg.TaskID, status)
+	if statusErr != nil {
+		s.journalError(qctx, fmt.Sprintf("setting task status %s at settle: %v", status, statusErr))
 	}
 	res := engine.EngineResult{
 		TaskID:   s.cfg.TaskID,
@@ -768,8 +810,15 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 			}
 		}
 	}
-	s.logf("task %d settled: reason=%s status=%s intents done=%d failed=%d facts=%d findings=%d infra_errors_dropped=%d in %s",
+	settle := fmt.Sprintf("task %d settled: reason=%s status=%s intents done=%d failed=%d facts=%d findings=%d infra_errors_dropped=%d in %s",
 		s.cfg.TaskID, reason, status, res.IntentsDone, res.IntentsFailed, res.Facts, res.Findings, s.droppedErrs.Load(), res.Duration)
+	if statusErr != nil {
+		settle += fmt.Sprintf("; task status write FAILED: %v (task left in its previous status)", statusErr)
+	}
+	if len(s.proverSkips) > 0 {
+		settle += fmt.Sprintf("; provers skipped: %s", strings.Join(s.proverSkips, ", "))
+	}
+	s.logf("%s", settle)
 	return res
 }
 
@@ -869,13 +918,20 @@ func statusForReason(reason engine.TerminalReason) string {
 //
 // graphtools.ProverRunner.Run carries no prover name; the goal's payload
 // (or the pack goalTemplate default) names it. proverResolver bridges the
-// two against a provers.Registry built from the pack's builtin-runnable
-// specs (kind command | test-parser | judge).
+// two against a named-prover runner built from the pack's builtin-runnable
+// specs (kind command | test-parser | judge) — a *provers.Registry wrapped
+// in provers.Memoize for the judge dedup (D4).
+
+// namedProverRunner runs a prover resolved by name. Satisfied by both
+// *provers.Registry and *provers.MemoRegistry.
+type namedProverRunner interface {
+	Run(ctx context.Context, name string, taskID int64, goal engine.Node, evidence []engine.Node) (bool, string, error)
+}
 
 type proverResolver struct {
-	reg  *provers.Registry
-	pack *pack.Pack
-	logf func(format string, args ...any)
+	provers namedProverRunner
+	pack    *pack.Pack
+	logf    func(format string, args ...any)
 }
 
 // Run resolves the goal's prover name and executes it.
@@ -887,7 +943,7 @@ func (r *proverResolver) Run(ctx context.Context, taskID int64, goal engine.Node
 	if name == "" {
 		return false, "goal declares no prover and the pack has no goalTemplate.prover default; cannot measure acceptance", nil
 	}
-	return r.reg.Run(ctx, name, taskID, goal, evidence)
+	return r.provers.Run(ctx, name, taskID, goal, evidence)
 }
 
 // --- pack CLI tools ----------------------------------------------------------

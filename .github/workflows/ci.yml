@@ -77,3 +77,52 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go test -count=1 ./...
+
+  webui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: webui
+    steps:
+      - uses: actions/checkout@v4
+
+      # biome and tsc need node; 22 is the active LTS the toolchain is
+      # developed against.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: webui/package-lock.json
+
+      - name: npm ci
+        run: npm ci
+
+      - name: biome check (errors only)
+        # Warnings are tracked separately (CP3 fixes them); CI gates on
+        # errors so the gate is stable while the cleanup is in flight.
+        run: npx biome check --diagnostic-level=error .
+
+      - name: typecheck
+        run: npm run typecheck
+
+      - name: test
+        run: npm test
+
+      - name: build
+        run: npm run build
+
+      - name: grep-lint: no CJK outside the i18n message files
+        # UI copy must flow through next-intl: hardcoded CJK in webui sources
+        # (outside webui/messages/**) is a missing translation, not styling.
+        # Build artifacts and the lockfile are excluded alongside the message
+        # bundles themselves (zh.json is allowed to be Chinese).
+        run: |
+          hits="$(grep -rnP '[\x{3400}-\x{4DBF}\x{4E00}-\x{9FFF}\x{F900}-\x{FAFF}]' . \
+            --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=out \
+            --exclude-dir=.next --exclude-dir=messages \
+            --exclude=package-lock.json --exclude=tsconfig.tsbuildinfo || true)"
+          if [ -n "$hits" ]; then
+            echo "CJK characters found outside webui/messages/**:" >&2
+            printf '%s\n' "$hits" >&2
+            exit 1
+          fi

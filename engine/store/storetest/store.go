@@ -52,6 +52,11 @@ type Hooks struct {
 	// intent-state CAS; returning true forces the CAS to report (false, nil)
 	// without applying the transition.
 	SetIntentStateConflict func(id int64, expected, next string) bool
+	// SetTaskStatus, when non-nil, is consulted before the default task-status
+	// write; a non-nil error is returned verbatim (fail injection for the
+	// loop's SetTaskStatus sites), a nil error falls through to the default
+	// write.
+	SetTaskStatus func(id int64, status string) error
 }
 
 // ActivityRecord is one persisted activity-log entry (exported so tests can
@@ -182,6 +187,11 @@ func (s *Store) GetTask(_ context.Context, id int64) (engine.Task, error) {
 func (s *Store) SetTaskStatus(_ context.Context, id int64, status string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.hooks.SetTaskStatus != nil {
+		if err := s.hooks.SetTaskStatus(id, status); err != nil {
+			return err
+		}
+	}
 	t, ok := s.tasks[id]
 	if !ok {
 		return fmt.Errorf("task %d not found", id)

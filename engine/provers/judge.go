@@ -38,7 +38,7 @@ import (
 type judgeProver struct {
 	builtin
 	provider  llm.Provider
-	model     string // resolved model; advisory (llm.Provider carries the model in its Config, no per-request override exists)
+	model     string // resolved model id (bound to provider when WithProviderForModel is installed; advisory metadata otherwise)
 	maxTokens int    // per-request response-token cap (judgeMaxTokens, or spec.Model["max_tokens"])
 	criteria  []Criterion
 	rubricRaw string
@@ -373,6 +373,23 @@ func newJudgeProver(spec pack.ProverSpec, cfg config) (Prover, error) {
 	} else if m, ok := spec.Model["model"].(string); ok && m != "" {
 		model = m
 	}
+	// Model binding (bug 13 fix): an explicitly declared spec.Model["model"]
+	// must carry the judge's calls, so when a provider factory is installed
+	// a dedicated provider is built for that model. WithModel (the host's own
+	// override) is host-managed — the host built cfg.provider for it — so it
+	// does not trigger the factory. No factory: the injected provider is used
+	// and the declared model stays advisory (documented in WithModel).
+	provider := cfg.provider
+	if m, ok := spec.Model["model"].(string); ok && m != "" && cfg.providerForModel != nil {
+		dedicated, ferr := cfg.providerForModel(m)
+		if ferr != nil {
+			return nil, fmt.Errorf("provers: prover %q (kind judge): building provider for model %s: %w", spec.Name, m, ferr)
+		}
+		if dedicated != nil {
+			provider = dedicated
+			model = m
+		}
+	}
 	maxTokens := judgeMaxTokens
 	if n, ok := maxTokensFrom(spec); ok {
 		maxTokens = n
@@ -380,7 +397,7 @@ func newJudgeProver(spec pack.ProverSpec, cfg config) (Prover, error) {
 
 	j := &judgeProver{
 		builtin:   builtin{spec: spec, cfg: cfg},
-		provider:  cfg.provider,
+		provider:  provider,
 		model:     model,
 		maxTokens: maxTokens,
 		criteria:  criteria,
@@ -406,13 +423,19 @@ type judgeEnvelope struct {
 // unparseable verdicts are VerdictError / VerdictInconclusive verdicts, not
 // Go errors — a check that could not complete is never a silent pass, and
 // equally never an infrastructure crash the loop cannot report on.
+//
+// Rubric precedence (decision D5): a non-empty goal payload "rubric" key
+// overrides the pack default (spec.Rubric) for THIS goal — the criteria are
+// re-parsed from the override text and both prompt segments (criteria index
+// in the system prompt, rubric body in the user message) are built from it.
 func (j *judgeProver) verify(ctx context.Context, req pack.VerifyRequest) (pack.Verdict, error) {
 	runCtx, cancel := context.WithTimeout(ctx, j.runTimeout(req.Timeout))
 	defer cancel()
 
+	rubric, criteria := j.rubricFor(req.Goal)
 	base := llm.CompletionRequest{
-		System:      []string{j.systemPrompt()},
-		Messages:    []llm.Message{llm.UserText(j.userPrompt(req))},
+		System:      []string{j.systemPrompt(criteria)},
+		Messages:    []llm.Message{llm.UserText(j.userPrompt(req, rubric, criteria))},
 		MaxTokens:   j.maxTokens,
 		Temperature: ptrFloat(0), // judging is deterministic grading, not sampling
 	}
@@ -458,7 +481,7 @@ func (j *judgeProver) verify(ctx context.Context, req pack.VerifyRequest) (pack.
 			}, nil
 		}
 	}
-	return j.verdictFrom(env), nil
+	return j.verdictFrom(env, criteria), nil
 }
 
 func ptrFloat(f float64) *float64 { return &f }
@@ -535,8 +558,10 @@ const (
 // judgePassThreshold). An "inconclusive" model decision is never overridden —
 // missing evidence is not contradicted by a fraction. Both scores are
 // recorded in Metrics: judge_score (the advisory model score when present,
-// else the final score) and judge_score_weighted.
-func (j *judgeProver) verdictFrom(env judgeEnvelope) pack.Verdict {
+// else the final score) and judge_score_weighted. criteria is the rubric
+// actually judged against (goal payload override or the pack default, see
+// rubricFor).
+func (j *judgeProver) verdictFrom(env judgeEnvelope, criteria []Criterion) pack.Verdict {
 	result := pack.VerdictInconclusive
 	switch strings.ToLower(strings.TrimSpace(env.Decision)) {
 	case "pass":
@@ -562,7 +587,7 @@ func (j *judgeProver) verdictFrom(env judgeEnvelope) pack.Verdict {
 	}
 
 	modelScore, hasModel := modelScoreOf(env)
-	frac, hasFrac := j.weightedFraction(env)
+	frac, hasFrac := j.weightedFraction(env, criteria)
 
 	var score float64
 	var haveScore bool
@@ -622,13 +647,13 @@ func modelScoreOf(env judgeEnvelope) (float64, bool) {
 // sum to 1), or — when the model's criterion names match no rubric criterion
 // — the unweighted pass fraction of the reported items. ok is false when the
 // model reported no criteria at all.
-func (j *judgeProver) weightedFraction(env judgeEnvelope) (float64, bool) {
+func (j *judgeProver) weightedFraction(env judgeEnvelope, criteria []Criterion) (float64, bool) {
 	byName := make(map[string]bool, len(env.Criteria))
 	for _, c := range env.Criteria {
 		byName[strings.ToLower(strings.TrimSpace(c.Name))] = c.Pass
 	}
 	matched, passed := 0, 0.0
-	for _, crit := range j.criteria {
+	for _, crit := range criteria {
 		if pass, ok := byName[strings.ToLower(crit.Name)]; ok {
 			matched++
 			if pass {
@@ -665,17 +690,29 @@ func scoreString(s *float64) string {
 	return fmt.Sprintf("%.2f", *s)
 }
 
+// rubricFor resolves the rubric text and criteria for one Verify call: the
+// goal payload's non-empty "rubric" key overrides the pack default (D5);
+// empty falls back to the spec rubric parsed at construction.
+func (j *judgeProver) rubricFor(goal pack.Node) (string, []Criterion) {
+	if o, ok := goal.Payload["rubric"].(string); ok {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			return trimmed, ParseRubric(trimmed)
+		}
+	}
+	return j.rubricRaw, j.criteria
+}
+
 // systemPrompt assembles the judge system prompt: input trust boundary,
 // criteria index (names + weights), and the strict-JSON output contract.
 // The full rubric guidance travels in the user message next to the evidence
 // it grades.
-func (j *judgeProver) systemPrompt() string {
+func (j *judgeProver) systemPrompt(criteria []Criterion) string {
 	var b strings.Builder
 	b.WriteString(JudgeInputBoundary)
 	b.WriteString("\n\n# Role\nYou are the acceptance judge for prover ")
 	fmt.Fprintf(&b, "%q. You grade the work under review against the rubric criteria below and nothing else.\n\n", j.spec.Name)
 	b.WriteString("# Rubric criteria (weights normalized to sum to 1)\n")
-	for _, c := range j.criteria {
+	for _, c := range criteria {
 		fmt.Fprintf(&b, "- %s (weight %.2f)", c.Name, c.Weight)
 		if c.PassCondition != "" {
 			fmt.Fprintf(&b, "; pass if: %s", c.PassCondition)
@@ -699,9 +736,9 @@ func (j *judgeProver) systemPrompt() string {
 // item stays recognizable; trailing items are dropped entirely if even the
 // floors overflow), and only then the goal criteria summary is truncated.
 // Every truncation is disclosed in the prompt header.
-func (j *judgeProver) userPrompt(req pack.VerifyRequest) string {
-	criteria := goalCriteria(req.Goal)
-	rubric := strings.TrimSpace(j.rubricRaw)
+func (j *judgeProver) userPrompt(req pack.VerifyRequest, rubric string, criteria []Criterion) string {
+	goalText := goalCriteria(req.Goal)
+	rubric = strings.TrimSpace(rubric)
 
 	n := len(req.Evidence)
 	shown := n
@@ -718,7 +755,7 @@ func (j *judgeProver) userPrompt(req pack.VerifyRequest) string {
 	if available < 200 {
 		available = 200 // an extreme rubric still leaves room for the payload
 	}
-	criteriaLen, evidenceLen := runeLen(criteria), sumRuneLen(items)
+	criteriaLen, evidenceLen := runeLen(goalText), sumRuneLen(items)
 	truncatedEvidence, dropped := 0, 0
 	if criteriaLen+evidenceLen > available {
 		// Evidence first: reserve a floored slice for it, truncate the goal
@@ -731,8 +768,8 @@ func (j *judgeProver) userPrompt(req pack.VerifyRequest) string {
 		if criteriaBudget < 200 {
 			criteriaBudget = 200
 		}
-		criteria = textutil.TruncRunes(criteria, criteriaBudget)
-		criteriaLen = runeLen(criteria)
+		goalText = textutil.TruncRunes(goalText, criteriaBudget)
+		criteriaLen = runeLen(goalText)
 
 		items, dropped = fitEvidenceItems(items, available-criteriaLen)
 		truncatedEvidence = 1
@@ -740,10 +777,10 @@ func (j *judgeProver) userPrompt(req pack.VerifyRequest) string {
 
 	var b strings.Builder
 	b.WriteString("# Goal (acceptance criteria)\n")
-	if truncatedEvidence != 0 && criteria != goalCriteria(req.Goal) {
+	if truncatedEvidence != 0 && goalText != goalCriteria(req.Goal) {
 		b.WriteString("(truncated to fit the prompt budget)\n")
 	}
-	b.WriteString(criteria)
+	b.WriteString(goalText)
 	b.WriteString("\n\n")
 
 	fmt.Fprintf(&b, "# Evidence (%d item(s)", n)

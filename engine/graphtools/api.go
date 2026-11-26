@@ -41,6 +41,10 @@ type Deps struct {
 	NotifyFinding func(intentID int64, summary string)
 	// Provers resolves a prover by name; nil disables autoProve.
 	Provers ProverRunner
+	// Warn receives role-binding diagnostics (bug 3 fix: a role.Tools entry
+	// naming no registered graph tool is warned per name at binding time
+	// instead of being dropped silently). nil = diagnostics are dropped.
+	Warn func(format string, args ...any)
 }
 
 // writeCounters are the shared write tallies (Facts/Entities/Findings).

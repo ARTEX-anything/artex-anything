@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/store"
 )
 
 // Reserved vocabulary (mirrors pack.Reserved*; kept local so handlers read
@@ -43,8 +44,12 @@ const (
 // toolsForRole builds the graph tools and filters them to the role's pack
 // tool list, preserving the list's order. Names in the list that are not
 // graph tools (CLI/MCP/pack inprocess tools) are skipped — the loop agent
-// adds those itself. kill_work/steer_work are deliberately unregistered in
-// Phase 2.
+// adds those itself. A name that is neither a graph tool nor anything the
+// loop could add is a PHANTOM BINDING (bug 3 fix): it is warned per name
+// through Deps.Warn instead of being dropped silently, so a pack binding
+// e.g. a worker-trace tool the engine never registers sees exactly which
+// names resolve to nothing. kill_work/steer_work are deliberately
+// unregistered in Phase 2.
 func (g *GraphTools) toolsForRole(key string) []tool.CoreTool {
 	role, ok := g.pack.RoleByKey(key)
 	if !ok {
@@ -55,6 +60,10 @@ func (g *GraphTools) toolsForRole(key string) []tool.CoreTool {
 	for _, name := range role.Tools {
 		if t, ok := all[name]; ok {
 			out = append(out, t)
+			continue
+		}
+		if g.deps.Warn != nil {
+			g.deps.Warn("role %q binds %q: no engine graph tool with that name is registered; the binding is a no-op", key, name)
 		}
 	}
 	return out
@@ -62,16 +71,21 @@ func (g *GraphTools) toolsForRole(key string) []tool.CoreTool {
 
 // allTools constructs a fresh tool set. origin is the role key stamped on
 // nodes the role creates (engine.Node.Origin: "origin", "human", role key).
+// The registered set is the engine-facing half of pack.ReservedEngineTools;
+// the reserved-but-unregistered remainder (worker traces, digest expansion)
+// has no backing store in this engine and is warned at binding time.
 func (g *GraphTools) allTools(origin string) map[string]tool.CoreTool {
 	return map[string]tool.CoreTool{
-		"set_goals":       g.setGoalsTool(origin),
-		"add_intent":      g.addIntentTool(origin),
-		"record_fact":     g.recordFactTool(origin),
-		"report_finding":  g.reportFindingTool(origin),
-		"insert_entities": g.insertEntitiesTool(),
-		"prove_goal":      g.proveGoalTool(origin),
-		"graph_overview":  g.graphOverviewTool(),
-		"node_detail":     g.nodeDetailTool(),
+		"set_goals":         g.setGoalsTool(origin),
+		"add_intent":        g.addIntentTool(origin),
+		"record_fact":       g.recordFactTool(origin),
+		"report_finding":    g.reportFindingTool(origin),
+		"insert_entities":   g.insertEntitiesTool(),
+		"prove_goal":        g.proveGoalTool(origin),
+		"graph_overview":    g.graphOverviewTool(),
+		"node_detail":       g.nodeDetailTool(),
+		"list_facts":        g.listFactsTool(),
+		"get_worker_output": g.workerOutputTool(),
 	}
 }
 
@@ -1029,6 +1043,118 @@ func (g *GraphTools) nodeDetailTool() tool.CoreTool {
 			out["parents"] = parents
 			out["children"] = children
 			return jsonResult(out), nil
+		},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// list_facts / get_worker_output
+//
+// The two cheap store-backed reads from the reserved vocabulary
+// (pack.ReservedEngineTools): every other reserved-but-unregistered name
+// (worker traces, expand_digest) has no backing store in this engine and
+// stays unregistered — role bindings naming it are warned per name by
+// toolsForRole instead of binding a phantom.
+
+// listFactsTool lists confirmed facts (id, state, payload), in id order,
+// capped by `limit` (default 50, max 200). The planner uses it to scan the
+// accumulated conclusions without paging node_detail per node.
+func (g *GraphTools) listFactsTool() tool.CoreTool {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"limit": map[string]any{"type": "integer", "description": "Max facts returned (default 50, max 200)."},
+		},
+	}
+	return tool.Build(tool.Spec{
+		Name: "list_facts",
+		Description: "List recorded facts (id, state, summary, evidence) in id order — the task's accumulated conclusions at a glance. " +
+			"Use node_detail for one fact's full payload and lineage.",
+		Schema:      schema,
+		ReadOnly:    alwaysReadOnly,
+		Concurrent:  alwaysReadOnly,
+		Permissions: allowAll,
+		Run: func(ctx context.Context, in json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var a struct {
+				Limit int `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return errResult("invalid input: %v", err), nil
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 50
+			}
+			if limit > 200 {
+				limit = 200
+			}
+			facts, err := g.st.ListByKind(ctx, g.taskID, kindFact, limit)
+			if err != nil {
+				return errResult("list_facts: %v", err), nil
+			}
+			out := make([]map[string]any, 0, len(facts))
+			for _, f := range facts {
+				out = append(out, map[string]any{
+					"id": f.ID, "state": f.State, "origin": f.Origin,
+					"payload": f.Payload,
+				})
+			}
+			return jsonResult(map[string]any{"count": len(out), "facts": out}), nil
+		},
+	})
+}
+
+// workerOutputTool returns the recorded final output of one intent (the
+// result activity row the worker settled it with). Raw per-turn worker
+// traces are deliberately not persisted in this engine (the planner consumes
+// DoneEvents), so this is the only worker-output read that exists.
+func (g *GraphTools) workerOutputTool() tool.CoreTool {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"intent_id": map[string]any{"type": "integer", "description": "The intent node id (required)."},
+		},
+	}
+	return tool.Build(tool.Spec{
+		Name: "get_worker_output",
+		Description: "Final output of one intent: the result its worker settled with (summary + detail). " +
+			"Done events carry conclusions to the planner; use this when you need a specific intent's full recorded output.",
+		Schema:      schema,
+		ReadOnly:    alwaysReadOnly,
+		Concurrent:  alwaysReadOnly,
+		Permissions: allowAll,
+		Run: func(ctx context.Context, in json.RawMessage, _ *tool.ToolContext) (tool.Result, error) {
+			var a struct {
+				IntentID json.RawMessage `json:"intent_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return errResult("invalid input: %v", err), nil
+			}
+			id := rawID(a.IntentID)
+			if id <= 0 {
+				return tool.Errorf("intent_id is required"), nil
+			}
+			rows, err := g.st.TailActivity(ctx, g.taskID, 0, 0)
+			if err != nil {
+				return errResult("get_worker_output: %v", err), nil
+			}
+			var last *store.ActivityRow
+			for i := range rows {
+				if rows[i].Kind == "result" && rows[i].NodeID == id {
+					last = &rows[i]
+				}
+			}
+			if last == nil {
+				return jsonResult(map[string]any{
+					"intent_id": id,
+					"found":     false,
+					"note":      "no settled result recorded for this intent (still open/running, or swept before settling)",
+				}), nil
+			}
+			return jsonResult(map[string]any{
+				"intent_id": id, "found": true, "worker": last.Worker,
+				"summary": last.Summary, "detail": last.Detail, "recorded_at": last.CreatedAt,
+			}), nil
 		},
 	})
 }

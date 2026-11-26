@@ -224,8 +224,12 @@ type TuningSpec struct {
 	HeartbeatSeconds int `yaml:"heartbeatSeconds,omitempty" json:"heartbeatSeconds,omitempty"`
 	FrontierTopN     int `yaml:"frontierTopN,omitempty" json:"frontierTopN,omitempty"`
 	Workers          int `yaml:"workers,omitempty" json:"workers,omitempty"`
-	ColdRounds       int `yaml:"coldRounds,omitempty" json:"coldRounds,omitempty"`
-	ColdMinGroup     int `yaml:"coldMinGroup,omitempty" json:"coldMinGroup,omitempty"`
+	// ColdRounds and ColdMinGroup are validated (schema minimums, see
+	// Validate's checkTuning) but not yet consumed by the engine
+	// (schema-ahead): no loop code reads them today, so setting them is a
+	// forward declaration, not a behavior change (decision D7).
+	ColdRounds   int `yaml:"coldRounds,omitempty" json:"coldRounds,omitempty"`
+	ColdMinGroup int `yaml:"coldMinGroup,omitempty" json:"coldMinGroup,omitempty"`
 	// PlannerWakePolicy selects the planner heartbeat wake policy:
 	// "fixed" (default; every heartbeat tick wakes the planner) or
 	// "adaptive" (heartbeat ticks are skipped while at least one worker

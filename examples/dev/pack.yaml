@@ -68,7 +68,7 @@ roles:
     kind: planner
     prompt: prompts/planner.md
     tools: [graph_overview, set_goals, add_intent, prove_goal, list_facts, node_detail,
-            get_worker_trace, search_all_worker_traces, run_tests]
+            get_worker_output, run_tests]
     maxTurns: 40
     phases:
       - {name: triage, tools: [graph_overview, list_facts, node_detail, run_tests]}
@@ -76,7 +76,7 @@ roles:
     kind: worker
     prompt: prompts/worker.md
     tools: [edit_file, run_build, run_tests, record_fact, insert_entities,
-            search_all_worker_traces]
+            get_worker_output]
     maxTurns: 60
   - key: main
     kind: main

@@ -67,6 +67,9 @@ type config struct {
 	provider     llm.Provider // judge kind: the LLM backend (WithProvider)
 	packDir      string       // rubric path resolution root (WithPackDir)
 	model        string       // judge model override (WithModel)
+	// providerForModel builds a dedicated provider for a prover-declared
+	// model (WithProviderForModel; judge kind only, see newJudgeProver).
+	providerForModel func(model string) (llm.Provider, error)
 }
 
 // Option configures a Prover or a whole Registry.
@@ -104,15 +107,29 @@ func WithPackDir(dir string) Option {
 }
 
 // WithModel overrides the judge's model id. Optional: without it the judge
-// uses spec.Model["model"] when present, else engine.DefaultModel. Note the
-// resolved id is currently advisory — a norma llm.Provider carries its model
-// in the provider Config and the CompletionRequest has no per-request model
-// field — so in practice the model is chosen when the provider is built
-// (engine.ProviderFromEnv(model)); the override exists so a pack can declare
-// its intent and a future per-request model path can honor it without a
-// pack-format change.
+// uses spec.Model["model"] when present, else engine.DefaultModel. The
+// override is host-managed: the host supplies the provider that already
+// carries this model (a norma llm.Provider carries its model in the provider
+// Config; CompletionRequest has no per-request model field), so WithModel
+// does not trigger the WithProviderForModel factory — a pack-declared
+// spec.Model["model"] does (bug 13 fix, see newJudgeProver).
 func WithModel(m string) Option {
 	return func(c *config) { c.model = m }
+}
+
+// WithProviderForModel installs the factory that binds a judge's
+// prover-declared model (bug 13 fix). When a judge spec sets
+// spec.Model["model"] explicitly and a factory is installed, the judge is
+// constructed with a provider built by factory(model) — the model genuinely
+// carries the judge's calls instead of being advisory metadata on a
+// provider built for a different model. A factory error fails the prover's
+// construction (and therefore the whole registry: a pack never half-boots
+// with a judge silently running on the wrong model).
+//
+// Without the factory the previous behavior stands: the injected
+// WithProvider backend is used and spec.Model["model"] stays advisory.
+func WithProviderForModel(f func(model string) (llm.Provider, error)) Option {
+	return func(c *config) { c.providerForModel = f }
 }
 
 // New builds the builtin Prover for one pack.ProverSpec.

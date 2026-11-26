@@ -1023,9 +1023,9 @@ func TestRoleFiltering(t *testing.T) {
 	g := mustBuild(t, testPack(), newTestStore(t), Deps{})
 
 	planner := toolNames(g.PlannerTools())
-	wantPlanner := []string{"graph_overview", "set_goals", "add_intent", "prove_goal", "node_detail"}
+	wantPlanner := []string{"graph_overview", "set_goals", "add_intent", "prove_goal", "list_facts", "node_detail"}
 	if strings.Join(planner, ",") != strings.Join(wantPlanner, ",") {
-		t.Fatalf("planner tools = %v, want %v (non-graph and kill_work skipped, order preserved)", planner, wantPlanner)
+		t.Fatalf("planner tools = %v, want %v (registered graph tools bound in role order; non-graph names skipped, order preserved)", planner, wantPlanner)
 	}
 	worker := toolNames(g.WorkerTools())
 	wantWorker := []string{"record_fact", "report_finding", "insert_entities", "node_detail"}

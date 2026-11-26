@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
+
+	"github.com/artex-anything/artex-anything/engine/store"
 )
 
 // roleKey is the context key carrying the session role for usage
@@ -189,6 +191,66 @@ func usageDetailJSON(d UsageDetail) (string, error) {
 	return string(b), nil
 }
 
+// UsageRecorder journals usage rows for one task — the reusable core behind
+// the loop's own accounting (bug 2 helper, for the chat/manager parity path,
+// CP3-C): wrap any llm.Provider with WithUsageTracking(p, model, rec.Record)
+// and every completion lands as one usage ledger row plus the matching
+// usage Event, exactly like the engine loop's rows. Zero-value safe: emit
+// and logf may be nil.
+type UsageRecorder struct {
+	store  store.GraphStore
+	taskID int64
+	emit   func(Event)
+	logf   func(format string, args ...any)
+}
+
+// NewUsageRecorder builds a recorder for one task. emit (may be nil)
+// receives the usage Event with the persisted row id; logf (may be nil)
+// receives write failures.
+func NewUsageRecorder(st store.GraphStore, taskID int64, emit func(Event), logf func(format string, args ...any)) *UsageRecorder {
+	return &UsageRecorder{store: st, taskID: taskID, emit: emit, logf: logf}
+}
+
+func (r *UsageRecorder) log(format string, args ...any) {
+	if r.logf != nil {
+		r.logf(format, args...)
+	}
+}
+
+// Record journals one call's usage (the WithUsageTracking emit contract).
+// The context's session role (WithRole) attributes the row; an untagged
+// context records under the defensive "engine" default.
+func (r *UsageRecorder) Record(ctx context.Context, d UsageDetail) {
+	role := RoleFromContext(ctx)
+	if role == "" {
+		role = defaultUsageRole
+	}
+	detail, err := usageDetailJSON(d)
+	if err != nil {
+		r.log("usage row: marshalling counts: %v", err)
+		return
+	}
+	summary := fmt.Sprintf("usage: model=%s in=%d out=%d cache_read=%d",
+		d.Model, d.InputTokens, d.OutputTokens, d.CacheReadTokens)
+	// Usage rows must land even when the calling session's context was
+	// cancelled mid-flight (settle grace), hence WithoutCancel.
+	id, err := r.store.AppendActivity(context.WithoutCancel(ctx), r.taskID, 0,
+		role, EventUsage, "", summary, detail)
+	if err != nil {
+		r.log("usage row for %s: %v", role, err)
+		return
+	}
+	if r.emit == nil {
+		return
+	}
+	counted := d
+	r.emit(Event{
+		ID: id, TaskID: r.taskID, TS: time.Now(),
+		Kind: EventUsage, Worker: role, Tool: d.Model,
+		Summary: summary, Detail: detail, Usage: &counted,
+	})
+}
+
 // recordUsage appends one usage ledger row and emits the usage Event with
 // the row's id (the emit contract: Event.ID == the persisted activity id).
 //
@@ -198,29 +260,5 @@ func usageDetailJSON(d UsageDetail) (string, error) {
 // detail-JSON contract, and the same empty tool/summary columns as
 // AppendUsage, so UsageTotals aggregates the two paths identically.
 func (s *state) recordUsage(ctx context.Context, d UsageDetail) {
-	role := RoleFromContext(ctx)
-	if role == "" {
-		role = defaultUsageRole
-	}
-	detail, err := usageDetailJSON(d)
-	if err != nil {
-		s.logf("usage row: marshalling counts: %v", err)
-		return
-	}
-	summary := fmt.Sprintf("usage: model=%s in=%d out=%d cache_read=%d",
-		d.Model, d.InputTokens, d.OutputTokens, d.CacheReadTokens)
-	// Usage rows must land even when the calling session's context was
-	// cancelled mid-flight (settle grace), hence WithoutCancel.
-	id, err := s.store.AppendActivity(context.WithoutCancel(ctx), s.cfg.TaskID, 0,
-		role, EventUsage, "", summary, detail)
-	if err != nil {
-		s.logf("usage row for %s: %v", role, err)
-		return
-	}
-	counted := d
-	s.emit(Event{
-		ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
-		Kind: EventUsage, Worker: role, Tool: d.Model,
-		Summary: summary, Detail: detail, Usage: &counted,
-	})
+	s.usage.Record(ctx, d)
 }

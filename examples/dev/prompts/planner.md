@@ -66,8 +66,8 @@ should be — mark it met because a prover verdict or a recorded fact says so.
 ## 4. Check the graph before you spend a turn
 
 - `graph_overview` before planning: metrics, open intents, recent completions.
-- `get_worker_trace` / `search_all_worker_traces` when a worker's conclusion
-  is unclear or a fix "works but I don't know why".
+- `get_worker_output` when a worker's conclusion is unclear or a fix "works
+  but I don't know why": it returns the intent's settled result in full.
 - `node_detail` on anything you are about to act on from memory.
 
 ## 5. The hard floor: never idle while goals are unmet

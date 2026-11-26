@@ -32,6 +32,7 @@ const (
 	EventResult     = "result"
 	EventSweep      = "sweep"
 	EventHint       = "hint"
+	EventWarning    = "warning"
 	EventError      = "error"
 	EventApproval   = "approval"
 )
@@ -232,4 +233,41 @@ func (s *state) appendActivityRow(ctx context.Context, nodeID int64, worker, kin
 		return 0
 	}
 	return id
+}
+
+// warnTask journals a persistent task-level warning (bug 11 fix): an
+// activity row of kind "warning" plus the matching Event, so warnings —
+// skipped provers, phantom role-tool bindings — survive in the ledger and
+// reach live event consumers, instead of living only in the log. Safe for
+// concurrent use (the store serializes rows; the event sink is the
+// caller's).
+func (s *state) warnTask(summary string) {
+	s.logf("warning: %s", summary)
+	id, err := s.store.AppendActivity(context.Background(), s.cfg.TaskID, 0, "engine", EventWarning, "", summary, "")
+	if err != nil {
+		s.logf("warning activity row: %v", err)
+		return
+	}
+	s.emit(Event{
+		ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+		Kind: EventWarning, Worker: "engine", Summary: summary,
+	})
+}
+
+// journalError journals an engine-level failure as an activity row of kind
+// "error" plus the matching Event (bug 6 fix: a SetTaskStatus failure, or
+// any engine-side failure, must be visible in the ledger, not only in the
+// transient log). Best-effort: if even the error row cannot be written, the
+// original failure is re-logged.
+func (s *state) journalError(ctx context.Context, summary string) {
+	s.logf("%s", summary)
+	id, err := s.store.AppendActivity(context.WithoutCancel(ctx), s.cfg.TaskID, 0, "engine", EventError, "", summary, "")
+	if err != nil {
+		s.logf("error activity row: %v (original failure: %s)", err, summary)
+		return
+	}
+	s.emit(Event{
+		ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+		Kind: EventError, Worker: "engine", Summary: summary, IsError: true,
+	})
 }
