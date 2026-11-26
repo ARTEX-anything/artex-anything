@@ -167,8 +167,10 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     const input = parseBody(body);
     const kind = String(input.kind ?? "");
     if (!["wizard", "interview", "verify"].includes(kind)) throw new Error("unknown kind");
-    return D.jobCreate(kind) as T;
+    const params = input.params && typeof input.params === "object" ? (input.params as Record<string, unknown>) : {};
+    return D.jobCreate(kind, params) as T;
   }
+  if (method === "GET" && path === "/jobs") return { jobs: D.jobsList() } as T;
   if (method === "GET" && seg[0] === "jobs" && seg.length === 2) {
     const job = D.jobGet(seg[1]);
     if (!job) notFound(path);

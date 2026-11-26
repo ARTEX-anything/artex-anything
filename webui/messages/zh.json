@@ -390,25 +390,30 @@
     "valid": "校验通过",
     "invalid": "校验失败",
     "job": {
-      "sectionTitle": "任务进度",
-      "dismiss": "关闭",
-      "title": "{kind} 任务",
-      "loading": "加载中…",
-      "noLog": "等待日志输出…",
       "doneToast": "任务已完成",
       "failedToast": "任务失败",
-      "refreshPacks": "刷新能力包",
       "status": {
+        "pending": "排队中",
         "running": "运行中",
         "done": "已完成",
-        "error": "出错"
+        "failed": "失败"
       }
+    },
+    "history": {
+      "sectionTitle": "最近的生成任务",
+      "empty": "暂无生成任务",
+      "log": "日志",
+      "noLog": "暂无日志输出",
+      "inPacksHint": "已显示在上方能力包列表中",
+      "verifyPassed": "校验通过 · 达到 L{level}",
+      "verifyFailed": "校验失败 · {count} 个问题"
     },
     "wizard": {
       "title": "向导 — 生成能力包",
       "description": "粘贴填写好的调查问卷 YAML，向导将生成并校验能力包。",
       "answers": "问卷 YAML",
       "answersPlaceholder": "domain:\n  name: my-pack\n  description: …",
+      "overwrite": "覆盖已存在的同名能力包",
       "launch": "运行向导",
       "launched": "向导任务 {id} 已启动",
       "failed": "启动失败"

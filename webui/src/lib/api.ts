@@ -26,6 +26,7 @@ import type {
   Job,
   JobCreated,
   JobCreateInput,
+  JobsResponse,
   LlmConfig,
   PacksResponse,
   PasswordChange,
@@ -203,6 +204,7 @@ export const api = {
 
   // ---- jobs ----
   jobCreate: (input: JobCreateInput) => post<JobCreated>("/jobs", input),
+  jobsList: () => get<JobsResponse>("/jobs").then((r) => ({ jobs: arr(r.jobs) })),
   job: (id: string) => get<Job>(`/jobs/${encodeURIComponent(id)}`),
 
   // ---- chat ----

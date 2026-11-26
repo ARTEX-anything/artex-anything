@@ -390,25 +390,30 @@
     "valid": "Valid",
     "invalid": "Invalid",
     "job": {
-      "sectionTitle": "Job progress",
-      "dismiss": "Dismiss",
-      "title": "{kind} job",
-      "loading": "Loading…",
-      "noLog": "Waiting for log output…",
       "doneToast": "Job finished",
       "failedToast": "Job failed",
-      "refreshPacks": "Refresh packs",
       "status": {
+        "pending": "Pending",
         "running": "Running",
         "done": "Done",
-        "error": "Error"
+        "failed": "Failed"
       }
+    },
+    "history": {
+      "sectionTitle": "Recent generation jobs",
+      "empty": "No generation jobs yet",
+      "log": "Log",
+      "noLog": "No log output yet",
+      "inPacksHint": "Shown in the packs list above",
+      "verifyPassed": "Verify passed · L{level} reached",
+      "verifyFailed": "Verify failed · {count} problems"
     },
     "wizard": {
       "title": "Wizard — generate a pack",
       "description": "Paste a completed survey answers YAML; the wizard generates and validates the pack.",
       "answers": "Answers YAML",
       "answersPlaceholder": "domain:\n  name: my-pack\n  description: …",
+      "overwrite": "Overwrite the existing pack of this name",
       "launch": "Run wizard",
       "launched": "Wizard job {id} started",
       "failed": "Launch failed"

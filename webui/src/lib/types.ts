@@ -230,18 +230,29 @@ export interface PacksResponse {
 
 // ── Jobs (wizard / interview / verify) ────────────────────────────────────────
 
+// GET /api/jobs serves the whole table newest-first, so the packs page can
+// restore job history after a refresh instead of holding a single in-memory
+// selection (the old single-job poll lost everything but the current job).
 export type JobKind = "wizard" | "interview" | "verify";
-export type JobStatus = "running" | "done" | "error";
+export type JobStatus = "pending" | "running" | "done" | "failed";
 
 export interface Job {
   id: string;
   kind: JobKind;
   status: JobStatus;
+  created_at: string;
+  params?: Record<string, unknown>;
   error?: string;
   log: string[];
   result?: unknown;
 }
 
+export interface JobsResponse {
+  jobs: Job[];
+}
+
+// `overwrite: true` regenerates a pack that already exists in PacksDir
+// (wizard/interview); absent/false fails the generation instead.
 export interface JobCreateInput {
   kind: JobKind;
   params: Record<string, unknown>;

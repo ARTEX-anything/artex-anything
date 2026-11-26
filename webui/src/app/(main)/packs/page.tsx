@@ -2,13 +2,15 @@
 
 import * as React from "react";
 
-import { FolderCheckIcon, PackageIcon, PlayIcon, RefreshCwIcon, TerminalIcon, XIcon } from "lucide-react";
+import { FolderCheckIcon, HistoryIcon, PackageIcon, PlayIcon, RefreshCwIcon, TerminalIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { fmtRel, fmtTime } from "@/components/function/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -21,109 +23,156 @@ import type { Job, JobStatus, PackInfo } from "@/lib/types";
 //   wizard    — paste a survey answers YAML → generates a pack
 //   interview — describe the domain → LLM surveyor → wizard path
 //   verify    — structural (L0) / provers-build (L1) gate over a pack
-// Job progress polls GET /api/jobs/:id every 2s and renders the log tail in a
-// terminal-style block; a finished wizard/interview offers a packs refresh.
+// Job state lives on the server: the "Recent generation jobs" section polls
+// GET /api/jobs (3s while any job is pending/running, 15s otherwise) and is
+// restored on page load — a refresh keeps past jobs and their generated packs
+// visible (generated packs land in PacksDir, so GET /api/packs shows them too;
+// the packs table re-fetches when a generation job completes).
+
+const JOB_POLL_MS = 3000;
+const IDLE_POLL_MS = 15000;
 
 const JOB_TONE: Record<JobStatus, string> = {
-  running: "bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/20",
-  done: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/20",
-  error: "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/20",
+  pending: "border-amber-500/20 bg-amber-500/15 text-amber-600 dark:text-amber-400",
+  running: "border-blue-500/20 bg-blue-500/15 text-blue-600 dark:text-blue-400",
+  done: "border-emerald-500/20 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+  failed: "border-red-500/20 bg-red-500/15 text-red-600 dark:text-red-400",
 };
 
 function StatusBadgeFor({ status }: { status: JobStatus }) {
   const t = useTranslations("packs.job");
-  const tone = JOB_TONE[status];
+  // The status vocabulary is a closed union; t.has keeps a lagging server's
+  // older labels from rendering as a missing-key warning.
+  const key = `status.${status}`;
   return (
-    <Badge variant="outline" className={tone}>
-      {t(`status.${status}`)}
+    <Badge variant="outline" className={JOB_TONE[status]}>
+      {t.has(key) ? t(key) : status}
     </Badge>
   );
 }
 
-// JobPanel polls one job and renders its terminal tail.
-function JobPanel({ jobId, kind, onDone }: { jobId: string; kind: string; onDone: () => void }) {
-  const t = useTranslations("packs.job");
-  const [job, setJob] = React.useState<Job | null>(null);
-  const doneNotified = React.useRef(false);
+// answersPackName peeks at the survey YAML's domain.name so the UI can tell
+// when the target pack already exists (→ overwrite switch). Indented `name:`
+// only — top-level manifest keys never collide with domain fields. The server
+// stays the authority; this only drives the checkbox.
+function answersPackName(yaml: string): string | null {
+  const m = yaml.match(/^[ \t]+name:[ \t]*["']?([^"'\n#]+?)["']?[ \t]*$/m);
+  const name = m?.[1]?.trim();
+  return name || null;
+}
 
-  React.useEffect(() => {
-    setJob(null);
-    doneNotified.current = false;
-    let alive = true;
-    const load = () =>
-      api
-        .job(jobId)
-        .then((j) => {
-          if (!alive) return;
-          setJob(j);
-          if (j.status !== "running" && !doneNotified.current) {
-            doneNotified.current = true;
-            if (j.status === "error") {
-              toast.error(`${t("failedToast")}: ${j.error ?? "—"}`);
-            } else {
-              toast.success(t("doneToast"));
-            }
-            onDone();
-          }
-        })
-        .catch(() => {
-          // transient poll failure — the 2s interval retries
-        });
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [jobId, t, onDone]);
+// resultText summarizes a settled job for its row: the failure reason, the
+// verify verdict, or (wizard/interview) the generated pack identity + path.
+function JobSummary({ job }: { job: Job }) {
+  const t = useTranslations("packs.history");
+  if (job.status === "failed" && job.error) {
+    return (
+      <span className="max-w-md truncate text-destructive text-xs" title={job.error}>
+        {job.error}
+      </span>
+    );
+  }
+  if (job.status === "done" && job.result && typeof job.result === "object") {
+    const r = job.result as Record<string, unknown>;
+    if (job.kind === "verify") {
+      const pass = r.pass === true;
+      const level = typeof r.level_reached === "number" ? r.level_reached : 0;
+      const problems = Array.isArray(r.problems) ? r.problems.length : 0;
+      return (
+        <Badge variant="outline" className={pass ? JOB_TONE.done : JOB_TONE.failed}>
+          {pass ? t("verifyPassed", { level }) : t("verifyFailed", { count: problems })}
+        </Badge>
+      );
+    }
+  }
+  return null;
+}
 
-  let jobText = t("loading");
-  if (job) jobText = job.log.length > 0 ? job.log.join("\n") : t("noLog");
+// GeneratedPackHint marks a settled wizard/interview row with the pack it
+// wrote into PacksDir — the same entry the refreshed packs table above shows.
+function GeneratedPackHint({ job }: { job: Job }) {
+  const t = useTranslations("packs.history");
+  const isGeneration = job.kind === "wizard" || job.kind === "interview";
+  if (job.status !== "done" || !isGeneration || !job.result || typeof job.result !== "object") return null;
+  const r = job.result as Record<string, unknown>;
+  // packName/packDir are canonical (older servers send pack/dir aliases).
+  const packName = typeof r.packName === "string" ? r.packName : r.pack;
+  const packDir = typeof r.packDir === "string" ? r.packDir : r.dir;
+  if (typeof packName !== "string" || typeof packDir !== "string") return null;
   return (
-    <Card>
-      <CardHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <TerminalIcon className="size-4 text-muted-foreground" />
-          <CardTitle className="text-sm">
-            {t("title", { kind })} · <code className="font-mono text-xs">{jobId}</code>
-          </CardTitle>
-          {job && <StatusBadgeFor status={job.status} />}
-          {job?.error && <span className="text-destructive text-xs">{job.error}</span>}
-        </div>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-2">
-        <pre className="max-h-56 min-h-16 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">
-          {jobText}
-        </pre>
-        {job?.status === "done" && job.result != null && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <FolderCheckIcon className="size-3.5 text-emerald-500" />
-            <code className="rounded bg-muted px-1.5 py-0.5 font-mono">{JSON.stringify(job.result)}</code>
-            <Button size="sm" variant="outline" onClick={onDone}>
-              <RefreshCwIcon />
-              {t("refreshPacks")}
-            </Button>
-          </div>
-        )}
-      </CardContent>
-    </Card>
+    <span className="flex items-center gap-1.5 text-xs">
+      <FolderCheckIcon className="size-3.5 shrink-0 text-emerald-500" />
+      <code className="rounded bg-muted px-1.5 py-0.5 font-mono" title={packDir}>
+        {packName}
+      </code>
+      <span className="text-muted-foreground">{t("inPacksHint")}</span>
+    </span>
   );
 }
 
-function WizardLauncher({ onLaunched }: { onLaunched: (id: string, kind: string) => void }) {
+// JobRow renders one job of the server-side history: kind + status badges,
+// created time, an error/result summary, the generated-pack hint, and an
+// expandable terminal-style log tail. `openJobId` (single-open accordion) also
+// drives the scroll-into-view after a launch.
+function JobRow({ job, open, onToggle }: { job: Job; open: boolean; onToggle: (id: string) => void }) {
+  const t = useTranslations("packs.history");
+  const created = new Date(job.created_at);
+  return (
+    <div
+      id={`job-row-${job.id}`}
+      className={open ? "rounded-md border border-primary/40 bg-muted/30 p-3" : "rounded-md border p-3"}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge variant="outline" className="text-muted-foreground">
+          {job.kind}
+        </Badge>
+        <StatusBadgeFor status={job.status} />
+        <span
+          className="text-muted-foreground text-xs tabular-nums"
+          title={Number.isNaN(created.getTime()) ? job.created_at : created.toLocaleString()}
+        >
+          {fmtTime(job.created_at)} · {fmtRel(job.created_at)}
+        </span>
+        <JobSummary job={job} />
+        <div className="ml-auto flex items-center gap-2">
+          <GeneratedPackHint job={job} />
+          <Button size="sm" variant="ghost" aria-expanded={open} onClick={() => onToggle(job.id)}>
+            <TerminalIcon />
+            {t("log")}
+          </Button>
+        </div>
+      </div>
+      {open && (
+        <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">
+          {job.log.length > 0 ? job.log.join("\n") : t("noLog")}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function WizardLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: (id: string) => void }) {
   const t = useTranslations("packs.wizard");
   const [answersYaml, setAnswersYaml] = React.useState("");
+  const [overwrite, setOverwrite] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+
+  const targetName = React.useMemo(() => answersPackName(answersYaml), [answersYaml]);
+  const targetExists = !!targetName && packs.some((p) => (p.name || p.dir) === targetName);
 
   async function launch() {
     setBusy(true);
     try {
-      // wizard params are {"answers": <survey YAML string>} — the server
-      // generates the pack under PacksDir/<domain.name> itself (no out_dir).
-      const created = await api.jobCreate({ kind: "wizard", params: { answers: answersYaml } });
+      // wizard params are {"answers": <survey YAML string>} (+ overwrite when
+      // the target pack already exists in PacksDir) — the server generates the
+      // pack under PacksDir/<domain.name> itself (no out_dir).
+      const params: Record<string, unknown> = { answers: answersYaml };
+      if (targetExists && overwrite) params.overwrite = true;
+      const created = await api.jobCreate({ kind: "wizard", params });
       toast.success(t("launched", { id: created.id }));
       setAnswersYaml("");
-      onLaunched(created.id, "wizard");
+      setOverwrite(false);
+      onLaunched(created.id);
     } catch (e) {
       toast.error(`${t("failed")}: ${(e as Error).message}`);
     } finally {
@@ -149,6 +198,16 @@ function WizardLauncher({ onLaunched }: { onLaunched: (id: string, kind: string)
             className="font-mono text-xs"
           />
         </div>
+        {targetExists && (
+          <Label className="flex items-center gap-2 font-normal text-xs">
+            <Checkbox
+              checked={overwrite}
+              onCheckedChange={(v) => setOverwrite(v === true)}
+              aria-label={t("overwrite")}
+            />
+            {t("overwrite")}
+          </Label>
+        )}
         <Button size="sm" onClick={() => void launch()} disabled={busy || !answersYaml.trim()}>
           <PlayIcon />
           {t("launch")}
@@ -158,7 +217,7 @@ function WizardLauncher({ onLaunched }: { onLaunched: (id: string, kind: string)
   );
 }
 
-function InterviewLauncher({ onLaunched }: { onLaunched: (id: string, kind: string) => void }) {
+function InterviewLauncher({ onLaunched }: { onLaunched: (id: string) => void }) {
   const t = useTranslations("packs.interview");
   const [description, setDescription] = React.useState("");
   const [busy, setBusy] = React.useState(false);
@@ -166,10 +225,14 @@ function InterviewLauncher({ onLaunched }: { onLaunched: (id: string, kind: stri
   async function launch() {
     setBusy(true);
     try {
+      // interview params are {"description"} (maxQuestions optional) — the
+      // target pack name only settles after the LLM surveyor runs, so there is
+      // no pre-launch overwrite switch here (a regeneration collision surfaces
+      // as a job error instead).
       const created = await api.jobCreate({ kind: "interview", params: { description } });
       toast.success(t("launched", { id: created.id }));
       setDescription("");
-      onLaunched(created.id, "interview");
+      onLaunched(created.id);
     } catch (e) {
       toast.error(`${t("failed")}: ${(e as Error).message}`);
     } finally {
@@ -203,7 +266,7 @@ function InterviewLauncher({ onLaunched }: { onLaunched: (id: string, kind: stri
   );
 }
 
-function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: (id: string, kind: string) => void }) {
+function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: (id: string) => void }) {
   const t = useTranslations("packs.verify");
   const [pack, setPack] = React.useState("");
   const [level, setLevel] = React.useState("1");
@@ -222,7 +285,7 @@ function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: 
       // there is no workdir override on the job.
       const created = await api.jobCreate({ kind: "verify", params: { pack, level: Number(level) } });
       toast.success(t("launched", { id: created.id }));
-      onLaunched(created.id, "verify");
+      onLaunched(created.id);
     } catch (e) {
       toast.error(`${t("failed")}: ${(e as Error).message}`);
     } finally {
@@ -311,7 +374,10 @@ export default function PacksPage() {
   const t = useTranslations("packs");
   const [packs, setPacks] = React.useState<PackInfo[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
-  const [job, setJob] = React.useState<{ id: string; kind: string } | null>(null);
+  const [jobs, setJobs] = React.useState<Job[] | null>(null);
+  // Single-open accordion over the history rows; set on launch so the new job
+  // row expands and scrolls into view as soon as the list serves it.
+  const [openJobId, setOpenJobId] = React.useState<string | null>(null);
 
   const load = React.useCallback(async () => {
     try {
@@ -323,9 +389,71 @@ export default function PacksPage() {
     }
   }, []);
 
+  // Toast labels ride a ref so the jobs poll callback stays identity-stable
+  // across renders (the poll interval must not reset on every keystroke).
+  const toastLabels = React.useRef({ done: "", failed: "" });
+  toastLabels.current = { done: t("job.doneToast"), failed: t("job.failedToast") };
+
+  // Last observed status per job id — null until the first fetch lands, so
+  // history restored on page load never replays toasts for old completions.
+  const prevStatuses = React.useRef<Map<string, JobStatus> | null>(null);
+
+  const loadJobs = React.useCallback(async () => {
+    let fetched: Job[];
+    try {
+      fetched = (await api.jobsList()).jobs;
+    } catch {
+      return; // transient poll failure — the interval retries
+    }
+    setJobs(fetched);
+    const prev = prevStatuses.current;
+    if (prev) {
+      for (const j of fetched) {
+        const before = prev.get(j.id);
+        const settled = j.status === "done" || j.status === "failed";
+        if ((before === "pending" || before === "running") && settled) {
+          if (j.status === "failed") {
+            toast.error(`${toastLabels.current.failed}: ${j.error ?? "—"}`);
+          } else {
+            toast.success(toastLabels.current.done);
+            // Generation jobs write into PacksDir — surface the new pack.
+            if (j.kind === "wizard" || j.kind === "interview") void load();
+          }
+        }
+      }
+    }
+    prevStatuses.current = new Map(fetched.map((j) => [j.id, j.status]));
+  }, [load]);
+
+  const anyActive = jobs?.some((j) => j.status === "pending" || j.status === "running") ?? false;
+
+  React.useEffect(() => {
+    void loadJobs();
+    const timer = setInterval(() => void loadJobs(), anyActive ? JOB_POLL_MS : IDLE_POLL_MS);
+    return () => clearInterval(timer);
+  }, [loadJobs, anyActive]);
+
   React.useEffect(() => {
     void load();
   }, [load]);
+
+  // Scroll the launched job's row into view once the list carries it.
+  const scrolledFor = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!openJobId || scrolledFor.current === openJobId) return;
+    if (!jobs?.some((j) => j.id === openJobId)) return;
+    scrolledFor.current = openJobId;
+    document.getElementById(`job-row-${openJobId}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [openJobId, jobs]);
+
+  function toggleJob(id: string) {
+    setOpenJobId((cur) => (cur === id ? null : id));
+  }
+
+  function onLaunched(id: string) {
+    setOpenJobId(id);
+    void loadJobs();
+  }
 
   // List body: loading → empty → pack table (statements, not nested ternaries).
   let listBody: React.ReactNode;
@@ -380,6 +508,17 @@ export default function PacksPage() {
     );
   }
 
+  // History body: loading → empty → job rows (newest first, server-ordered).
+  let historyBody: React.ReactNode;
+  const jobList = jobs ?? [];
+  if (jobs === null) {
+    historyBody = <p className="text-muted-foreground text-sm">{t("loading")}</p>;
+  } else if (jobList.length === 0) {
+    historyBody = <p className="text-muted-foreground text-sm">{t("history.empty")}</p>;
+  } else {
+    historyBody = jobList.map((j) => <JobRow key={j.id} job={j} open={j.id === openJobId} onToggle={toggleJob} />);
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -398,22 +537,23 @@ export default function PacksPage() {
       <Card className="overflow-hidden p-0">{listBody}</Card>
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-3">
-        <WizardLauncher onLaunched={(id, kind) => setJob({ id, kind })} />
-        <InterviewLauncher onLaunched={(id, kind) => setJob({ id, kind })} />
-        <VerifyLauncher packs={packs ?? []} onLaunched={(id, kind) => setJob({ id, kind })} />
+        <WizardLauncher packs={packs ?? []} onLaunched={onLaunched} />
+        <InterviewLauncher onLaunched={onLaunched} />
+        <VerifyLauncher packs={packs ?? []} onLaunched={onLaunched} />
       </div>
 
-      {job && (
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between">
-            <h2 className="font-semibold text-sm">{t("job.sectionTitle")}</h2>
-            <Button size="icon" variant="ghost" onClick={() => setJob(null)} aria-label={t("job.dismiss")}>
-              <XIcon />
-            </Button>
-          </div>
-          <JobPanel jobId={job.id} kind={job.kind} onDone={() => void load()} />
-        </div>
-      )}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <CardTitle className="flex items-center gap-2 text-sm">
+            <HistoryIcon className="size-4 text-muted-foreground" />
+            {t("history.sectionTitle")}
+          </CardTitle>
+          <Button size="icon" variant="ghost" onClick={() => void loadJobs()} aria-label={t("refresh")}>
+            <RefreshCwIcon />
+          </Button>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-2">{historyBody}</CardContent>
+      </Card>
     </div>
   );
 }
