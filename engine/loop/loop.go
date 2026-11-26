@@ -80,6 +80,21 @@ const (
 	DefaultMaxRounds        = 25
 )
 
+// Planner wake policies (pack tuning: plannerWakePolicy).
+const (
+	// WakePolicyFixed wakes the planner on every heartbeat tick — the
+	// original behavior, and the engine default ("" resolves to it).
+	WakePolicyFixed = "fixed"
+	// WakePolicyAdaptive skips heartbeat wakes while at least one worker
+	// holds a claimed (running) intent: a tick landing mid-intent has no
+	// new state to plan over and only burns a planner round. Edge-triggered
+	// wakes (done events, human hints) are never suppressed, and when
+	// nothing is running the heartbeat fires exactly as before — which is
+	// precisely the hard-floor anti-stall condition (open goal + no active
+	// intent), so stall safety is preserved by construction.
+	WakePolicyAdaptive = "adaptive"
+)
+
 // doneChannelSize bounds the NotifyDone buffer (graphtools Deps.NotifyDone
 // sends non-blocking; overflow is dropped with a log line).
 const doneChannelSize = 64
@@ -119,6 +134,12 @@ type Config struct {
 	// Tuning carries the pack's engine constants; zero values fall back to
 	// the ARTEX defaults above.
 	Tuning pack.TuningSpec
+	// PlannerWakePolicy overrides Tuning.PlannerWakePolicy when set:
+	// "fixed" (every heartbeat tick wakes the planner) or "adaptive"
+	// (heartbeat ticks are skipped while at least one worker holds a
+	// claimed intent). Empty resolves from Tuning, then to the engine
+	// default "fixed" — behavior-preserving; see wakePolicy constants.
+	PlannerWakePolicy string
 	// SeedOriginGoal seeds an open goal node from the task's Goal when the
 	// graph has none (criteria=task goal, prover=pack goalTemplate.prover),
 	// so the run can settle as goal_met instead of a goalless stop that
@@ -160,18 +181,20 @@ type Config struct {
 }
 
 type tuned struct {
-	debounce     time.Duration
-	heartbeat    time.Duration
-	workers      int
-	frontierTopN int
+	debounce          time.Duration
+	heartbeat         time.Duration
+	workers           int
+	frontierTopN      int
+	plannerWakePolicy string
 }
 
-func tune(t pack.TuningSpec) tuned {
+func tune(t pack.TuningSpec, wakePolicy string) tuned {
 	out := tuned{
-		debounce:     time.Duration(t.DebounceMs) * time.Millisecond,
-		heartbeat:    time.Duration(t.HeartbeatSeconds) * time.Second,
-		workers:      t.Workers,
-		frontierTopN: t.FrontierTopN,
+		debounce:          time.Duration(t.DebounceMs) * time.Millisecond,
+		heartbeat:         time.Duration(t.HeartbeatSeconds) * time.Second,
+		workers:           t.Workers,
+		frontierTopN:      t.FrontierTopN,
+		plannerWakePolicy: wakePolicy,
 	}
 	if out.debounce <= 0 {
 		out.debounce = DefaultDebounceMs * time.Millisecond
@@ -247,13 +270,28 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	if logf == nil {
 		logf = func(format string, args ...any) { fmt.Printf("[engine] "+format+"\n", args...) }
 	}
+	// Planner wake policy: explicit Config override wins, then the pack's
+	// tuning, then the engine default (fixed). Anything unrecognized is
+	// treated as fixed with a warning — pack validation rejects bad values
+	// at load time; this only guards programmatically-built configs.
+	if cfg.PlannerWakePolicy == "" {
+		cfg.PlannerWakePolicy = cfg.Tuning.PlannerWakePolicy
+	}
+	switch cfg.PlannerWakePolicy {
+	case "", WakePolicyFixed:
+		cfg.PlannerWakePolicy = WakePolicyFixed
+	case WakePolicyAdaptive:
+	default:
+		logf("unknown planner wake policy %q; using fixed", cfg.PlannerWakePolicy)
+		cfg.PlannerWakePolicy = WakePolicyFixed
+	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
 	s := &state{
 		cfg:       cfg,
-		tuning:    tune(cfg.Tuning),
+		tuning:    tune(cfg.Tuning, cfg.PlannerWakePolicy),
 		store:     cfg.Store,
 		doneCh:    make(chan engine.DoneEvent, doneChannelSize),
 		errCh:     make(chan error, 8),
@@ -376,11 +414,40 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 type workerSet struct {
 	mu   sync.Mutex
 	live int
+	// busy counts workers currently holding a claimed (state=running)
+	// intent — the in-memory "someone is mid-intent" signal the adaptive
+	// planner wake policy reads (busyUp/busyDown bracket runIntent).
+	busy int
 	done chan struct{}
 }
 
 func newWorkerSet() *workerSet {
 	return &workerSet{done: make(chan struct{})}
+}
+
+// busyUp marks a worker as holding a claimed intent. Called on the worker
+// goroutine right after a successful claim, before runIntent.
+func (ws *workerSet) busyUp() {
+	ws.mu.Lock()
+	ws.busy++
+	ws.mu.Unlock()
+}
+
+// busyDown releases the claim hold (after runIntent returns).
+func (ws *workerSet) busyDown() {
+	ws.mu.Lock()
+	ws.busy--
+	ws.mu.Unlock()
+}
+
+// busyCount reports how many workers currently hold a claimed intent.
+func (ws *workerSet) busyCount() int {
+	if ws == nil {
+		return 0
+	}
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.busy
 }
 
 // start registers n workers before any of them is spawned.
@@ -460,6 +527,32 @@ func (s *state) failInfra(err error) {
 	s.logf("error channel full; infrastructure error #%d never reached the planner (surfaced on the settle line)", n)
 }
 
+// rearmHeartbeat drains and resets the heartbeat timer (ARTEX
+// resetPlannerTimer). Used after every wake and after a skipped adaptive
+// heartbeat tick.
+func rearmHeartbeat(t *time.Timer, d time.Duration) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
+}
+
+// workerActive reports whether at least one worker currently holds a
+// claimed (state=running) intent. Primary signal is the in-memory busy
+// counter (workerSet brackets runIntent); when it reads zero the store is
+// consulted, closing the claim→counter race window and covering any
+// running intent outside this process's bookkeeping.
+func (s *state) workerActive(ctx context.Context) bool {
+	if s.workers.busyCount() > 0 {
+		return true
+	}
+	active, err := s.store.HasActiveIntent(ctx, s.cfg.TaskID)
+	return err == nil && active
+}
+
 // plannerLoop is the event-driven wake loop: seed round at entry, then edge
 // (DoneEvent) with debounce drain and heartbeat fallback.
 func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
@@ -510,6 +603,19 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 			events = pending
 			pending = nil
 		case <-heartbeat.C:
+			// Adaptive wake policy: a heartbeat tick landing while at least
+			// one worker holds a claimed intent has no new state to plan
+			// over (nothing completed since the last wake) — skip the wake
+			// entirely and re-arm. Edge-triggered wakes (done events above,
+			// hints below) are never suppressed, and when NOTHING is running
+			// the tick falls through to a normal wake — which is precisely
+			// the hard-floor anti-stall condition (open goal + no active
+			// intent), so stall safety is preserved by construction.
+			if s.tuning.plannerWakePolicy == WakePolicyAdaptive && s.workerActive(ctx) {
+				s.logf("adaptive planner wake policy: worker mid-intent; skipping heartbeat wake")
+				rearmHeartbeat(heartbeat, s.tuning.heartbeat)
+				continue
+			}
 			events = nil
 		case ev := <-s.cfg.Hints:
 			// Human hint: a wake trigger alongside done events and the
@@ -530,13 +636,7 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 		}
 
 		// Re-arm the heartbeat after every wake (ARTEX resetPlannerTimer).
-		if !heartbeat.Stop() {
-			select {
-			case <-heartbeat.C:
-			default:
-			}
-		}
-		heartbeat.Reset(s.tuning.heartbeat)
+		rearmHeartbeat(heartbeat, s.tuning.heartbeat)
 
 		done, res, rerr := s.wake(ctx, events, false, &rounds)
 		if done {

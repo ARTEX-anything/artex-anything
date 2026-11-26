@@ -149,6 +149,8 @@ guard:
 
 tuning:
   workers: 2              # smaller tasks than pentests; fewer parallel intents
+  heartbeatSeconds: 120
+  plannerWakePolicy: adaptive  # adaptive skips planner wakes while all workers are mid-intent; heartbeat remains the stall safety net
 
 variables:
   - {name: GITHUB_TOKEN, secret: true, required: false, description: for ci-status enrichment}

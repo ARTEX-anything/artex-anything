@@ -437,6 +437,10 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, 
 		Provider: prov,
 		WorkDir:  workDir,
 		Model:    m.opts.Model,
+		// Pack engine constants (heartbeat, planner wake policy, worker
+		// count, …): the loop resolves zero/empty values to its defaults,
+		// so this only ever tightens what the pack declares.
+		Tuning: p.Tuning,
 		// SettleGrace 0 = the engine default; servers may shorten it later.
 		SettleGrace: 0,
 		// Free-text goals seed the origin goal so the run can settle as

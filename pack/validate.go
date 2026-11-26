@@ -57,6 +57,9 @@ var (
 	knownProverKinds = []string{"command", "test-parser", "judge", "manual", "scheduled", "custom"}
 	knownRoleKinds   = []string{"planner", "worker", "main", "custom"}
 	knownActions     = []string{"allow", "ask", "deny"}
+	// knownPlannerWakePolicies mirrors the schema enum for
+	// tuning.plannerWakePolicy ("" = engine default = fixed).
+	knownPlannerWakePolicies = []string{"fixed", "adaptive"}
 )
 
 // Validate runs the semantic "packfest" pass over the manifest (docs/design/
@@ -520,6 +523,10 @@ func (v *validator) checkTuning() {
 		if m.got != 0 && m.got < m.min {
 			v.add(m.field, "%d below the schema minimum %d (0 = engine default)", m.got, m.min)
 		}
+	}
+	if p := t.PlannerWakePolicy; p != "" && !contains(knownPlannerWakePolicies, p) {
+		v.add("tuning.plannerWakePolicy", "unknown policy %q (want %s; empty = engine default)",
+			p, strings.Join(knownPlannerWakePolicies, "|"))
 	}
 	caps := v.pack.Tuning.OverviewCaps
 	for _, c := range []struct {

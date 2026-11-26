@@ -211,13 +211,20 @@ type GuardRuleMatch struct {
 // TuningSpec carries the engine constants ARTEX hardcodes; zero values fall
 // back to the engine defaults shown in pack.schema.json (== ARTEX values).
 type TuningSpec struct {
-	DebounceMs       int         `yaml:"debounceMs,omitempty" json:"debounceMs,omitempty"`
-	HeartbeatSeconds int         `yaml:"heartbeatSeconds,omitempty" json:"heartbeatSeconds,omitempty"`
-	FrontierTopN     int         `yaml:"frontierTopN,omitempty" json:"frontierTopN,omitempty"`
-	Workers          int         `yaml:"workers,omitempty" json:"workers,omitempty"`
-	ColdRounds       int         `yaml:"coldRounds,omitempty" json:"coldRounds,omitempty"`
-	ColdMinGroup     int         `yaml:"coldMinGroup,omitempty" json:"coldMinGroup,omitempty"`
-	OverviewCaps     OverviewCap `yaml:"overviewCaps,omitempty" json:"overviewCaps,omitempty"`
+	DebounceMs       int `yaml:"debounceMs,omitempty" json:"debounceMs,omitempty"`
+	HeartbeatSeconds int `yaml:"heartbeatSeconds,omitempty" json:"heartbeatSeconds,omitempty"`
+	FrontierTopN     int `yaml:"frontierTopN,omitempty" json:"frontierTopN,omitempty"`
+	Workers          int `yaml:"workers,omitempty" json:"workers,omitempty"`
+	ColdRounds       int `yaml:"coldRounds,omitempty" json:"coldRounds,omitempty"`
+	ColdMinGroup     int `yaml:"coldMinGroup,omitempty" json:"coldMinGroup,omitempty"`
+	// PlannerWakePolicy selects the planner heartbeat wake policy:
+	// "fixed" (default; every heartbeat tick wakes the planner) or
+	// "adaptive" (heartbeat ticks are skipped while at least one worker
+	// holds a claimed intent — done events and hints always wake, and the
+	// heartbeat stays the stall safety net whenever nothing is running).
+	// Empty = engine default = fixed (behavior-preserving; packs opt in).
+	PlannerWakePolicy string      `yaml:"plannerWakePolicy,omitempty" json:"plannerWakePolicy,omitempty"`
+	OverviewCaps      OverviewCap `yaml:"overviewCaps,omitempty" json:"overviewCaps,omitempty"`
 }
 
 type OverviewCap struct {

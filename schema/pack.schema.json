@@ -247,6 +247,12 @@
         "workers": { "type": "integer", "minimum": 1, "default": 3 },
         "coldRounds": { "type": "integer", "minimum": 1, "default": 6 },
         "coldMinGroup": { "type": "integer", "minimum": 2, "default": 2 },
+        "plannerWakePolicy": {
+          "type": "string",
+          "enum": ["fixed", "adaptive"],
+          "default": "fixed",
+          "$comment": "adaptive: heartbeat ticks are skipped while at least one worker holds a claimed intent; done events/hints always wake and the heartbeat remains the stall safety net. Empty/unset = fixed."
+        },
         "overviewCaps": {
           "type": "object",
           "additionalProperties": false,

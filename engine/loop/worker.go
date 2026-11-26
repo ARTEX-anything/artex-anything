@@ -62,7 +62,9 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 			continue // lost the CAS race
 		}
 		s.logf("%s claimed intent #%d", name, intent.ID)
+		s.workers.busyUp()
 		s.runIntent(ctx, name, intent)
+		s.workers.busyDown()
 		return true
 	}
 	return false

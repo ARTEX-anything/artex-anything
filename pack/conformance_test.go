@@ -208,6 +208,13 @@ func conformanceRows() []confRow {
 		minimumRow("tuning coldMinGroup minimum 2", "definitions/tuning/properties/coldMinGroup/minimum", 2,
 			func(p *Pack) { p.Tuning.ColdMinGroup = 1 }, "tuning.coldMinGroup: 1 below the schema minimum 2"),
 		{
+			name:       "tuning plannerWakePolicy enum",
+			schemaPath: "definitions/tuning/properties/plannerWakePolicy/enum",
+			wantEnum:   knownPlannerWakePolicies,
+			mutate:     func(p *Pack) { p.Tuning.PlannerWakePolicy = "eager" },
+			want:       `tuning.plannerWakePolicy: unknown policy "eager" (want fixed|adaptive; empty = engine default)`,
+		},
+		{
 			name:       "overviewCaps positive",
 			schemaPath: "definitions/tuning/properties/overviewCaps/properties/openIntents",
 			mutate: func(p *Pack) {

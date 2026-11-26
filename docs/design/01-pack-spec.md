@@ -161,6 +161,7 @@ tuning:
   workers: 3
   coldRounds: 6          # digest debounce (R)
   coldMinGroup: 2        # digest min group size (K)
+  plannerWakePolicy: fixed   # | adaptive — skip heartbeat planner wakes mid-intent
   overviewCaps: {openIntents: 30, recentDone: 12, facts: 20, findings: 10, digests: 15}
 
 # --- configuration & secrets --------------------------------------------------
@@ -168,6 +169,13 @@ variables:
   - {name: GITHUB_TOKEN, secret: true, required: true}   # env-only resolution
   - {name: TEST_TIMEOUT, default: "300", required: false} # may live in values.yaml
 ```
+
+### Engine tuning
+
+All `tuning` fields are optional; zero/empty means "engine default" (the values shown above). Beyond the numeric constants, `plannerWakePolicy` selects how the planner heartbeat behaves:
+
+- `fixed` (default, behavior-preserving): every heartbeat tick wakes the planner, whether or not anything is running.
+- `adaptive`: a heartbeat tick that lands while at least one worker holds a claimed (running) intent is **skipped** — the engine does not build a planner session for it (no LLM tokens, no round activity row, no round-budget spend). Edge-triggered wakes are never suppressed: intent done-events and human hints always wake the planner. When *nothing* is running, heartbeat ticks fire exactly as under `fixed` — which is precisely the condition the planner's stall hard floor (STALLED → must emit an intent) guards, so the anti-stall safety net is preserved by construction. Packs with long-running intents (minutes per intent) should pair `adaptive` with a shorter `heartbeatSeconds`; the heartbeat remains the fallback that keeps the graph moving whenever the frontier is truly empty.
 
 ## Prompt templates
 
