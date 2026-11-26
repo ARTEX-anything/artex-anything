@@ -102,10 +102,17 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 	if len(tools) == 0 {
 		s.logf("warning: pack role %q binds no graph tools (graphtools binds strictly by role.Tools); the worker cannot write back", role.Key)
 	}
-	tools = append(tools, s.packCLITools(role.Key)...)
-	tools = append(tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
+	opts := s.sessionOptions(system, role.MaxTurns)
+	if err := s.assembleSession(ctx, role, tools, &opts); err != nil {
+		// Tool-name collision at assembly: an infrastructure failure — settle
+		// the intent so the graph stays consistent, then fail the run.
+		s.settleIntent(ctx, intent, name, "blocked", fmt.Sprintf("worker tool assembly failed: %v", err))
+		s.failInfra(err)
+		return
+	}
+	opts.Tools = append(opts.Tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
 
-	sess := agentcore.NewSession(s.sessionOptions(system, tools, role.MaxTurns))
+	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 
 	summary := nodeSummary(intent)

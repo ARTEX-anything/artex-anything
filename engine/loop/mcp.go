@@ -1,0 +1,217 @@
+// mcp.go: the per-run MCP client pool (decision D1). Pack-declared servers
+// (mcp.json, Pack.MCPServers) are connected lazily — only when a role's
+// assembled toolset actually references them — and one connection is shared
+// by every planner/worker session of the run, so handshakes amortize instead
+// of re-running per wake. Chat builds its own pool per turn over the same
+// type.
+//
+// ARTEX semantics: a server that fails to connect (bad URL, dead process,
+// disabled) never fails the run. The failure is journalled once as a warning
+// and cached, and the server's tools resolve as absent — role sessions that
+// referenced them assemble without those tools.
+package loop
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/Autumn-27/norma/mcp"
+	"github.com/Autumn-27/norma/tool"
+
+	"github.com/artex-anything/artex-anything/internal/mcphttp"
+	"github.com/artex-anything/artex-anything/pack"
+)
+
+// MCPDialer is the transport-agnostic surface the pool needs (exported so
+// hosts and tests can inject dialers via Config.MCPConnect). Satisfied by
+// norma *mcp.Client (stdio — Close kills the child process) and
+// *mcphttp.Client (Streamable HTTP and legacy SSE).
+type MCPDialer interface {
+	Tools(ctx context.Context) ([]tool.CoreTool, error)
+	Close() error
+}
+
+// defaultConnect opens one connection per transport. Env doubles as stdio
+// extra environment (norma overlays it on os.Environ when non-empty) and as
+// the HTTP header set for http/sse (mcp.json's dual use of the map).
+func defaultConnect(ctx context.Context, spec pack.MCPServerSpec) (MCPDialer, error) {
+	switch spec.Transport {
+	case pack.MCPTransportHTTP:
+		return mcphttp.New(ctx, spec.Name, spec.URL, spec.Env, spec.Insecure)
+	case pack.MCPTransportSSE:
+		return mcphttp.NewSSE(ctx, spec.Name, spec.URL, spec.Env, spec.Insecure)
+	case pack.MCPTransportStdio:
+		return mcp.NewStdioClient(ctx, spec.Name, spec.Command, spec.Env, spec.Args...)
+	default:
+		return nil, fmt.Errorf("loop: mcp server %q: unknown transport %q", spec.Name, spec.Transport)
+	}
+}
+
+// poolEntry is one connected server: the live client plus its tool list
+// indexed by the REMOTE tool name (no mcp__<server>__ prefix — pack tool
+// specs reference the server-side name). err caches a failed connect so a
+// broken server is warned about once per pool, not once per session.
+type poolEntry struct {
+	client MCPDialer
+	byName map[string]tool.CoreTool
+	err    error
+}
+
+// MCPPool lazily connects pack-declared MCP servers and caches each client
+// with its Tools result. Safe for concurrent use (workers assemble their
+// sessions in parallel).
+type MCPPool struct {
+	pack *pack.Pack
+	// warn receives one persistent diagnostic per failed server (the loop
+	// journals it as a warning row; chat lands it on the transcript).
+	warn func(format string, args ...any)
+	logf func(format string, args ...any)
+
+	mu      sync.Mutex
+	entries map[string]*poolEntry
+	connect func(ctx context.Context, spec pack.MCPServerSpec) (MCPDialer, error)
+	closed  bool
+}
+
+// NewMCPPool builds an empty pool over a loaded pack. warn (may be nil)
+// receives connect-failure diagnostics; logf (may be nil) receives
+// informational lines.
+func NewMCPPool(p *pack.Pack, warn func(format string, args ...any), logf func(format string, args ...any)) *MCPPool {
+	return &MCPPool{
+		pack:    p,
+		warn:    warn,
+		logf:    logf,
+		entries: map[string]*poolEntry{},
+		connect: defaultConnect,
+	}
+}
+
+func (p *MCPPool) log(format string, args ...any) {
+	if p.logf != nil {
+		p.logf(format, args...)
+	}
+}
+
+func (p *MCPPool) warnf(format string, args ...any) {
+	if p.warn != nil {
+		p.warn(format, args...)
+	}
+}
+
+// Resolve returns the pool's CoreTool for (server, remoteTool), connecting
+// the server on first reference. A connect/list failure is journalled once
+// and returned on every later reference for the pool's lifetime.
+func (p *MCPPool) Resolve(ctx context.Context, server, remoteTool string) (tool.CoreTool, error) {
+	entry, err := p.entry(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	t, ok := entry.byName[remoteTool]
+	if !ok {
+		return nil, fmt.Errorf("loop: mcp server %q exports no tool %q", server, remoteTool)
+	}
+	return t, nil
+}
+
+// entry returns (and lazily builds) the pool entry for one server.
+func (p *MCPPool) entry(ctx context.Context, server string) (*poolEntry, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, fmt.Errorf("loop: mcp pool closed (server %q unavailable)", server)
+	}
+	if e, ok := p.entries[server]; ok {
+		p.mu.Unlock()
+		return e, e.err
+	}
+	p.mu.Unlock()
+
+	e := p.connectEntry(ctx, server)
+
+	p.mu.Lock()
+	// A concurrent Resolve may have connected the same server while we were
+	// below; keep the first entry and discard ours (Close of the loser is
+	// safe — closing a fresh connection is best-effort teardown).
+	if prev, ok := p.entries[server]; ok {
+		p.mu.Unlock()
+		if e.client != nil {
+			_ = e.client.Close()
+		}
+		return prev, prev.err
+	}
+	p.entries[server] = e
+	p.mu.Unlock()
+	return e, e.err
+}
+
+// connectEntry runs the (uncached) connect + tools/list for one server.
+// Never fails the caller: every failure lands in the returned entry and is
+// journalled here exactly once.
+func (p *MCPPool) connectEntry(ctx context.Context, server string) *poolEntry {
+	spec, ok := p.pack.MCPServers[server]
+	if !ok {
+		e := &poolEntry{err: fmt.Errorf("loop: mcp server %q is not declared in mcp.json", server)}
+		p.warnf("%v", e.err)
+		return e
+	}
+	if !spec.Enabled {
+		e := &poolEntry{err: fmt.Errorf("loop: mcp server %q is disabled; the engine never connects to it", server)}
+		p.warnf("%v", e.err)
+		return e
+	}
+	client, err := p.connect(ctx, spec)
+	if err != nil {
+		e := &poolEntry{err: fmt.Errorf("loop: connecting mcp server %q (%s): %v", server, spec.Transport, err)}
+		p.warnf("%v (its tools are unavailable this run)", e.err)
+		return e
+	}
+	tools, err := client.Tools(ctx)
+	if err != nil {
+		_ = client.Close()
+		e := &poolEntry{err: fmt.Errorf("loop: listing tools of mcp server %q: %v", server, err)}
+		p.warnf("%v (its tools are unavailable this run)", e.err)
+		return e
+	}
+	byName := make(map[string]tool.CoreTool, len(tools))
+	for _, t := range tools {
+		byName[remoteToolName(server, t.Name())] = t
+	}
+	p.log("mcp server %q connected (%d tools)", server, len(tools))
+	return &poolEntry{client: client, byName: byName}
+}
+
+// remoteToolName strips the mcp__<server>__ prefix from an adapted tool name.
+// A name without the expected prefix is returned whole (InProcessServer and
+// both mcphttp transports use the same three-segment scheme, so this is a
+// defensive fallback, not a live path).
+func remoteToolName(server, name string) string {
+	return strings.TrimPrefix(name, "mcp__"+server+"__")
+}
+
+// Close tears down every live connection (stdio children are killed by the
+// norma client's Close). Idempotent and nil-safe; later Resolve calls report
+// the pool as closed — a run settles exactly once and its sessions are gone
+// by then.
+func (p *MCPPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.closed = true
+	entries := p.entries
+	p.entries = nil
+	p.mu.Unlock()
+	for name, e := range entries {
+		if e.client != nil {
+			if err := e.client.Close(); err != nil {
+				p.log("mcp server %q close: %v", name, err)
+			}
+		}
+	}
+}

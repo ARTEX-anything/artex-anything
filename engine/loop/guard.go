@@ -126,6 +126,35 @@ func (s *state) runPolicy() *guardPolicy {
 	}
 }
 
+// GuardPolicy is the exported handle on a guard policy for hosts outside the
+// loop (the manager chat path). One instance per chat turn, built fresh with
+// NewGuardPolicy; nil eval = allow-all.
+type GuardPolicy struct{ inner *guardPolicy }
+
+// NewGuardPolicy builds a policy over a compiled guard evaluator (guard.New
+// of the pack's GuardSpec). eval may be nil (allow-all). The remaining
+// parameters mirror the loop's Config: ask flow, approval sink, task id, log.
+func NewGuardPolicy(eval *guard.Evaluator, ask AskPolicy, approvals ApprovalSink, taskID int64, logf func(format string, args ...any)) *GuardPolicy {
+	return &GuardPolicy{inner: &guardPolicy{
+		eval:      eval,
+		ask:       ask,
+		approvals: approvals,
+		taskID:    taskID,
+		logf:      logf,
+	}}
+}
+
+// Decide routes one (tool, input) call through the guard rules.
+func (p *GuardPolicy) Decide(ctx context.Context, toolName string, input json.RawMessage) permission.Decision {
+	return p.inner.decide(ctx, toolName, input)
+}
+
+// WrapDefaults routes every tool's permission self-check through this policy
+// (the norma built-ins' own Specs know nothing of pack guard rules).
+func (p *GuardPolicy) WrapDefaults(tools []tool.CoreTool) []tool.CoreTool {
+	return guardTools(tools, p.inner)
+}
+
 // guardedTool wraps a CoreTool, routing its permission self-check through
 // the run's guard policy (used for the norma built-ins, whose own Specs
 // ask-then-deny under ModeDefault and know nothing of pack guard rules).

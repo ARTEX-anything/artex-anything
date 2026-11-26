@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
@@ -178,6 +179,10 @@ type Config struct {
 	// Used only when AskPolicy == AskQueue; nil degrades queue mode to
 	// allow. See StoreApprovalSink for the store-backed implementation.
 	Approvals ApprovalSink
+	// MCPConnect overrides MCP transport dialing (tests inject
+	// mcp.InProcessServer-backed dialers; hosts could add transports).
+	// nil = the real transports (stdio subprocess, Streamable HTTP, SSE).
+	MCPConnect func(ctx context.Context, spec pack.MCPServerSpec) (MCPDialer, error)
 }
 
 type tuned struct {
@@ -237,7 +242,11 @@ type state struct {
 	logf        func(format string, args ...any)
 	askPolicy   AskPolicy
 	usage       *UsageRecorder
-	hints       []string // drained into the next planner wake message
+	// mcp is the run's MCP client pool (D1): lazily connected per referenced
+	// server, shared by every planner/worker session of the run, torn down
+	// in complete and on every error path (the defer in Run).
+	mcp   *MCPPool
+	hints []string // drained into the next planner wake message
 	// proverSkips records the pack prover specs the registry build filtered
 	// out (manual/scheduled/custom — no builtin). Each entry was journalled
 	// as a warning activity row at Run start (see the skip loop below); the
@@ -389,6 +398,19 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 		return engine.EngineResult{}, fmt.Errorf("loop: building graphtools: %w", err)
 	}
 	s.gt = gt
+
+	// MCP pool (D1): pack-declared servers connect lazily — only when a
+	// role's assembled toolset references them — and one connection is
+	// shared across every session of the run. Connect failures are
+	// journalled as warning rows and skip the server (ARTEX semantics);
+	// they never fail the run. Teardown happens in complete (normal settle)
+	// and here on every other exit path, so stdio children never outlive
+	// the run.
+	s.mcp = NewMCPPool(cfg.Pack, func(format string, args ...any) { s.warnTask(fmt.Sprintf(format, args...)) }, logf)
+	if cfg.MCPConnect != nil {
+		s.mcp.connect = cfg.MCPConnect
+	}
+	defer s.mcp.Close()
 
 	// Seed the origin goal (mirror of graphtools' origin fact): every task
 	// has a top-level goal, and without at least one goal node the run can
@@ -780,6 +802,10 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 	// `running` would make the trail claim work is in flight on a finished
 	// task.
 	s.sweepRunningIntents()
+	// Workers have settled (or been abandoned): tear down the run's MCP
+	// connections now rather than at Run's defer — a stdio child is killed
+	// the moment nothing can still call it.
+	s.mcp.Close()
 	qctx := context.WithoutCancel(ctx) // queries outlive the cancelled run context
 	// Bug 6 fix (settle site): the run is already terminal and its result
 	// assembled — returning an error here would discard good work, so the
@@ -946,25 +972,21 @@ func (r *proverResolver) Run(ctx context.Context, taskID int64, goal engine.Node
 	return r.provers.Run(ctx, name, taskID, goal, evidence)
 }
 
-// --- pack CLI tools ----------------------------------------------------------
+// --- pack tools ----------------------------------------------------------
 
-// packCLITools builds tool.CoreTools for the pack's kind:cli tools bound to
-// the given role (Roles empty = all roles). Other kinds (mcp, inprocess,
-// override) are Phase-3 surface and skipped with a log line.
-func (s *state) packCLITools(roleKey string) []tool.CoreTool {
-	policy := s.runPolicy()
-	var out []tool.CoreTool
-	for _, spec := range s.cfg.Pack.Tools {
-		if spec.Kind != "cli" {
-			s.logf("pack tool %q (kind %s) skipped: only kind:cli is wired in Phase 2", spec.Name, spec.Kind)
-			continue
-		}
-		if !roleMatches(spec.Roles, roleKey) {
-			continue
-		}
-		out = append(out, cliTool(spec, policy, s.cfg.WorkDir, s.logf))
+// assembleSession renders nothing itself: it runs the shared role assembly
+// (pack cli/mcp tools, deferred disclosure, skills) over the role's graph
+// tools and folds the result into opts. A collision (two tools resolving to
+// one name) is an infrastructure error — the caller aborts the run.
+func (s *state) assembleSession(ctx context.Context, role pack.RoleSpec, graphTools []tool.CoreTool, opts *agentcore.Options) error {
+	asm := NewSessionAssembler(s.cfg.Pack, s.cfg.PackDir, role, s.mcp,
+		&GuardPolicy{inner: s.runPolicy()}, s.cfg.WorkDir, s.logf)
+	assembled, err := asm.Assemble(ctx, graphTools)
+	if err != nil {
+		return infraWrap(err)
 	}
-	return out
+	assembled.Apply(opts)
+	return nil
 }
 
 func roleMatches(roleList []string, role string) bool {
@@ -973,6 +995,15 @@ func roleMatches(roleList []string, role string) bool {
 	}
 	for _, r := range roleList {
 		if r == role {
+			return true
+		}
+	}
+	return false
+}
+
+func contains(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
 			return true
 		}
 	}

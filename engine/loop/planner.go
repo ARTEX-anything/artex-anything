@@ -205,20 +205,20 @@ func runSession(ctx context.Context, sess *agentcore.Session, input string, onTo
 	return term, ferr
 }
 
-// sessionOptions builds the fresh-session options shared by planner and
+// sessionOptions builds the fresh-session base options shared by planner and
 // workers (ModeDefault: a tool call is allowed when its permission
-// self-check allows — pack CLI tools route through the guard policy in
+// self-check allows — pack cli/mcp tools route through the guard policy in
 // their Spec, the norma built-ins arrive pre-wrapped by guardTools, and
 // graph tools keep their own self-allow; fresh session per wake/mandate;
-// compaction on for long sessions).
-func (s *state) sessionOptions(system string, tools []tool.CoreTool, maxTurns int) agentcore.Options {
+// compaction on for long sessions). Tools, deferred disclosure, and skills
+// are folded in afterwards by assembleSession.
+func (s *state) sessionOptions(system string, maxTurns int) agentcore.Options {
 	if maxTurns <= 0 {
 		maxTurns = 30
 	}
 	return agentcore.Options{
 		Provider:               s.cfg.Provider,
 		SystemPrompt:           []string{system},
-		Tools:                  tools,
 		PermissionMode:         permission.ModeDefault,
 		MaxTurns:               maxTurns,
 		WorkingDir:             s.cfg.WorkDir,
@@ -239,9 +239,12 @@ func (s *state) runPlannerRound(ctx context.Context, events []engine.DoneEvent, 
 	if len(tools) == 0 {
 		s.logf("warning: pack role %q binds no graph tools (graphtools binds strictly by role.Tools); the planner cannot touch the graph", role.Key)
 	}
-	tools = append(tools, s.packCLITools(role.Key)...)
-	tools = append(tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
-	sess := agentcore.NewSession(s.sessionOptions(system, tools, role.MaxTurns))
+	opts := s.sessionOptions(system, role.MaxTurns)
+	if err := s.assembleSession(ctx, role, tools, &opts); err != nil {
+		return err
+	}
+	opts.Tools = append(opts.Tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
+	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 
 	// Goal hard floor: a graph with zero goal nodes means the planner has

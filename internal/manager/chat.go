@@ -1,14 +1,26 @@
 // chat.go: the HITL main role. One chat turn per POST /api/chat: a fresh
-// agentcore session over the pack's main-role tools (graphtools MainTools),
-// with conversation continuity carried by a per-task message history built
+// agentcore session over the pack's main-role tools — assembled by the SAME
+// engine/loop assembly pass the planner and worker sessions use (graph
+// tools, pack cli/mcp tools over a per-turn MCP pool, deferred disclosure,
+// skills), plus the norma built-ins wrapped in the pack's guard policy, and
+// token-usage tracking into the same usage ledger the engine writes (bug
+// 2/7 parity).
+//
+// Conversation continuity is carried by a per-task message history built
 // from the persisted main transcript (activity rows worker="main", kinds
 // user|result — the same rows the SSE chat stream renders). Fresh session
 // per turn, last MaxChatHistoryTurns turns of context; durable context lives
-// in the reasoning graph, which the main tools read.
+// in the reasoning graph, which the main tools read. Because every turn is a
+// new session with a fresh UnlockSet, the transcript's Skill tool_use rows
+// are replayed before the prompt so skills invoked on prior turns unlock
+// their MCP tools again (SeedUnlockFromHistory).
 //
 // Both the human turn and the assistant reply are journalled as activity
 // rows and emitted through the manager fan-out, so the chat stream (and the
 // task transcript) shows the conversation with the same ids the ledger has.
+// Tool traffic is journalled too (tool_use/tool_result rows) — that is what
+// makes the skill replay possible and gives the transcript parity with
+// engine sessions.
 package manager
 
 import (
@@ -19,14 +31,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"text/template"
 	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
+	"github.com/Autumn-27/norma/tool"
 
 	"github.com/artex-anything/artex-anything/engine/graphtools"
+	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/textutil"
@@ -122,18 +138,40 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 		m.journalError(taskID, err)
 		return
 	}
-	ctx := context.Background()
+	// Usage attribution: every model call this turn makes is tagged main
+	// (WithRole) and journalled into the same usage ledger the engine
+	// writes (bug 2 parity).
+	ctx := loop.WithRole(context.Background(), "main")
+	rec := loop.NewUsageRecorder(st, taskID, m.emit, m.logf)
+	tracked := loop.WithUsageTracking(prov, m.opts.Model, rec.Record)
 
-	// Read-only-ish toolset: the main role's graph tools. Build seeds the
-	// origin fact when absent (idempotent, and the same write the engine
-	// run performs), so chat before a run still has graph context.
+	// The main role's graph tools. Build seeds the origin fact when absent
+	// (idempotent, and the same write the engine run performs), so chat
+	// before a run still has graph context.
 	gt, err := graphtools.Build(p, st, taskID, graphtools.Deps{
 		NotifyFinding: func(intentID int64, summary string) {},
+		Warn:          m.chatWarn(taskID),
 	})
 	if err != nil {
 		m.journalError(taskID, fmt.Errorf("building graph tools: %w", err))
 		return
 	}
+
+	// Guard policy over the pack's rules (bug 7 parity): pack cli/mcp tools
+	// route through it in their Spec, the norma built-ins through WrapDefaults.
+	// Ask rules queue on the same persisted approval ledger engine runs use.
+	eval, err := guard.New(p.Guard)
+	if err != nil {
+		m.journalError(taskID, fmt.Errorf("compiling guard: %w", err))
+		return
+	}
+	policy := loop.NewGuardPolicy(eval, loop.AskQueue, loop.StoreApprovalSink{Store: st}, taskID, m.logf)
+
+	// Per-turn MCP pool (D1): one connection per referenced server for this
+	// turn, closed when the turn ends (stdio children killed).
+	warn := m.chatWarn(taskID)
+	pool := loop.NewMCPPool(p, warn, m.logf)
+	defer pool.Close()
 
 	role := loop.RoleFor(p, "main")
 	system, err := renderChatPrompt(role, dir, p, taskID, st)
@@ -146,18 +184,41 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 	if maxTurns <= 0 {
 		maxTurns = chatMaxTurns
 	}
-	sess := agentcore.NewSession(agentcore.Options{
-		Provider:               prov,
+	assembler := loop.NewSessionAssembler(p, dir, role, pool, policy, m.opts.WorkDir, m.logf)
+	assembled, err := assembler.Assemble(ctx, gt.MainTools())
+	if err != nil {
+		m.journalError(taskID, fmt.Errorf("assembling chat toolset: %w", err))
+		return
+	}
+	opts := agentcore.Options{
+		Provider:               tracked,
 		SystemPrompt:           []string{system},
 		Tools:                  gt.MainTools(),
 		PermissionMode:         permission.ModeDefault,
 		MaxTurns:               maxTurns,
+		WorkingDir:             m.opts.WorkDir,
 		DisableBackgroundTasks: true,
 		OnWarn:                 func(msg string) { m.logf("chat task %d: %s", taskID, msg) },
-	})
+	}
+	assembled.Apply(&opts)
+	opts.Tools = append(opts.Tools, policy.WrapDefaults(tool.DefaultTools())...)
+	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 
-	input := chatInput(st, taskID, text)
+	// Transcript history: prior main turns feed the input; Skill tool_use
+	// rows replay the unlocks a fresh session would otherwise lose.
+	rows, input, ok := chatInput(st, taskID, text)
+	if !ok {
+		m.journalError(taskID, errors.New("chat session: reading transcript history"))
+		return
+	}
+	assembled.SeedUnlockFromHistory(rows)
+
+	// Tool traffic lands on the same transcript (kind tool_use/tool_result),
+	// both for transcript parity with engine sessions and because the skill
+	// replay above reads these rows.
+	tracer := &chatTracer{m: m, taskID: taskID, names: map[string]string{}}
+
 	var reply strings.Builder
 	term := false
 	for ev, err := range sess.Prompt(ctx, input) {
@@ -168,6 +229,8 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 		switch ev.Kind {
 		case harness.KindText:
 			reply.WriteString(ev.Text)
+		case harness.KindToolUse, harness.KindToolResult:
+			tracer.event(ev)
 		case harness.KindResult:
 			if ev.Terminal != nil {
 				term = true
@@ -194,6 +257,73 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 // maxChatReplyRunes bounds one journalled assistant reply.
 const maxChatReplyRunes = 8000
 
+// chatWarn journals a chat-side warning (MCP connect failures, phantom
+// bindings) on the main transcript and mirrors it to the log.
+func (m *Manager) chatWarn(taskID int64) func(format string, args ...any) {
+	return func(format string, args ...any) {
+		m.logf("chat task %d warning: %s", taskID, fmt.Sprintf(format, args...))
+		if _, err := m.journalRow(taskID, 0, "main", loop.EventWarning, "", fmt.Sprintf(format, args...), ""); err != nil {
+			m.logf("chat task %d: journalling warning row: %v", taskID, err)
+		}
+	}
+}
+
+// chatTracer journals one chat session's harness tool_use / tool_result
+// events onto the main transcript (worker="main", node 0).
+type chatTracer struct {
+	m      *Manager
+	taskID int64
+
+	mu    sync.Mutex
+	names map[string]string // tool_use id → tool name (to name results)
+}
+
+func (t *chatTracer) event(ev harness.Event) {
+	switch ev.Kind {
+	case harness.KindToolUse:
+		t.toolUse(ev.ToolUse)
+	case harness.KindToolResult:
+		t.toolResult(ev.ToolResult)
+	}
+}
+
+func (t *chatTracer) toolUse(tu *llm.ContentBlock) {
+	if tu == nil {
+		return
+	}
+	t.mu.Lock()
+	t.names[tu.ID] = tu.Name
+	t.mu.Unlock()
+	detail := textutil.TruncRunes(string(tu.Input), maxChatActivityDetail)
+	summary := textutil.TruncRunes(tu.Name+"("+guard.SerializeInput(tu.Input)+")", maxChatReplyRunes)
+	if _, err := t.m.journalRow(t.taskID, 0, "main", loop.EventToolUse, tu.Name, summary, detail); err != nil {
+		t.m.logf("chat task %d: journalling tool_use row: %v", t.taskID, err)
+	}
+}
+
+func (t *chatTracer) toolResult(tr *llm.ContentBlock) {
+	if tr == nil {
+		return
+	}
+	var b bytes.Buffer
+	for _, c := range tr.Content {
+		if c.Type == llm.BlockText {
+			b.WriteString(c.Text)
+		}
+	}
+	text := b.String()
+	t.mu.Lock()
+	name := t.names[tr.ToolUseID]
+	t.mu.Unlock()
+	if _, err := t.m.journalRow(t.taskID, 0, "main", loop.EventToolResult, name,
+		textutil.TruncRunes(text, maxChatReplyRunes), textutil.TruncRunes(text, maxChatActivityDetail)); err != nil {
+		t.m.logf("chat task %d: journalling tool_result row: %v", t.taskID, err)
+	}
+}
+
+// maxChatActivityDetail bounds a chat-side tool_use/tool_result detail blob.
+const maxChatActivityDetail = 8000
+
 // journalError lands a chat-side failure on the main transcript as an error
 // row (the stream renders it; the HTTP caller is long gone).
 func (m *Manager) journalError(taskID int64, err error) {
@@ -203,42 +333,45 @@ func (m *Manager) journalError(taskID int64, err error) {
 	}
 }
 
-// chatInput builds the session input: the prior main transcript (last
-// MaxChatHistoryTurns turns, oldest first) followed by the new human turn.
-func chatInput(st store.GraphStore, taskID int64, text string) string {
+// chatInput builds the session input from the prior main transcript (last
+// MaxChatHistoryTurns turns, oldest first) followed by the new human turn,
+// and returns the full transcript rows for the skill replay. ok=false when
+// the transcript cannot be read.
+func chatInput(st store.GraphStore, taskID int64, text string) (rows []store.ActivityRow, input string, ok bool) {
+	all, err := st.TailActivity(context.Background(), taskID, 0, 0)
+	if err != nil {
+		return nil, text, false
+	}
 	var b strings.Builder
-	rows, err := st.TailActivity(context.Background(), taskID, 0, 0)
-	if err == nil {
-		var turns []store.ActivityRow
-		for _, r := range rows {
-			if r.Worker == "main" && (r.Kind == "user" || r.Kind == "result") {
-				turns = append(turns, r)
-			}
-		}
-		if len(turns) > MaxChatHistoryTurns {
-			turns = turns[len(turns)-MaxChatHistoryTurns:]
-		}
-		if len(turns) > 0 {
-			// The just-persisted human row is the last turn; feed only the
-			// PRIOR turns as context and the text itself as the live input.
-			turns = turns[:len(turns)-1]
-		}
-		if len(turns) > 0 {
-			b.WriteString("## Conversation so far\n\n")
-			for _, t := range turns {
-				if t.Kind == "user" {
-					b.WriteString("HUMAN: ")
-				} else {
-					b.WriteString("ASSISTANT: ")
-				}
-				b.WriteString(strings.ReplaceAll(strings.TrimSpace(t.Summary), "\n", " "))
-				b.WriteString("\n")
-			}
-			b.WriteString("\n## New human message\n\n")
+	var turns []store.ActivityRow
+	for _, r := range all {
+		if r.Worker == "main" && (r.Kind == "user" || r.Kind == "result") {
+			turns = append(turns, r)
 		}
 	}
+	if len(turns) > MaxChatHistoryTurns {
+		turns = turns[len(turns)-MaxChatHistoryTurns:]
+	}
+	if len(turns) > 0 {
+		// The just-persisted human row is the last turn; feed only the
+		// PRIOR turns as context and the text itself as the live input.
+		turns = turns[:len(turns)-1]
+	}
+	if len(turns) > 0 {
+		b.WriteString("## Conversation so far\n\n")
+		for _, t := range turns {
+			if t.Kind == "user" {
+				b.WriteString("HUMAN: ")
+			} else {
+				b.WriteString("ASSISTANT: ")
+			}
+			b.WriteString(strings.ReplaceAll(strings.TrimSpace(t.Summary), "\n", " "))
+			b.WriteString("\n")
+		}
+		b.WriteString("\n## New human message\n\n")
+	}
 	b.WriteString(text)
-	return b.String()
+	return all, b.String(), true
 }
 
 // renderChatPrompt renders the main role's prompt like the engine loop
