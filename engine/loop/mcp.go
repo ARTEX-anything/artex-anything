@@ -291,7 +291,7 @@ func (a *SessionAssembler) AssembleUserMCP(ctx context.Context, seen map[string]
 }
 
 // userToolServerPart sanitizes a user server name for tool-name use. The
-// registry allows dots (Claude-Code-style names like "z.ai-web-search-sse"),
+// registry allows dots (Claude-Code-style names like "acme.web-search-sse"),
 // but provider tool-name rules do not — dots become underscores in the
 // derived mcp__<server>__<tool> session name (the registry name itself is
 // unchanged everywhere else).

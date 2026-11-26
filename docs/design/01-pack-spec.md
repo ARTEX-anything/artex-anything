@@ -243,8 +243,8 @@ per-server field:
 ```json
 {
   "mcpServers": {
-    "z.ai-web-search-sse": {
-      "url": "https://api.z.ai/api/mcp/web_search/sse?Authorization=${ANTHROPIC_AUTH_TOKEN}"
+    "acme.web-search-sse": {
+      "url": "https://mcp.acme.example/web-search/sse?Authorization=${SEARCH_API_KEY}"
     },
     "scoped": {"command": "npx", "args": ["-y", "srv"], "roles": ["worker"]}
   }
@@ -255,7 +255,7 @@ per-server field:
   roles). Pack mcp.json rows may also carry it (additive), but only the
   user registry makes per-role scoping meaningful across packs.
 - **Names** allow dots (`^[A-Za-z][A-Za-z0-9_.-]*$`) — Claude-Code-style
-  names (`z.ai-web-search-sse`) are the motivating case. Dots are sanitized
+  names (`acme.web-search-sse`) are the motivating case. Dots are sanitized
   to `_` in the derived session tool name (`mcp__z_ai-web-search-sse__tool`)
   because provider tool-name rules forbid them; the registry name itself is
   unchanged everywhere else.

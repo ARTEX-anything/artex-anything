@@ -211,7 +211,7 @@ func LoadUserMCPServers(path string) (map[string]pack.MCPServerSpec, error) {
 const maxUserMCPServers = 64
 
 // userMCPServerNameRe is the registry's server-name rule: like pack's, but
-// dots allowed — Claude-Code-style names ("z.ai-web-search-sse") are the
+// dots allowed — Claude-Code-style names ("acme.web-search-sse") are the
 // documented motivating case. Dots never reach a session tool name: the
 // engine sanitizes them to '_' when deriving mcp__<server>__<tool>.
 var userMCPServerNameRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*$`)

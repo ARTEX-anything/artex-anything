@@ -1064,13 +1064,13 @@ export const mcpServers: MCPServer[] = [
 
 export const mcpUserServers: MCPUserServer[] = [
   {
-    name: "zai-websearch",
+    name: "example-websearch",
     transport: "sse",
     // biome-ignore lint/suspicious/noTemplateCurlyInString: ${VAR} templates are stored verbatim — the server interpolates them from its environment at connect time.
-    url: "https://api.z.ai/api/mcp/web_search/mcp?Authorization=${ZAI_WEB_SEARCH_TOKEN}",
+    url: "https://mcp.example.com/web-search/mcp?Authorization=${WEB_SEARCH_TOKEN}",
     headers: {
       // biome-ignore lint/suspicious/noTemplateCurlyInString: ${VAR} templates are stored verbatim — the server interpolates them from its environment at connect time.
-      "X-Api-Key": "${ZAI_API_KEY}",
+      "X-Api-Key": "${SEARCH_API_KEY}",
     },
     enabled: true,
   },

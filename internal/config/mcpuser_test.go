@@ -118,7 +118,7 @@ func TestExpandMCPServerSpecUnsetArg(t *testing.T) {
 
 // --- registry file -----------------------------------------------------------------
 
-// The z.ai motivating example round-trips: the dotted name is legal, roles
+// The dotted-name motivating example round-trips: the dotted name is legal, roles
 // survive, and the ${VAR} template is stored verbatim on load AND on save.
 func TestUserRegistryZaiExampleRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mcp_servers.json")
@@ -129,9 +129,9 @@ func TestUserRegistryZaiExampleRoundTrip(t *testing.T) {
 	}
 
 	spec := pack.MCPServerSpec{
-		Name:      "z.ai-web-search-sse",
+		Name:      "acme.web-search-sse",
 		Transport: pack.MCPTransportSSE,
-		URL:       "https://api.z.ai/api/mcp/web_search/sse?Authorization=${ANTHROPIC_AUTH_TOKEN}",
+		URL:       "https://mcp.acme.example/web-search/sse?Authorization=${SEARCH_API_KEY}",
 		Enabled:   true,
 	}
 	if err := UpsertUserMCPServer(path, spec.Name, spec); err != nil {
@@ -141,9 +141,9 @@ func TestUserRegistryZaiExampleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	got, ok := servers["z.ai-web-search-sse"]
+	got, ok := servers["acme.web-search-sse"]
 	if !ok {
-		t.Fatalf("registry = %+v, want z.ai-web-search-sse", servers)
+		t.Fatalf("registry = %+v, want acme.web-search-sse", servers)
 	}
 	if got.Transport != pack.MCPTransportSSE || got.URL != spec.URL || !got.Enabled {
 		t.Errorf("spec = %+v", got)
@@ -153,7 +153,7 @@ func TestUserRegistryZaiExampleRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "${ANTHROPIC_AUTH_TOKEN}") {
+	if !strings.Contains(string(raw), "${SEARCH_API_KEY}") {
 		t.Errorf("file lost the template: %s", raw)
 	}
 	if strings.Contains(string(raw), "Bearer real") {

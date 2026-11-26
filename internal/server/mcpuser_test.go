@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// The z.ai motivating example, verbatim shape: the SSE server with a
+// The dotted-name motivating example, verbatim shape: the SSE server with a
 // ${ANTHROPIC_AUTH_TOKEN} template in the URL. PUT stores the template, the
 // refresh connects through the EXPANDED url (the mock sees the env value),
 // and the file on disk still contains ${VAR} — never the secret.
@@ -26,7 +26,7 @@ func TestMCPUserZaiExampleTemplateOnDisk(t *testing.T) {
 	defer srv.Close()
 
 	body := fmt.Sprintf(`{"url":%q,"transport":"sse"}`, srv.URL+"/sse?Authorization=${ANTHROPIC_AUTH_TOKEN_TEST}")
-	res := f.do("PUT", "/api/mcp/user/z.ai-web-search-sse", body)
+	res := f.do("PUT", "/api/mcp/user/acme.web-search-sse", body)
 	if res.Code != http.StatusOK {
 		t.Fatalf("put: %d %s", res.Code, res.Body.String())
 	}
@@ -37,7 +37,7 @@ func TestMCPUserZaiExampleTemplateOnDisk(t *testing.T) {
 		Servers []userMCPServerDTO `json:"servers"`
 	}
 	decodeInto(t, res, &list)
-	if len(list.Servers) != 1 || list.Servers[0].Name != "z.ai-web-search-sse" {
+	if len(list.Servers) != 1 || list.Servers[0].Name != "acme.web-search-sse" {
 		t.Fatalf("list = %+v", list.Servers)
 	}
 	if !strings.Contains(list.Servers[0].URL, "${ANTHROPIC_AUTH_TOKEN_TEST}") {
@@ -48,7 +48,7 @@ func TestMCPUserZaiExampleTemplateOnDisk(t *testing.T) {
 	}
 
 	// Refresh connects through the expanded URL: the mock saw the token.
-	res = f.do("POST", "/api/mcp/user/z.ai-web-search-sse/refresh", "")
+	res = f.do("POST", "/api/mcp/user/acme.web-search-sse/refresh", "")
 	if res.Code != http.StatusOK {
 		t.Fatalf("refresh: %d %s", res.Code, res.Body.String())
 	}
@@ -329,7 +329,7 @@ func (m *mcpSSEMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch req.Method {
 	case "initialize":
 		if frames != nil {
-			frames <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"serverInfo":{"name":"zai"}}}`, req.ID)
+			frames <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"serverInfo":{"name":"acme"}}}`, req.ID)
 		}
 	case "tools/list":
 		if frames != nil {

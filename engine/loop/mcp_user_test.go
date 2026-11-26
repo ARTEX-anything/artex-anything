@@ -1,7 +1,7 @@
 package loop
 
 // mcp_user_test.go — the user-level MCP registry inside the pool: merge
-// semantics (pack wins), ${VAR} interpolation at connect (the z.ai SSE
+// semantics (pack wins), ${VAR} interpolation at connect (the dotted-name SSE
 // motivating example, end to end over a real httptest server), the
 // unset-variable named error with warn-once semantics, and role scoping.
 
@@ -89,7 +89,7 @@ func TestMCPPoolUserServerConnect(t *testing.T) {
 	}
 }
 
-// --- ${VAR} interpolation: the z.ai motivating example, end to end ---------------
+// --- ${VAR} interpolation: the dotted-name motivating example, end to end ---------------
 
 // sseMock is a minimal legacy-SSE MCP server (2024-11-05 wire shape): one
 // long-lived GET /sse whose first data line announces a POST endpoint; the
@@ -161,7 +161,7 @@ func (m *sseMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		switch req.Method {
 		case "initialize":
-			m.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"serverInfo":{"name":"zai"}}}`, req.ID))
+			m.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"serverInfo":{"name":"acme"}}}`, req.ID))
 		case "tools/list":
 			// Single line: SSE data frames are line-delimited.
 			m.send(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"web_search","description":"Search the web","inputSchema":{"type":"object"}}]}}`, req.ID))
@@ -171,7 +171,7 @@ func (m *sseMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// The exact motivating example: {"mcpServers": {"z.ai-web-search-sse":
+// The exact motivating example: {"mcpServers": {"acme.web-search-sse":
 // {"url": "...?Authorization=${ANTHROPIC_AUTH_TOKEN}"}}} as a USER server —
 // the ${VAR} expands from the process env at connect time, the SSE
 // handshake reaches the httptest handler with the expanded value, and the
@@ -187,10 +187,10 @@ func TestMCPPoolUserZaiSSEInterpolation(t *testing.T) {
 	user := map[string]pack.MCPServerSpec{
 		// The documented example, verbatim except the endpoint (test server)
 		// and the variable name (test-scoped env).
-		"z.ai-web-search-sse": {
-			Name:      "z.ai-web-search-sse",
+		"acme.web-search-sse": {
+			Name:      "acme.web-search-sse",
 			Transport: pack.MCPTransportSSE,
-			URL:       srv.URL + "/sse?Authorization=${ANTHROPIC_AUTH_TOKEN_TEST}",
+			URL:       srv.URL + "/sse?Authorization=${SEARCH_API_KEY_TEST}",
 			Enabled:   true,
 		},
 	}
@@ -199,13 +199,13 @@ func TestMCPPoolUserZaiSSEInterpolation(t *testing.T) {
 	}, func(f string, a ...any) { t.Logf("log: "+f, a...) })
 	defer pool.Close() // cancels the SSE stream (httptest.Server.Close blocks otherwise)
 
-	tl, err := pool.Resolve(context.Background(), "z.ai-web-search-sse", "web_search")
+	tl, err := pool.Resolve(context.Background(), "acme.web-search-sse", "web_search")
 	if err != nil {
-		t.Fatalf("resolve z.ai server: %v", err)
+		t.Fatalf("resolve acme server: %v", err)
 	}
 	// Resolve returns the transport adapter's tool (the full dotted name);
 	// session assembly sanitizes the server part (scoping test below).
-	if tl.Name() != "mcp__z.ai-web-search-sse__web_search" {
+	if tl.Name() != "mcp__acme_web-search-sse__web_search" {
 		t.Errorf("tool name = %q", tl.Name())
 	}
 	q, h := mock.seen()
@@ -215,7 +215,7 @@ func TestMCPPoolUserZaiSSEInterpolation(t *testing.T) {
 	_ = h // header empty in this example: the token rides the URL query
 
 	// The pool never rewrote the registered template.
-	if got := pool.user["z.ai-web-search-sse"].URL; !strings.Contains(got, "${ANTHROPIC_AUTH_TOKEN_TEST}") {
+	if got := pool.user["acme.web-search-sse"].URL; !strings.Contains(got, "${SEARCH_API_KEY_TEST}") {
 		t.Errorf("pool spec URL = %q, want the ${VAR} template preserved", got)
 	}
 }
@@ -294,8 +294,8 @@ func TestMCPPoolUserRolesScoping(t *testing.T) {
 		"workers":   {Name: "workers", Transport: pack.MCPTransportStdio, Command: "y", Roles: []string{"worker"}, Enabled: true},
 		"planners":  {Name: "planners", Transport: pack.MCPTransportStdio, Command: "z", Roles: []string{"planner"}, Enabled: true},
 		"disabled":  {Name: "disabled", Transport: pack.MCPTransportStdio, Command: "w", Enabled: false},
-		// Dotted name (the z.ai style): session tool names sanitize dots.
-		"z.ai-srv": {Name: "z.ai-srv", Transport: pack.MCPTransportStdio, Command: "d", Enabled: true},
+		// Dotted name: session tool names sanitize dots.
+		"acme.srv": {Name: "acme.srv", Transport: pack.MCPTransportStdio, Command: "d", Enabled: true},
 	}
 	pool := NewMCPPoolFor(p, user, nil, nil)
 	pool.connect = func(_ context.Context, spec pack.MCPServerSpec) (MCPDialer, error) {
@@ -324,7 +324,7 @@ func TestMCPPoolUserRolesScoping(t *testing.T) {
 	if !plan["mcp__z_ai-srv__ping"] {
 		t.Errorf("dotted name not attached/sanitized: %v", plan)
 	}
-	if plan["mcp__z.ai-srv__ping"] {
+	if plan["mcp__acme_srv__ping"] {
 		t.Errorf("dotted name reached the session unsanitized: %v", plan)
 	}
 	if plan["mcp__workers__ping"] {
