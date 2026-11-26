@@ -93,11 +93,13 @@
       "modelRequired": "模型为必填项"
     },
     "logs": {
-      "subtitle": "服务端日志流",
-      "serverReachable": "服务器可达",
-      "serverDown": "服务器不可达",
-      "lastChecked": "上次检查 {time}",
-      "placeholderBody": "当前 API 契约尚无日志接口，暂无可跟踪的日志流。实时日志将随可观测性阶段落地；在此之前，下方卡片通过轮询健康检查接口确认服务器存活。"
+      "subtitle": "服务器日志流",
+      "live": "实时",
+      "reconnecting": "重连中…",
+      "count": "{n} 行",
+      "clear": "清空",
+      "jumpToBottom": "跳到底部",
+      "empty": "等待日志输出…"
     },
     "settings": {
       "subtitle": "本次部署的只读信息",
@@ -117,7 +119,34 @@
       "subtitle": "Agent、角色及其工具授权（注册表查看器）"
     },
     "mcp": {
-      "subtitle": "外部 MCP 工具服务器"
+      "subtitle": "外部 MCP 工具服务器",
+      "loading": "正在加载注册表…",
+      "empty": "尚无 MCP 服务器声明。在 pack 目录中加入 mcp.json 后会显示在这里。",
+      "colName": "服务器",
+      "colPack": "Pack",
+      "colTransport": "传输方式",
+      "colEnabled": "启用",
+      "colTools": "工具数",
+      "colHealth": "最近健康检查",
+      "colUpdated": "更新时间",
+      "colActions": "操作",
+      "enabledOn": "已启用",
+      "enabledOff": "已停用",
+      "healthOk": "正常",
+      "healthFail": "健康检查失败",
+      "healthNever": "未探测",
+      "latency": "{ms} 毫秒",
+      "refresh": "刷新",
+      "refreshOk": "刷新完成 — 发现 {count} 个工具",
+      "refreshFail": "刷新失败",
+      "health": "健康",
+      "tools": "工具",
+      "toolsTitle": "{name} 的工具",
+      "toolsCount": "{count} 个工具",
+      "toolsLoading": "正在加载缓存工具…",
+      "toolsEmpty": "该服务器暂无缓存工具。",
+      "toolsEmptyHint": "注册表只展示最近一次成功 tools/list 的缓存 — 请先执行刷新。",
+      "cachedAt": "缓存于 {time}"
     },
     "skills": {
       "subtitle": "能力包技能注册表"

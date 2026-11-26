@@ -181,7 +181,7 @@ function ActivityTime({ ts }: { ts: string }) {
 function ApprovalCard({ step }: { step: Event }) {
   const t = useTranslations("transcript.approval");
   return (
-    <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 p-3 text-xs text-amber-700 dark:bg-amber-950/15 dark:text-amber-400">
+    <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 p-3 text-amber-700 text-xs dark:bg-amber-950/15 dark:text-amber-400">
       <div className="flex flex-wrap items-center gap-2">
         <ShieldAlertIcon className="size-3.5 shrink-0" />
         <span className="font-medium">{t("title")}</span>
@@ -215,13 +215,13 @@ function ToolBlock({
   const toolName = use?.tool || result?.tool || t("toolFallback");
   const running = !result;
   const ok = !!result && !result.is_error;
-  const statusTone = running
-    ? "text-muted-foreground"
-    : ok
-      ? "text-emerald-600 dark:text-emerald-400"
-      : "text-red-600 dark:text-red-400";
+  let statusTone = "text-red-600 dark:text-red-400";
+  if (running) statusTone = "text-muted-foreground";
+  else if (ok) statusTone = "text-emerald-600 dark:text-emerald-400";
   const cmd = use?.summary ?? "";
-  const statusText = running ? t("running") : ok ? "✓" : `✕ ${t("failed")}`;
+  let statusText = `✕ ${t("failed")}`;
+  if (running) statusText = t("running");
+  else if (ok) statusText = "✓";
 
   React.useEffect(() => {
     if (!open || loadedRef.current) return;
@@ -258,7 +258,7 @@ function ToolBlock({
         <span className={`ml-auto shrink-0 font-medium ${statusTone}`}>{statusText}</span>
       </button>
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+        <pre className="mb-1 ml-7 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
           {detail ?? t("loading")}
         </pre>
       )}
@@ -284,7 +284,9 @@ function MessageBlock({
   const isError = group.steps.some((s) => s.is_error);
   const isSweep = group.steps.some((s) => s.kind === "sweep");
   const body = group.steps.map((s) => s.summary).join("  ") || "…";
-  const Icon = isError ? Flag : isSweep ? Trash2 : MessageSquare;
+  let Icon = MessageSquare;
+  if (isError) Icon = Flag;
+  else if (isSweep) Icon = Trash2;
   const tone = isError ? "text-red-600 dark:text-red-400" : "text-foreground";
 
   React.useEffect(() => {
@@ -317,7 +319,7 @@ function MessageBlock({
         <span className={`min-w-0 flex-1 truncate ${tone}`}>{body}</span>
       </button>
       {open && (
-        <pre className="ml-7 mb-1 max-h-72 overflow-auto rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all">
+        <pre className="mb-1 ml-7 max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
           {detail ?? t("loading")}
         </pre>
       )}
@@ -352,7 +354,7 @@ function UserRow({ step, intent, provider }: { step: Event; intent?: boolean; pr
   return (
     <div ref={ref} className="mt-3 mb-2 flex min-w-0 justify-end gap-2">
       <div className="flex min-w-0 max-w-[85%] flex-col items-end gap-1">
-        <div className="min-w-0 max-w-full rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm whitespace-pre-wrap text-primary-foreground [overflow-wrap:anywhere]">
+        <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-primary-foreground text-sm [overflow-wrap:anywhere]">
           {full ?? step.summary}
         </div>
         <ActivityTime ts={step.ts} />
@@ -385,10 +387,10 @@ function AnswerBlock({ step, provider }: { step: Event; provider: DetailProvider
     };
   }, [inView, step.id, step.summary, provider]);
   return (
-    <div ref={ref} className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
+    <div ref={ref} className="mt-1 mb-2 flex min-w-0 flex-col gap-1">
       <div
-        className={`min-w-0 flex-1 rounded-lg bg-muted px-3 py-2 break-words ${
-          step.is_error ? "text-sm text-red-600 dark:text-red-400" : ""
+        className={`min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2 ${
+          step.is_error ? "text-red-600 text-sm dark:text-red-400" : ""
         }`}
       >
         {step.is_error ? (
@@ -414,29 +416,29 @@ function ExecView({
   roundFallback: string;
 }) {
   const showWorker = new Set(activity.map((a) => a.worker)).size > 1;
-  return (
-    <div className="flex flex-col">
-      {groupSteps(activity).map((g) =>
-        g.type === "round" ? (
-          <div key={`r${g.key}`} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
+  const renderGroup = (g: Group): React.ReactNode => {
+    switch (g.type) {
+      case "round":
+        return (
+          <div key={`r${g.key}`} className="my-2 flex items-center gap-2 font-medium text-[10px] text-muted-foreground">
             <span className="h-px flex-1 bg-border" />
             {g.label || roundFallback}
             <span className="h-px flex-1 bg-border" />
           </div>
-        ) : g.type === "user" ? (
-          <UserRow key={`u${g.key}`} step={g.step} intent={g.intent} provider={provider} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={`a${g.key}`} step={g.step} provider={provider} />
-        ) : g.type === "approval" ? (
-          <ApprovalCard key={`ap${g.key}`} step={g.step} />
-        ) : g.type === "tool" ? (
-          <ToolBlock key={`t${g.key}`} group={g} provider={provider} showWorker={showWorker} />
-        ) : (
-          <MessageBlock key={`m${g.key}`} group={g} provider={provider} showWorker={showWorker} />
-        ),
-      )}
-    </div>
-  );
+        );
+      case "user":
+        return <UserRow key={`u${g.key}`} step={g.step} intent={g.intent} provider={provider} />;
+      case "answer":
+        return <AnswerBlock key={`a${g.key}`} step={g.step} provider={provider} />;
+      case "approval":
+        return <ApprovalCard key={`ap${g.key}`} step={g.step} />;
+      case "tool":
+        return <ToolBlock key={`t${g.key}`} group={g} provider={provider} showWorker={showWorker} />;
+      default:
+        return <MessageBlock key={`m${g.key}`} group={g} provider={provider} showWorker={showWorker} />;
+    }
+  };
+  return <div className="flex flex-col">{groupSteps(activity).map(renderGroup)}</div>;
 }
 
 // Transcript renders a task's activity as a compact grouped execution replay:
@@ -455,7 +457,7 @@ export function Transcript({ activity, live, taskId }: { activity: Event[]; live
     <div className="flex flex-col gap-1">
       <ExecView activity={activity} provider={provider} roundFallback={t("roundFallback")} />
       {live && (
-        <div className="flex items-center gap-2 pt-1 pl-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 pt-1 pl-2 text-muted-foreground text-xs">
           <span className="flex gap-1">
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.3s]" />
             <span className="size-1.5 animate-bounce rounded-full bg-blue-500 [animation-delay:-0.15s]" />
@@ -465,7 +467,7 @@ export function Transcript({ activity, live, taskId }: { activity: Event[]; live
         </div>
       )}
       {activity.length === 0 && (
-        <div className="flex items-center gap-2 p-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-2 p-2 text-muted-foreground text-xs">
           <AlertTriangle className="size-3.5" />
           {t("empty")}
         </div>

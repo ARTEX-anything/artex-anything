@@ -94,10 +94,12 @@
     },
     "logs": {
       "subtitle": "Server log stream",
-      "serverReachable": "Server reachable",
-      "serverDown": "Server unreachable",
-      "lastChecked": "Last checked {time}",
-      "placeholderBody": "The current API contract has no log endpoints yet, so there is nothing to tail. Live log streaming lands with the observability stage; until then this card polls the health endpoint so you can see the server is alive."
+      "live": "Live",
+      "reconnecting": "Reconnecting…",
+      "count": "{n} lines",
+      "clear": "Clear",
+      "jumpToBottom": "Jump to bottom",
+      "empty": "Waiting for log lines…"
     },
     "settings": {
       "subtitle": "Read-only view of this deployment",
@@ -117,7 +119,34 @@
       "subtitle": "Agents, roles and their tool grants (registry viewer)"
     },
     "mcp": {
-      "subtitle": "External MCP tool servers"
+      "subtitle": "External MCP tool servers",
+      "loading": "Loading registry…",
+      "empty": "No MCP servers declared. Add an mcp.json to a pack bundle and it shows up here.",
+      "colName": "Server",
+      "colPack": "Pack",
+      "colTransport": "Transport",
+      "colEnabled": "Enabled",
+      "colTools": "Tools",
+      "colHealth": "Last health",
+      "colUpdated": "Updated",
+      "colActions": "Actions",
+      "enabledOn": "on",
+      "enabledOff": "off",
+      "healthOk": "ok",
+      "healthFail": "Health check failed",
+      "healthNever": "never probed",
+      "latency": "{ms} ms",
+      "refresh": "Refresh",
+      "refreshOk": "Refreshed — {count} tools",
+      "refreshFail": "Refresh failed",
+      "health": "Health",
+      "tools": "Tools",
+      "toolsTitle": "{name} tools",
+      "toolsCount": "{count} tools",
+      "toolsLoading": "Loading cached tools…",
+      "toolsEmpty": "No cached tools for this server.",
+      "toolsEmptyHint": "The registry only shows what the last successful tools/list cached — run Refresh first.",
+      "cachedAt": "cached {time}"
     },
     "skills": {
       "subtitle": "Pack skill registry"

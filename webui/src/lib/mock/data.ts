@@ -10,6 +10,10 @@ import type {
   Health,
   Job,
   LlmConfig,
+  MCPHealthCheck,
+  MCPServer,
+  MCPTool,
+  MCPToolsResponse,
   PackInfo,
   Task,
   UsageTotals,
@@ -1002,3 +1006,178 @@ export function overviewFor(taskID: number): Record<string, unknown> {
 export function usageFor(taskID: number): UsageTotals {
   return taskID === 43 ? usage43 : usage41;
 }
+
+// ── MCP registry fixtures ────────────────────────────────────────────────────
+// Mirrors the server's read-side registry: declarations merged with a cache
+// mirror. One enabled+cached stdio server, one disabled http server, one
+// enabled-but-dead stdio server (cached tools survive the death — the mirror
+// is only overwritten by a successful refresh).
+
+export const mcpServers: MCPServer[] = [
+  {
+    name: "filesystem",
+    pack: "research",
+    dir: "research",
+    transport: "stdio",
+    enabled: true,
+    command: "npx -y @modelcontextprotocol/server-filesystem /data",
+    tool_count: 3,
+    updated_at: "2026-11-27T06:40:11Z",
+    last_health: { ok: true, checked_at: "2026-11-27T06:41:02Z" },
+  },
+  {
+    name: "websearch",
+    pack: "research",
+    dir: "research",
+    transport: "http",
+    enabled: false,
+    url: "https://mcp.example.com/mcp",
+    tool_count: 0,
+  },
+  {
+    name: "dbtools",
+    pack: "refactor",
+    dir: "refactor",
+    transport: "stdio",
+    enabled: true,
+    command: "dbtools-mcp --dsn postgres://localhost/metrics",
+    tool_count: 2,
+    updated_at: "2026-11-26T21:05:47Z",
+    last_health: {
+      ok: false,
+      checked_at: "2026-11-27T06:41:30Z",
+      error: "spawn dbtools-mcp: executable file not found in $PATH",
+    },
+  },
+];
+
+// Cache mirrors: key is "pack/server" (the refresh/tools routes accept the
+// canonical pack name or the dir — both map to the same key here).
+export const mcpToolCache: Record<string, MCPTool[]> = {
+  "research/filesystem": [
+    {
+      name: "read_file",
+      description: "Read the complete contents of a file at the given path.",
+      schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+    {
+      name: "list_directory",
+      description: "List the entries of a directory with file types.",
+      schema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+    {
+      name: "search_files",
+      description: "Recursively search for files matching a pattern.",
+      schema: { type: "object", properties: { path: { type: "string" }, pattern: { type: "string" } } },
+    },
+  ],
+  "refactor/dbtools": [
+    { name: "explain_query", description: "EXPLAIN (ANALYZE) a SQL query against the metrics database." },
+    { name: "list_tables", description: "List tables with row estimates and sizes." },
+  ],
+};
+
+function mcpKey(pack: string, server: string): MCPServer | undefined {
+  return mcpServers.find((s) => s.name === server && (s.pack === pack || s.dir === pack));
+}
+
+export function mcpToolsFor(pack: string, server: string): MCPToolsResponse | null {
+  const entry = mcpKey(pack, server);
+  if (!entry) return null;
+  const tools = mcpToolCache[`${entry.pack}/${entry.name}`];
+  if (!entry.updated_at || !tools) return null; // no cache yet → 404 upstream
+  return {
+    pack: entry.pack,
+    server: entry.name,
+    transport: entry.transport,
+    updated_at: entry.updated_at,
+    tools,
+    count: tools.length,
+  };
+}
+
+// Refresh = a live connect + tools/list. Disabled servers 409; the dead stdio
+// server 502s with the transport fault; the healthy one re-caches.
+export function mcpRefresh(pack: string, server: string): MCPToolsResponse {
+  const entry = mcpKey(pack, server);
+  if (!entry) throw new Error(`unknown pack/server ${pack}/${server}`);
+  if (!entry.enabled) throw new Error(`server ${entry.name} is disabled — enable it in mcp.json first`);
+  if (entry.name === "dbtools")
+    throw new Error("stdio connect failed: spawn dbtools-mcp: executable file not found in $PATH");
+  const fresh: MCPTool[] = mcpToolCache[`${entry.pack}/${entry.name}`] ?? [];
+  entry.tool_count = fresh.length;
+  entry.updated_at = new Date().toISOString();
+  entry.last_health = { ok: true, checked_at: new Date().toISOString() };
+  return {
+    pack: entry.pack,
+    server: entry.name,
+    transport: entry.transport,
+    updated_at: entry.updated_at,
+    tools: fresh,
+    count: fresh.length,
+  };
+}
+
+// Health is data, not errors: a dead server reports ok:false with the fault.
+export function mcpHealthFor(pack: string, server: string): MCPHealthCheck {
+  const entry = mcpKey(pack, server);
+  if (!entry) throw new Error(`unknown pack/server ${pack}/${server}`);
+  const latency = entry.name === "dbtools" ? 2 : 14;
+  const ok = entry.name !== "dbtools";
+  entry.last_health = {
+    ok,
+    checked_at: new Date().toISOString(),
+    ...(ok ? {} : { error: entry.last_health?.error ?? "connect failed" }),
+  };
+  return {
+    pack: entry.pack,
+    server: entry.name,
+    ok,
+    ...(ok ? {} : { error: entry.last_health.error }),
+    checked_at: entry.last_health.checked_at,
+    latency_ms: latency,
+  };
+}
+
+// ── Server log ring fixtures ─────────────────────────────────────────────────
+// 1000-entry ring semantics: seq starts at 1 and is monotonic; live appends
+// share the ring so a reconnect with `since` replays the gap.
+
+export interface MockLogEntry {
+  seq: number;
+  ts: string;
+  line: string;
+}
+
+export const logRing: MockLogEntry[] = [];
+let logSeq = 0;
+
+const logTemplates = [
+  () =>
+    `[engine] round ${1 + Math.floor(Math.random() * 30)}: dispatching intent i-${1 + Math.floor(Math.random() * 12)}`,
+  () => `[planner] plan revised: +1 intent, ${Math.floor(Math.random() * 3)} facts merged`,
+  () => `[work-1] tool_use grep("timeout", "ci")`,
+  () => `[work-2] tool_result: 1 match in workflows/ci.yml`,
+  () => `[guard] allow read /etc/hostname (in scope)`,
+  () => `[engine] WARN slow tool 'webfetch' completed in ${(2 + Math.random() * 4).toFixed(1)}s`,
+  () => `[engine] WARN provider rate limit backoff 1.5s`,
+  () => `[main] tool_use write("findings/high-sqlite.md")`,
+  () => `[engine] ERROR judge retry: 429 from provider, attempt 2/3`,
+  () => `[engine] sweep: compacted ${5 + Math.floor(Math.random() * 20)} digest rows`,
+  () => `[usage] task #41 tokens in=1234 out=567 cache=890`,
+];
+
+export function logAppend(): MockLogEntry {
+  logSeq += 1;
+  const entry: MockLogEntry = {
+    seq: logSeq,
+    ts: new Date().toISOString(),
+    line: logTemplates[Math.floor(Math.random() * logTemplates.length)](),
+  };
+  logRing.push(entry);
+  if (logRing.length > 1000) logRing.shift(); // server ring is a 1000-entry tail
+  return entry;
+}
+
+// Seed a believable backlog so the first page load has a tail to render.
+for (let i = 0; i < 30; i++) logAppend();

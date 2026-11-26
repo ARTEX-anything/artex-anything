@@ -28,6 +28,9 @@ import type {
   JobCreateInput,
   JobsResponse,
   LlmConfig,
+  MCPHealthCheck,
+  MCPRegistryResponse,
+  MCPToolsResponse,
   PacksResponse,
   PasswordChange,
   Task,
@@ -213,6 +216,23 @@ export const api = {
   // ---- llm config ----
   llmGet: () => get<LlmConfig>("/llm"),
   llmPut: (input: LlmConfig) => http<LlmConfig>("/llm", { method: "PUT", body: JSON.stringify(input) }),
+
+  // ---- mcp registry ----
+  // `pack` accepts the canonical pack.yaml name or the bundle directory (the
+  // server's dual resolution, same as POST /api/tasks).
+  mcpRegistry: () => get<MCPRegistryResponse>("/mcp").then((r) => ({ servers: arr(r.servers) })),
+  mcpTools: (pack: string, server: string) =>
+    get<MCPToolsResponse>(`/mcp/tools?pack=${encodeURIComponent(pack)}&server=${encodeURIComponent(server)}`),
+  mcpRefresh: (pack: string, server: string) =>
+    post<MCPToolsResponse>(`/mcp/${encodeURIComponent(pack)}/${encodeURIComponent(server)}/refresh`),
+  mcpHealth: (pack: string, server: string) =>
+    get<MCPHealthCheck>(`/mcp/${encodeURIComponent(pack)}/${encodeURIComponent(server)}/health`),
+
+  // ---- server logs ----
+  // SSE stream path (open via sseUrl() — EventSource can't set headers). The
+  // browser re-sends Last-Event-ID on auto-reconnect; the server lets it win
+  // over ?since=.
+  logsStreamPath: (since?: number) => `/api/logs/stream${since != null ? `?since=${since}` : ""}`,
 };
 
 export const MOCK_ENABLED = MOCK;

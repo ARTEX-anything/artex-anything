@@ -70,9 +70,7 @@ function JobSummary({ job }: { job: Job }) {
     return (
       <span className="max-w-md truncate text-destructive text-xs" title={job.error}>
         {job.error}
-        {providerIssue && (
-          <span className="ml-1 text-muted-foreground"> — {t("providerHint")}</span>
-        )}
+        {providerIssue && <span className="ml-1 text-muted-foreground"> — {t("providerHint")}</span>}
       </span>
     );
   }

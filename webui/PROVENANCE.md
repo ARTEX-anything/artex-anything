@@ -83,6 +83,8 @@ ARTEX commit copied at: `5c0dbd4bec940f3c0faf20705a56d879b57d3dfe` (Stage C1, we
 | `src/components/function/format.ts` | `src/components/function/format.ts` | fmtTokens/fmtRel/fmtDuration helpers adapted from ARTEX's dashboard/chat pages to RFC3339 timestamps — Stage C3 |
 | `src/components/function/node-detail-sheet.tsx` | `src/components/function/node-detail-sheet.tsx` | adapted from ARTEX's exploration-graph node drawer (attribute rows + copyable raw JSON), rewritten to fetch the node via GET /tasks/:id/nodes/:nodeID and render pack-defined payloads generically — Stage C3 |
 
+| `src/app/(main)/system/mcp/page.tsx` | `src/app/(main)/system/mcp/page.tsx` | adapted from ARTEX's MCP page structure (server table + right Sheet tool list, spin-on-busy Refresh buttons, toast on action result): ARTEX's CRUD form/switch/delete/visibility-per-agent editor dropped — the CP3 registry is read-only over packs' mcp.json, so rows are Refresh (POST …/refresh) / Health (GET …/health, latency + structured failure) / Tools (cached GET /api/mcp/tools with a "refresh first" empty state); labels via next-intl (`system.mcp`) — CP3 |
+| `src/app/(main)/system/logs/page.tsx` | `src/app/(main)/system/logs/page.tsx` | adapted from ARTEX's system/logs page patterns (SSE live tail, stick-to-bottom scroll tracking, per-line level tone, terminal-style mono block): ARTEX's filter buttons/level tabs/load-older-history dropped (CP3 has no history endpoint — the 1000-entry ring replays via `?since=`/Last-Event-ID instead), pause reworked to keep accumulating lines with a jump-to-bottom affordance; labels via next-intl (`system.logs`) — CP3 |
 Genuinely new files NOT derived from ARTEX (not rows above, listed for
 completeness): `src/i18n/config.ts`, `src/i18n/request.ts`,
 `src/i18n/README.md`, `messages/en.json`, `messages/zh.json`,
@@ -94,7 +96,7 @@ every ARTEX system page repeats), `src/components/system-coming-soon.tsx`
 markup), `src/app/(auth)/auth-api.ts` (C2 — pre-auth fetch helper so a wrong
 password's 401 shows the inline error instead of tripping http()'s global
 redirect; error parsing mirrors lib/api.ts's http()).
-Stage C3 additions to that list: `src/components/function/payload-view.tsx`
+Stage CP3/WS-E additions to that list: `src/hooks/use-logs-stream.ts` (SSE tail over GET /api/logs/stream — cursor/Last-Event-ID resume semantics follow this repo's use-activity-stream, itself ARTEX-derived), and the `src/lib/mock/` MCP-registry + log-ring fixtures/routes (CP3-shaped, this project). Stage C3 additions to that list: `src/components/function/payload-view.tsx`
 (generic key/value renderer for pack-defined JSON payloads),
 `src/components/function/task-select.tsx` (shared task picker), and the
 `src/lib/mock/` Stage-C3 extensions (task #43 bugfix story fixtures, job

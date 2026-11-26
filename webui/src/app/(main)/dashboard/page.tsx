@@ -44,11 +44,52 @@ export default function DashboardPage() {
   const newest = tasks?.[0];
   const stream = useActivityStream(newest ? newest.id : null, { detail: true });
 
+  let recentBody: React.ReactNode;
+  if (!tasks) {
+    recentBody = (
+      <div className="flex flex-col gap-2">
+        <Skeleton className="h-5 w-full" />
+        <Skeleton className="h-5 w-3/4" />
+      </div>
+    );
+  } else if (tasks.length === 0) {
+    recentBody = <p className="text-muted-foreground text-sm">{t("noTasks")}</p>;
+  } else {
+    recentBody = (
+      <ul className="flex flex-col gap-2">
+        {tasks.map((task) => (
+          <li key={task.id} className="flex items-center gap-3 text-sm">
+            <span className="font-mono text-muted-foreground">#{task.id}</span>
+            <span className="min-w-0 flex-1 truncate">{task.goal || task.description}</span>
+            <Badge variant="outline" className="shrink-0">
+              {task.pack}
+            </Badge>
+            {task.running && <StatusBadge domain="intent" value="running" dot className="shrink-0" />}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  let transcriptBody: React.ReactNode;
+  if (stream.error) {
+    transcriptBody = <p className="text-destructive text-sm">{stream.error}</p>;
+  } else if (!stream.loaded) {
+    transcriptBody = (
+      <div className="flex flex-col gap-2">
+        <Skeleton className="h-5 w-full" />
+        <Skeleton className="h-5 w-2/3" />
+      </div>
+    );
+  } else {
+    transcriptBody = <Transcript activity={stream.activity} live={stream.live} taskId={newest?.id} />;
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold">{t("title")}</h1>
+          <h1 className="font-semibold text-lg">{t("title")}</h1>
           <p className="text-muted-foreground text-sm">{t("subtitle")}</p>
         </div>
         <Button variant="outline" size="sm" onClick={() => void load()}>
@@ -87,29 +128,7 @@ export default function DashboardPage() {
         <CardHeader>
           <CardTitle className="text-sm">{t("recentTasks")}</CardTitle>
         </CardHeader>
-        <CardContent>
-          {!tasks ? (
-            <div className="flex flex-col gap-2">
-              <Skeleton className="h-5 w-full" />
-              <Skeleton className="h-5 w-3/4" />
-            </div>
-          ) : tasks.length === 0 ? (
-            <p className="text-muted-foreground text-sm">{t("noTasks")}</p>
-          ) : (
-            <ul className="flex flex-col gap-2">
-              {tasks.map((task) => (
-                <li key={task.id} className="flex items-center gap-3 text-sm">
-                  <span className="font-mono text-muted-foreground">#{task.id}</span>
-                  <span className="min-w-0 flex-1 truncate">{task.goal || task.description}</span>
-                  <Badge variant="outline" className="shrink-0">
-                    {task.pack}
-                  </Badge>
-                  {task.running && <StatusBadge domain="intent" value="running" dot className="shrink-0" />}
-                </li>
-              ))}
-            </ul>
-          )}
-        </CardContent>
+        <CardContent>{recentBody}</CardContent>
       </Card>
 
       <Card>
@@ -120,18 +139,7 @@ export default function DashboardPage() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <ScrollArea className="h-96">
-            {stream.error ? (
-              <p className="text-destructive text-sm">{stream.error}</p>
-            ) : !stream.loaded ? (
-              <div className="flex flex-col gap-2">
-                <Skeleton className="h-5 w-full" />
-                <Skeleton className="h-5 w-2/3" />
-              </div>
-            ) : (
-              <Transcript activity={stream.activity} live={stream.live} taskId={newest?.id} />
-            )}
-          </ScrollArea>
+          <ScrollArea className="h-96">{transcriptBody}</ScrollArea>
         </CardContent>
       </Card>
     </div>

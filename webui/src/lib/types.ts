@@ -296,3 +296,70 @@ export interface LlmConfig {
   model: string;
   base_url: string;
 }
+
+// ── MCP registry (GET /api/mcp, /api/mcp/tools, refresh/health) ──────────────
+
+// Last probe outcome recorded on the server's cache mirror.
+export interface MCPHealthInfo {
+  ok: boolean;
+  checked_at: string;
+  error?: string;
+}
+
+// One registry entry: an mcp.json declaration merged with the pack's cache
+// mirror. tool_count 0 / absent updated_at = never refreshed.
+export interface MCPServer {
+  name: string;
+  // Canonical pack.yaml name; `dir` is the bundle directory under PacksDir.
+  pack: string;
+  dir: string;
+  transport: string; // stdio | http | sse
+  enabled: boolean;
+  url?: string;
+  command?: string;
+  tool_count: number;
+  updated_at?: string;
+  last_health?: MCPHealthInfo;
+}
+
+export interface MCPRegistryResponse {
+  servers: MCPServer[];
+}
+
+// One cached tool row. `name` is the full `mcp__<server>__<tool>` identifier
+// for http/sse servers, the remote name for stdio (prefix applied at assembly).
+export interface MCPTool {
+  name: string;
+  description?: string;
+  schema?: Record<string, unknown>;
+}
+
+export interface MCPToolsResponse {
+  pack: string;
+  server: string;
+  transport: string;
+  updated_at: string;
+  tools: MCPTool[];
+  count: number;
+}
+
+// GET /api/mcp/{pack}/{server}/health — failures are data (ok:false + error),
+// never a 5xx.
+export interface MCPHealthCheck {
+  pack: string;
+  server: string;
+  ok: boolean;
+  error?: string;
+  checked_at: string;
+  latency_ms: number;
+}
+
+// ── Server logs (GET /api/logs/stream, SSE) ──────────────────────────────────
+
+// One ring entry; the SSE frame carries `id: <seq>` so Last-Event-ID resumes
+// exactly after the last seen line.
+export interface LogLine {
+  seq: number;
+  ts: string;
+  line: string;
+}

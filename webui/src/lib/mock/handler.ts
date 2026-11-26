@@ -4,7 +4,7 @@
 // rendering empty states. Reached via api.ts's http() when ?mock=1 (or
 // NEXT_PUBLIC_MOCK=1); component tests import mockHandle directly.
 
-import type { Event, StreamEvent } from "@/lib/types";
+import type { Event, LogLine, StreamEvent } from "@/lib/types";
 
 import * as D from "./data";
 
@@ -177,6 +177,23 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     return job as T;
   }
 
+  // ---- mcp registry ----
+  if (method === "GET" && path === "/mcp") return { servers: D.mcpServers } as T;
+  if (method === "GET" && seg[0] === "mcp" && seg[1] === "tools" && seg.length === 2) {
+    const pack = query.get("pack");
+    const server = query.get("server");
+    if (!pack || !server) throw new Error("missing pack/server query params");
+    const tools = D.mcpToolsFor(pack, server);
+    if (!tools) notFound(path);
+    return tools as T;
+  }
+  if (method === "POST" && seg[0] === "mcp" && seg[3] === "refresh" && seg.length === 4) {
+    return D.mcpRefresh(decodeURIComponent(seg[1]), decodeURIComponent(seg[2])) as T;
+  }
+  if (method === "GET" && seg[0] === "mcp" && seg[3] === "health" && seg.length === 4) {
+    return D.mcpHealthFor(decodeURIComponent(seg[1]), decodeURIComponent(seg[2])) as T;
+  }
+
   // ---- chat ----
   if (method === "POST" && path === "/chat") {
     const { taskID, text } = parseBody(body);
@@ -324,6 +341,61 @@ export function mockStreamSubscribe(
     close() {
       closed = true;
       for (const t of [...timers, ...timers2]) clearTimeout(t);
+    },
+  };
+}
+
+// mockLogsSubscribe tails the mock log ring the way the server's SSE handler
+// does: replay entries with seq > since, then flow a synthetic live tail. It
+// fires onOverflow once mid-stream so the logs page exercises the
+// slow-consumer drop → reconnect-with-since → replay-the-gap path.
+export function mockLogsSubscribe(
+  since: number,
+  onLine: (e: LogLine) => void,
+  onLive?: () => void,
+  onOverflow?: () => void,
+): MockStreamHandle {
+  let cursor = since;
+  let closed = false;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+
+  // Replay the backlog in small batches (mirrors the server's flush-per-frame).
+  const backlog = D.logRing.filter((e) => e.seq > since);
+  backlog.forEach((e, i) => {
+    timers.push(
+      setTimeout(
+        () => {
+          if (closed) return;
+          cursor = Math.max(cursor, e.seq);
+          onLine({ ...e });
+        },
+        12 * (i + 1),
+      ),
+    );
+  });
+
+  const startLive = Math.max(400, 12 * (backlog.length + 1));
+  for (let i = 0; i < 60; i++) {
+    timers.push(
+      setTimeout(
+        () => {
+          if (closed) return;
+          const entry = D.logAppend();
+          cursor = Math.max(cursor, entry.seq);
+          onLive?.();
+          onLine({ ...entry });
+          // One slow-consumer sentinel at ~1/3 through the live burst.
+          if (i === 20) onOverflow?.();
+        },
+        startLive + i * 700,
+      ),
+    );
+  }
+
+  return {
+    close() {
+      closed = true;
+      for (const t of timers) clearTimeout(t);
     },
   };
 }
