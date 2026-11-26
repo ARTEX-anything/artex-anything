@@ -55,7 +55,10 @@ func (s *Server) handleUsageAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	perTask := map[string]usageDTO{}
-	var total usageDTO
+	// Normalize the total's maps too: a zero-value DTO would serialize
+	// "by_worker":null / "by_model":null — the CP3 shape promises objects
+	// (per-task entries get this via usageDTOOf; the total must as well).
+	total := usageDTO{ByWorker: map[string]int64{}, ByModel: map[string]int64{}}
 	for _, t := range tasks {
 		st, err := s.mgr.StoreForTask(t.ID)
 		if err != nil {

@@ -36,6 +36,7 @@ import (
 	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/internal/packs"
 	"github.com/artex-anything/artex-anything/pack"
 
 	// Registers the sqlite driver store.Open dispatches on.
@@ -53,13 +54,14 @@ var (
 	ErrAtCapacity = errors.New("manager: concurrency cap reached")
 	// ErrClosed — the manager is shut down (HTTP 503).
 	ErrClosed = errors.New("manager: shut down")
-	// ErrUnknownPack — the named pack is not under PacksDir (HTTP 404).
+	// ErrUnknownPack — no pack under PacksDir matches the reference, by
+	// manifest name or bundle directory (HTTP 404).
 	ErrUnknownPack = errors.New("manager: unknown pack")
 	// ErrUnknownTask — no task with this id in any pack store (HTTP 404).
 	ErrUnknownTask = errors.New("manager: unknown task")
 	// ErrTaskRunning — the task has a live engine goroutine (HTTP 409).
 	ErrTaskRunning = errors.New("manager: task is running")
-	// ErrBadPack — the pack directory exists but fails to load (HTTP 422/500).
+	// ErrBadPack — a matching bundle exists but fails to load (HTTP 422/500).
 	ErrBadPack = errors.New("manager: pack failed to load")
 )
 
@@ -67,9 +69,12 @@ var (
 // workable zero value; NewProvider and OpenStore exist for tests (scripted
 // provider; in-memory store) and default to the real engine backends.
 type Options struct {
-	// PacksDir is the pack bundle root: PacksDir/<name>/pack.yaml.
+	// PacksDir is the pack bundle root: PacksDir/<dir>/pack.yaml. A pack is
+	// referenced by its manifest `name` (canonical) or its bundle directory
+	// name (back-compat); see internal/packs.
 	PacksDir string
-	// DataDir is the per-pack database root: DataDir/<pack>.db.
+	// DataDir is the per-pack database root: DataDir/data/<pack>.db where
+	// <pack> is the canonical manifest name.
 	DataDir string
 	// Model is the model name recorded on usage rows (attribution only).
 	Model string
@@ -127,6 +132,7 @@ type Manager struct {
 	stores   map[string]store.GraphStore
 	packs    map[string]loadedPack
 	runs     map[int64]*Run
+	results  map[int64]settledResult
 	taskPack map[int64]string // task id → pack name (rebuilds on boot)
 	closed   bool
 
@@ -140,6 +146,13 @@ type Manager struct {
 type loadedPack struct {
 	p   *pack.Pack
 	dir string
+}
+
+// settledResult is the retained EngineResult of a task's last run in this
+// process (see SettledResult).
+type settledResult struct {
+	res engine.EngineResult
+	err error
 }
 
 // New builds a manager and reconciles boot state: tasks persisted as
@@ -160,6 +173,7 @@ func New(opts Options) (*Manager, error) {
 		stores:   map[string]store.GraphStore{},
 		packs:    map[string]loadedPack{},
 		runs:     map[int64]*Run{},
+		results:  map[int64]settledResult{},
 		taskPack: map[int64]string{},
 		subs:     newFanout(),
 	}
@@ -187,39 +201,66 @@ func (m *Manager) listPackDirs() []string {
 	return out
 }
 
-// Pack returns the loaded pack manifest by name (ErrUnknownPack for a name
-// with no directory, ErrBadPack when it fails to load).
-func (m *Manager) Pack(name string) (*pack.Pack, error) {
-	p, _, err := m.pack(name)
+// Pack returns the loaded pack manifest for a pack reference — the pack.yaml
+// `name` (canonical) or a bundle directory name under PacksDir (back-compat).
+// ErrUnknownPack when nothing matches (the message lists the available
+// packs), ErrBadPack when a matching bundle fails to load.
+func (m *Manager) Pack(ref string) (*pack.Pack, error) {
+	p, _, err := m.pack(ref)
 	return p, err
 }
 
-// PackDir returns the bundle directory of a pack.
-func (m *Manager) PackDir(name string) string {
-	_, dir, _ := m.pack(name)
+// PackDir returns the bundle directory of a pack ("" when the reference
+// resolves to nothing).
+func (m *Manager) PackDir(ref string) string {
+	_, dir, _ := m.pack(ref)
 	return dir
 }
 
-// pack opens (and caches) a pack bundle by name.
-func (m *Manager) pack(name string) (*pack.Pack, string, error) {
+// ResolvePack resolves a pack reference to its loaded manifest and bundle
+// directory (the error-carrying form of Pack; used by the jobs table).
+func (m *Manager) ResolvePack(ref string) (*pack.Pack, string, error) {
+	return m.pack(ref)
+}
+
+// pack resolves (and caches) a pack bundle for a reference. Identity is the
+// pack.yaml `name`; bundle directories are storage locations only — the
+// resolution order lives in internal/packs.Resolve (exact dir-name match
+// first for back-compat, then the manifest-name scan).
+func (m *Manager) pack(ref string) (*pack.Pack, string, error) {
 	m.mu.Lock()
-	if lp, ok := m.packs[name]; ok {
+	if lp, ok := m.packs[ref]; ok {
 		m.mu.Unlock()
 		return lp.p, lp.dir, nil
 	}
 	m.mu.Unlock()
-	dir := filepath.Join(m.opts.PacksDir, name)
-	if _, err := os.Stat(filepath.Join(dir, "pack.yaml")); err != nil {
-		return nil, "", fmt.Errorf("%w: %s", ErrUnknownPack, name)
-	}
-	p, err := pack.Load(dir)
+
+	p, dir, err := packs.Resolve(m.opts.PacksDir, ref)
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %s: %v", ErrBadPack, name, err)
+		return nil, "", m.mapResolveErr(err)
 	}
 	m.mu.Lock()
-	m.packs[name] = loadedPack{p: p, dir: dir}
+	// Cache under the canonical manifest name AND the ref that resolved (a
+	// dir-name ref keeps hitting its bundle without a rescan).
+	m.packs[p.Name] = loadedPack{p: p, dir: dir}
+	m.packs[ref] = loadedPack{p: p, dir: dir}
 	m.mu.Unlock()
 	return p, dir, nil
+}
+
+// mapResolveErr translates internal/packs errors into the manager's
+// sentinel set (the server maps those to HTTP statuses).
+func (m *Manager) mapResolveErr(err error) error {
+	switch {
+	case errors.Is(err, packs.ErrNotFound):
+		return fmt.Errorf("%w: %v", ErrUnknownPack, err)
+	case errors.Is(err, packs.ErrBadPack):
+		return fmt.Errorf("%w: %v", ErrBadPack, err)
+	case errors.Is(err, packs.ErrAmbiguous), errors.Is(err, packs.ErrBadRef):
+		return fmt.Errorf("%w: %v", ErrBadPack, err)
+	default:
+		return err
+	}
 }
 
 // Store opens (and caches) one pack's graph store. Close on Shutdown.
@@ -283,18 +324,28 @@ func (m *Manager) Provider() (llm.Provider, error) {
 	return m.provider, m.providerErr
 }
 
-// reconcile sweeps boot orphans and rebuilds the task→pack index.
+// reconcile sweeps boot orphans and rebuilds the task→pack index. Packs are
+// registered under their canonical manifest name (plus their directory name
+// as a resolution alias); stores and task rows key off the canonical name.
 func (m *Manager) reconcile() {
 	ctx := context.Background()
 	for _, dir := range m.listPackDirs() {
-		name := filepath.Base(dir)
+		dirName := filepath.Base(dir)
 		p, err := pack.Load(dir)
 		if err != nil {
-			m.logf("reconcile: pack %s failed to load: %v", name, err)
+			m.logf("reconcile: pack %s failed to load: %v", dirName, err)
 			continue
 		}
+		name := p.Name // canonical identity
 		m.mu.Lock()
+		if prev, dup := m.packs[name]; dup && prev.dir != dir {
+			m.logf("reconcile: pack name %q is declared by both %s and %s — keeping the first", name, prev.dir, dir)
+			m.packs[dirName] = loadedPack{p: p, dir: dir}
+			m.mu.Unlock()
+			continue
+		}
 		m.packs[name] = loadedPack{p: p, dir: dir}
+		m.packs[dirName] = loadedPack{p: p, dir: dir}
 		m.mu.Unlock()
 		st, err := m.Store(name)
 		if err != nil {
@@ -335,12 +386,15 @@ func (m *Manager) reconcile() {
 // StartTask creates a task (store.CreateTask), builds the engine Config per
 // A1's notes, and spawns loop.Run in a tracked goroutine. Returns
 // ErrAtCapacity when the concurrency cap is busy, ErrUnknownPack/ErrBadPack
-// for a bad pack.
-func (m *Manager) StartTask(packName, goal, description, workDir string) (int64, error) {
-	p, dir, err := m.pack(packName)
+// for a bad pack. packRef may be the pack.yaml `name` (canonical, what the
+// UI sends) or a bundle directory name (back-compat); the task is recorded
+// under the canonical name either way.
+func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, error) {
+	p, dir, err := m.pack(packRef)
 	if err != nil {
 		return 0, err
 	}
+	packName := p.Name // canonical identity
 	st, err := m.Store(packName)
 	if err != nil {
 		return 0, err
@@ -429,6 +483,11 @@ func (m *Manager) StartTask(packName, goal, description, workDir string) (int64,
 
 		m.mu.Lock()
 		delete(m.runs, task.ID)
+		// Retain the settled result past the run's lifetime: GET
+		// /api/tasks/:id must keep reporting it after the run entry is
+		// forgotten (survives until the task is deleted; a result settled by
+		// a PREVIOUS process is unrecoverable — see SettledResult).
+		m.results[task.ID] = settledResult{res: res, err: rerr}
 		m.mu.Unlock()
 		run.result, run.err = res, rerr
 		close(run.done)
@@ -457,6 +516,19 @@ func (m *Manager) RunOf(taskID int64) *Run {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.runs[taskID]
+}
+
+// SettledResult returns the EngineResult retained from the task's last run
+// in THIS server process (ok=false when no run has settled here). Runs are
+// forgotten from the live table on settle, but their result is retained so
+// the task read keeps reporting it; boot reconciliation cannot recover a
+// result settled by a previous process — that history lives only in the
+// graph and the activity ledger. Retention ends with DeleteTask.
+func (m *Manager) SettledResult(taskID int64) (engine.EngineResult, error, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sr, ok := m.results[taskID]
+	return sr.res, sr.err, ok
 }
 
 // TaskStatus returns the persisted task and whether a run is live.
@@ -560,6 +632,7 @@ func (m *Manager) DeleteTask(taskID int64) error {
 	}
 	m.mu.Lock()
 	delete(m.taskPack, taskID)
+	delete(m.results, taskID)
 	m.mu.Unlock()
 	return nil
 }

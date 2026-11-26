@@ -7,7 +7,8 @@ package main
 //
 //	-goal    task goal (default: "Make `go test ./...` pass in the target
 //	         repository.")
-//	-pack    domain pack dir; default chain now: flag > $ARTEX_PACK_DIR >
+//	-pack    domain pack dir OR pack.yaml name (resolved under PacksDir);
+//	         default chain now: flag > $ARTEX_PACK_DIR >
 //	         the init-seeded <DataDir>/packs/dev > ./examples/dev
 //	-workdir target repository; default: $ARTEX_WORKDIR, else
 //	         <pack>/testdata/tinyrepo (unchanged)
@@ -51,7 +52,7 @@ func runRunArgs(args []string, stdout, stderr io.Writer, prov llm.Provider) erro
 	}
 	fs := newFlagSet("run")
 	packDir := fs.String("pack", "",
-		"domain pack directory (default: $ARTEX_PACK_DIR, else the init-seeded packs/dev, else ./examples/dev)")
+		"domain pack directory or pack.yaml name (default: $ARTEX_PACK_DIR, else the init-seeded packs/dev, else ./examples/dev)")
 	workDir := fs.String("workdir", "",
 		"target repository the agents work in (default: $ARTEX_WORKDIR, else <pack>/testdata/tinyrepo)")
 	goal := flagGoal(fs)

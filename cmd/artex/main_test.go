@@ -603,3 +603,32 @@ func TestConfigFeedsSubcommandDefaults(t *testing.T) {
 		t.Errorf("ServerAddr = %q, want the default %q", cfg.ServerAddr, config.DefaultServerAddr)
 	}
 }
+
+// resolvePackDir: a pack.yaml `name` — the canonical pack identity —
+// resolves onto its bundle directory (the seeded layout stores
+// `name: software-dev` under packs/dev): `artex run -pack software-dev`
+// must land on the seeded bundle.
+func TestResolvePackDirByYamlName(t *testing.T) {
+	cfg := initTempLayout(t)
+	got, err := resolvePackDir("software-dev", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := cfg.PackDir("dev"); got != want {
+		t.Errorf("got %q, want the seeded bundle %q", got, want)
+	}
+}
+
+// resolvePackDir: an unresolvable non-path value is returned verbatim (the
+// caller's pack.Load reports it clearly — the historic behavior).
+func TestResolvePackDirUnknownNameVerbatim(t *testing.T) {
+	testHome(t)
+	cfg := &config.Config{DataDir: t.TempDir()}
+	got, err := resolvePackDir("no-such-pack", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "no-such-pack" {
+		t.Errorf("got %q, want the value verbatim", got)
+	}
+}

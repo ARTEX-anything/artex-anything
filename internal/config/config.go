@@ -161,6 +161,53 @@ func (c *Config) Save() error {
 	return os.WriteFile(c.Path(), b, 0o644)
 }
 
+// SetLLM persists the effective LLM endpoint selection — model (required,
+// non-empty) and base_url (empty clears the override; the provider default
+// endpoint applies) — to the config file at path (conventionally
+// <DataDir>/config.json). Fields the Config struct does not model (unknown
+// keys, hand edits) are preserved: the update overlays only the two known
+// keys onto the raw document. The caller creates the directory (EnsureDirs).
+func SetLLM(path, model, baseURL string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return errors.New("config: model must not be empty")
+	}
+	baseURL = strings.TrimSpace(baseURL)
+
+	b, err := os.ReadFile(path)
+	var raw map[string]any
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		raw = map[string]any{}
+	case err != nil:
+		return fmt.Errorf("config: reading %s: %w", path, err)
+	default:
+		if err := json.Unmarshal(b, &raw); err != nil {
+			return fmt.Errorf("config: parsing %s: %w", path, err)
+		}
+	}
+	if raw == nil {
+		raw = map[string]any{}
+	}
+	// Explicit set (even to "") so a PUT can clear an override, unlike the
+	// merge-non-empty semantics Load applies when reading back.
+	raw["model"] = model
+	raw["base_url"] = baseURL
+
+	out, err := json.MarshalIndent(raw, "", "  ")
+	if err != nil {
+		return fmt.Errorf("config: encoding %s: %w", path, err)
+	}
+	out = append(out, '\n')
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("config: creating %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, out, 0o644); err != nil {
+		return fmt.Errorf("config: writing %s: %w", path, err)
+	}
+	return nil
+}
+
 // applyFile merges the config file into c: every non-empty field in the
 // file overrides the current value (which started as the default, so the
 // file sits between defaults and env). A missing file is a no-op; malformed

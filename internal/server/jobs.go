@@ -268,6 +268,9 @@ func (s *Server) validateGeneratedPack(outDir string, logf func(string, ...any))
 }
 
 // createVerifyJob runs the thin verify L0/L1 gate over a pack in PacksDir.
+// The `pack` param is a pack reference — pack.yaml `name` (canonical, what
+// the UI sends from the packs list) or bundle directory name — resolved
+// through the manager's resolver.
 func (s *Server) createVerifyJob(params map[string]any) *job {
 	packName := paramString(params, "pack")
 	level := paramInt(params, "level", 1)
@@ -279,7 +282,16 @@ func (s *Server) createVerifyJob(params map[string]any) *job {
 	}
 	j := s.jobs.create("verify")
 	s.jobs.run(j, func(logf func(string, ...any)) (any, error) {
-		packDir := s.packOutDir(packName)
+		// Resolve first: an unknown ref is a problems-listing verdict (job
+		// done, pass=false), not a job error — the packs page surfaces it.
+		p, packDir, err := s.mgr.ResolvePack(packName)
+		if err != nil {
+			logf("pack resolution failed: %v", err)
+			return map[string]any{
+				"pack": packName, "level": level, "pass": false,
+				"level_reached": 0, "problems": []string{err.Error()},
+			}, nil
+		}
 		logf("verify L0 (structural): %s", packDir)
 		problems := s.verifyL0(packDir, logf)
 		reached := 0
@@ -297,7 +309,7 @@ func (s *Server) createVerifyJob(params map[string]any) *job {
 		pass := len(problems) == 0
 		logf("verify verdict: pass=%t level_reached=%d", pass, reached)
 		return map[string]any{
-			"pack": packName, "level": level, "pass": pass,
+			"pack": p.Name, "level": level, "pass": pass,
 			"level_reached": reached, "problems": problems,
 		}, nil
 	})

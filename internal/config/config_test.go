@@ -271,3 +271,71 @@ func TestMissingConfigFileIsNotAnError(t *testing.T) {
 		t.Errorf("Model = %q, want the engine default", cfg.Model)
 	}
 }
+
+// SetLLM persists model/base_url to a config file, preserving fields the
+// Config struct does not model (hand-edited configs survive the update).
+func TestSetLLMPreservesUnknownFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	handEdited := "{\n  \"model\": \"old\",\n  \"custom\": {\"a\": 1},\n  \"server_addr\": \":9999\"\n}\n"
+	if err := os.WriteFile(path, []byte(handEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetLLM(path, "new-model", "http://x"); err != nil {
+		t.Fatalf("SetLLM: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatalf("parse %s: %v", b, err)
+	}
+	if raw["model"] != "new-model" || raw["base_url"] != "http://x" {
+		t.Errorf("config = %s, want the persisted model/base_url", b)
+	}
+	if raw["custom"] == nil || raw["server_addr"] != ":9999" {
+		t.Errorf("config = %s, want unknown fields preserved", b)
+	}
+}
+
+// SetLLM on a missing file creates it (create-on-first-use), and Load reads
+// the persisted model back.
+func TestSetLLMCreateAndLoadRoundTrip(t *testing.T) {
+	dataDir := t.TempDir()
+	path := filepath.Join(dataDir, "config.json")
+	if err := SetLLM(path, "m1", ""); err != nil {
+		t.Fatalf("SetLLM: %v", err)
+	}
+	t.Setenv(EnvDataDir, dataDir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "m1" || cfg.BaseURL != "" {
+		t.Errorf("Load = model %q base_url %q, want m1/empty", cfg.Model, cfg.BaseURL)
+	}
+}
+
+// SetLLM validates the model non-empty, and an empty base_url clears the
+// override (explicit set, not merge-non-empty).
+func TestSetLLMValidationAndClearing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := SetLLM(path, "   ", ""); err == nil {
+		t.Errorf("empty model accepted")
+	}
+	if err := SetLLM(path, "m", "http://x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetLLM(path, "m", ""); err != nil {
+		t.Fatalf("SetLLM clear: %v", err)
+	}
+	b, _ := os.ReadFile(path)
+	var raw map[string]any
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := raw["base_url"].(string); !ok || v != "" {
+		t.Errorf("base_url = %v (%s), want explicit empty string", raw["base_url"], b)
+	}
+}

@@ -13,10 +13,11 @@ import (
 	"github.com/artex-anything/artex-anything/pack"
 )
 
-// packDTO is one packs-page entry.
+// packDTO is one packs-page entry. Identity is the pack.yaml `name`
+// (canonical — what POST /api/tasks and the verify job accept); `dir` is
+// the bundle directory name under PacksDir (storage location, still
+// accepted as a back-compat reference).
 type packDTO struct {
-	// Dir is the pack's directory name under PacksDir (the API's "pack"
-	// identifier everywhere else).
 	Dir         string   `json:"dir"`
 	Name        string   `json:"name"`
 	Version     string   `json:"version"`

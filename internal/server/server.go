@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
@@ -64,11 +65,12 @@ type Deps struct {
 
 // Server holds the handler dependencies.
 type Server struct {
-	deps Deps
-	mgr  *manager.Manager
-	auth *authStore
-	jobs *jobTable
-	logf func(string, ...any)
+	deps  Deps
+	cfgMu sync.Mutex // guards deps.Model/BaseURL (PUT /api/llm vs GET)
+	mgr   *manager.Manager
+	auth  *authStore
+	jobs  *jobTable
+	logf  func(string, ...any)
 }
 
 // Handler builds the server's HTTP handler (and the Server handle, for
@@ -174,6 +176,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/packs", s.requireAuth(s.handlePacks))
 	mux.HandleFunc("POST /api/jobs", s.requireAuth(s.handleJobCreate))
 	mux.HandleFunc("GET /api/jobs/{id}", s.requireAuth(s.handleJobGet))
+
+	// --- LLM config ---
+	mux.HandleFunc("GET /api/llm", s.requireAuth(s.handleLLMGet))
+	mux.HandleFunc("PUT /api/llm", s.requireAuth(s.handleLLMPut))
 
 	// --- chat (HITL main role) ---
 	mux.HandleFunc("POST /api/chat", s.requireAuth(s.handleChat))

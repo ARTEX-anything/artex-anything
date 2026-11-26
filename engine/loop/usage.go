@@ -79,9 +79,21 @@ func (u *usageProvider) Complete(ctx context.Context, req llm.CompletionRequest)
 }
 
 // Stream wraps the inner iterator, accumulating the normalized usage
-// events (message_start carries input/cache counts, message_delta the
-// output count) and reporting once when the stream ends. The yielded
-// events pass through untouched.
+// events and reporting once when the stream ends. The yielded events pass
+// through untouched.
+//
+// Provider event shapes (norma llm):
+//   - Anthropic: message_start carries the whole input side (input + cache),
+//     message_delta carries ONLY output (norma drops the re-echoed input to
+//     keep its own accumulator from double-counting).
+//   - OpenAI-format: usage arrives ONLY as one final message_delta carrying
+//     BOTH input and output (there is no message_start).
+//
+// Every counter therefore folds with max() semantics on message_delta:
+// output stays cumulative-max (Anthropic deltas never decrease), and input/
+// cache take the only non-zero report they ever get. This is the fix for
+// input_tokens==0 on OpenAI-format streaming: the old code read output only
+// and silently discarded the delta's input side.
 func (u *usageProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	inner := u.inner.Stream(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
@@ -107,10 +119,17 @@ func (u *usageProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 					seen = true
 				}
 			case llm.SEMessageDelta:
-				// Anthropic's message_delta output count is cumulative for
-				// the message; keep the max so deltas never double-count.
+				// Cumulative-max on every side (see the shape note above).
 				if tok := int64(ev.Usage.OutputTokens); tok > out {
 					out = tok
+					seen = true
+				}
+				if n := int64(ev.Usage.InputTokens); n > in {
+					in = n
+					seen = true
+				}
+				if n := int64(ev.Usage.CacheReadTokens); n > cache {
+					cache = n
 					seen = true
 				}
 			}

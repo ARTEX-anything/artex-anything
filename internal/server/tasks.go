@@ -5,6 +5,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/artex-anything/artex-anything/engine"
@@ -36,7 +37,9 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, manager.ErrAtCapacity):
 			writeErr(w, http.StatusConflict, "concurrency cap reached; cancel a running task or retry later")
 		case errors.Is(err, manager.ErrUnknownPack):
-			writeErr(w, http.StatusNotFound, "unknown pack: "+body.Pack)
+			// err.Error() carries the instructive listing (available packs
+			// by name and dir) — the UI's create dialog surfaces it verbatim.
+			writeErr(w, http.StatusNotFound, strings.TrimPrefix(err.Error(), "manager: "))
 		case errors.Is(err, manager.ErrBadPack):
 			writeErr(w, http.StatusUnprocessableEntity, err.Error())
 		case errors.Is(err, manager.ErrClosed):
@@ -80,8 +83,9 @@ type taskDTO struct {
 	// status can also be a boot orphan being swept; this is the live truth).
 	Running bool `json:"running"`
 	// Result is the engine result of the last run in THIS server process
-	// (nil for settled tasks from a previous process — the durable state
-	// lives in the graph and activity ledger).
+	// (retained past the run's settle; nil for tasks settled by a previous
+	// process — boot reconciliation cannot recover historical results; the
+	// durable state lives in the graph and activity ledger).
 	Result *resultDTO `json:"result,omitempty"`
 }
 
@@ -105,8 +109,11 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 	}
 	dto := newTaskDTO(t, live)
 	if !live {
-		if run := s.mgr.RunOf(id); run != nil && run.Done() {
-			res, _ := run.Result()
+		// The manager retains the settled result past the run's lifetime;
+		// without this, every settled task read back result:null (the run
+		// entry is forgotten on settle). Results from a previous server
+		// process are unrecoverable and stay absent (documented in CP3).
+		if res, _, ok := s.mgr.SettledResult(id); ok {
 			dto.Result = &resultDTO{
 				Reason: string(res.Reason), GoalsMet: res.GoalsMet, GoalsTotal: res.GoalsTotal,
 				IntentsDone: res.IntentsDone, IntentsFailed: res.IntentsFailed,

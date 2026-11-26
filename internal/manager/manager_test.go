@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
+	"github.com/artex-anything/artex-anything/engine"
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/store/storetest"
@@ -161,13 +162,16 @@ func (p *blockingProvider) Release() { p.once.Do(func() { close(p.release) }) }
 
 // newTestManager builds a manager over a temp packs dir with the given
 // injected stores (pack name → store), returning it and the store map.
+// opts.PacksDir, when pre-set, wins (tests writing custom bundle layouts).
 func newTestManager(t *testing.T, opts Options, stores map[string]store.GraphStore) (*Manager, func()) {
 	t.Helper()
-	dir := t.TempDir()
-	for name := range stores {
-		writePackFixture(t, dir, name, "")
+	if opts.PacksDir == "" {
+		dir := t.TempDir()
+		for name := range stores {
+			writePackFixture(t, dir, name, "")
+		}
+		opts.PacksDir = dir
 	}
-	opts.PacksDir = dir
 	opts.DataDir = t.TempDir()
 	opts.Logf = func(f string, a ...any) { t.Logf("[mgr] "+f, a...) }
 	if opts.OpenStore == nil {
@@ -453,4 +457,129 @@ func waitFor(t *testing.T, d time.Duration, cond func() bool) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("condition not met within %s", d)
+}
+
+// writeNamedPackFixture writes a bundle under packsDir/dirName whose
+// manifest declares `name: yamlName` — the seeded-layout shape (dir "dev",
+// name "software-dev") that makes identity ≠ storage location.
+func writeNamedPackFixture(t *testing.T, packsDir, dirName, yamlName string) {
+	t.Helper()
+	dir := filepath.Join(packsDir, dirName)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yaml := `apiVersion: artex-anything.dev/v1alpha1
+name: ` + yamlName + `
+version: 0.0.1
+description: identity test pack
+domain:
+  entities:
+    - name: item
+      label: Item
+      description: one item
+      dedupKey: [name]
+roles:
+  - key: planner
+    kind: planner
+    maxTurns: 6
+  - key: worker
+    kind: worker
+    maxTurns: 6
+  - key: main
+    kind: main
+`
+	if err := os.WriteFile(filepath.Join(dir, "pack.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Regression (the reported UI bug "unknown pack: software-dev"): the UI
+// sends the pack.yaml `name`, the seeded bundle directory is "dev". Both
+// references must start a task recorded under the canonical manifest name;
+// an unknown ref errors listing the available packs by name and dir.
+func TestPackIdentityResolution(t *testing.T) {
+	packsDir := t.TempDir()
+	writeNamedPackFixture(t, packsDir, "dev", "software-dev")
+	st := storetest.New()
+	m, done := newTestManager(t, Options{
+		PacksDir: packsDir,
+		OpenStore: func(name string) (store.GraphStore, error) {
+			if name != "software-dev" {
+				return nil, errors.New("no fixture store for pack " + name)
+			}
+			return st, nil
+		},
+	}, nil)
+	defer done()
+
+	// Canonical: the manifest name (what the UI sends).
+	id, err := m.StartTask("software-dev", "goal by name", "", "")
+	if err != nil {
+		t.Fatalf("StartTask by yaml name: %v", err)
+	}
+	if got, _, err := m.TaskStatus(id); err != nil || got.Pack != "software-dev" {
+		t.Errorf("task pack = %q (err %v), want software-dev", got.Pack, err)
+	}
+
+	// Back-compat: the bundle directory name (`artex run -pack dev`).
+	id2, err := m.StartTask("dev", "goal by dir", "", "")
+	if err != nil {
+		t.Fatalf("StartTask by dir name: %v", err)
+	}
+	if got, _, err := m.TaskStatus(id2); err != nil || got.Pack != "software-dev" {
+		t.Errorf("task pack = %q (err %v), want canonical software-dev", got.Pack, err)
+	}
+
+	// Unknown ref: ErrUnknownPack whose message lists name AND dir.
+	_, err = m.StartTask("nope", "goal", "", "")
+	if !errors.Is(err, ErrUnknownPack) {
+		t.Fatalf("unknown ref err = %v, want ErrUnknownPack", err)
+	}
+	for _, want := range []string{"nope", "software-dev", "dev"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err.Error(), want)
+		}
+	}
+}
+
+// Regression: GET /api/tasks/:id used to read the result off the live run
+// entry, which the manager forgets on settle — every settled task read back
+// result:null. The settled result is retained per task until deletion.
+func TestSettledResultRetainedAfterRunForgotten(t *testing.T) {
+	st := storetest.New()
+	m, done := newTestManager(t, Options{}, map[string]store.GraphStore{"p": st})
+	defer done()
+
+	id, err := m.StartTask("p", "settle and remember", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The seeded origin goal keeps an uncancelled run on the heartbeat
+	// indefinitely, so settle through the cancel path (a named cancel maps
+	// to reason=stopped, exactly like a goalless stop). The run entry is
+	// then forgotten from the live table — the original bug's trigger.
+	waitFor(t, 10*time.Second, func() bool { return m.RunOf(id) != nil })
+	if _, err := m.CancelTask(id); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return m.RunOf(id) == nil })
+
+	res, rerr, ok := m.SettledResult(id)
+	if !ok {
+		t.Fatalf("no retained result after settle (task read would return result:null)")
+	}
+	if rerr != nil {
+		t.Errorf("retained result err = %v, want nil", rerr)
+	}
+	if res.Reason != engine.TerminalStopped {
+		t.Errorf("retained reason = %q, want %q", res.Reason, engine.TerminalStopped)
+	}
+
+	// Retention ends with the task.
+	if err := m.DeleteTask(id); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := m.SettledResult(id); ok {
+		t.Errorf("result retained after task delete")
+	}
 }

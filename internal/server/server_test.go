@@ -82,6 +82,8 @@ type serverFixture struct {
 type fixtureOpts struct {
 	provider    llm.Provider
 	packYAML    string // replaces the default pack.yaml body
+	packDirName string // bundle directory name (default "dev")
+	packName    string // pack.yaml `name` (default = the directory name)
 	concurrency int    // manager cap override (0 = default)
 }
 
@@ -91,27 +93,35 @@ func newTestServer(t *testing.T, opts fixtureOpts) *serverFixture {
 	t.Helper()
 	dataDir := t.TempDir()
 	packsDir := t.TempDir()
+	dirName := opts.packDirName
+	if dirName == "" {
+		dirName = "dev"
+	}
+	packName := opts.packName
+	if packName == "" {
+		packName = dirName
+	}
 	packBody := opts.packYAML
 	if packBody == "" {
-		packBody = packFixtureYAML("dev", "")
+		packBody = packFixtureYAML(packName, "")
 	}
-	if err := os.MkdirAll(filepath.Join(packsDir, "dev"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(packsDir, dirName), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(packsDir, "dev", "pack.yaml"), []byte(packBody), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(packsDir, dirName, "pack.yaml"), []byte(packBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(packsDir, "dev", "prompts"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(packsDir, dirName, "prompts"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, role := range []string{"planner", "worker", "main"} {
 		body := "You are the " + role + " of the dev test pack."
-		if err := os.WriteFile(filepath.Join(packsDir, "dev", "prompts", role+".md"), []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(packsDir, dirName, "prompts", role+".md"), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	stores := map[string]store.GraphStore{"dev": storetest.New()}
+	stores := map[string]store.GraphStore{packName: storetest.New()}
 	mgr, err := manager.New(manager.Options{
 		PacksDir:    packsDir,
 		DataDir:     dataDir,

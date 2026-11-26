@@ -45,14 +45,19 @@ event surface is `engine/loop.Event` with `Event.ID == activity row id`.
 
 A task is `{"id","pack","goal","description","status","created_at","running","result"?}`.
 `running` is the live truth (a persisted `running` status can be a boot
-orphan awaiting the sweep). `result` (when present) is the last run's engine
-summary in this server process:
+orphan awaiting the sweep). `pack` is the pack's **canonical identity** (the
+pack.yaml `name` — see [Packs](#packs)). `result` (when present) is the last
+run's engine summary **in this server process** — the manager retains it
+past the run's settle, so a settled task keeps reporting it; a task settled
+by a *previous* process has no recoverable result (boot reconciliation
+cannot rebuild it — the durable state lives in the graph and the activity
+ledger):
 `{"reason","goals_met","goals_total","intents_done","intents_failed","facts","findings","duration_ms"}`
 (`reason` ∈ `goal_met|max_turns|timeout|error|stopped`).
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
-| POST | `/api/tasks` | `{"pack","goal","description","workdir"?}` (`goal` or `description` required) | task (200) | 400 missing fields; 404 unknown pack; 409 **concurrency cap**; 422 pack fails to load |
+| POST | `/api/tasks` | `{"pack","goal","description","workdir"?}` (`goal` or `description` required; `pack` accepts the pack.yaml `name` — canonical — or a bundle directory name) | task (200) | 400 missing fields; 404 unknown pack (the message lists every available pack by name and dir); 409 **concurrency cap**; 422 pack fails to load |
 | GET | `/api/tasks?status=&limit=` | — | `{"tasks":[task…]}` (newest first) | — |
 | GET | `/api/tasks/:id` | — | task (+`result` when settled) | 400 bad id; 404 unknown |
 | DELETE | `/api/tasks/:id` | — | `{"deleted":id}` | 404; **409 while running** (cancel first) |
@@ -115,6 +120,9 @@ data: <activity row JSON>\n
 
 ## Usage
 
+`by_worker` / `by_model` are always JSON objects (never null, even when
+empty) — on per-task totals and on the global sum alike.
+
 | Method | Path | Response |
 |---|---|---|
 | GET | `/api/tasks/:id/usage` | `{"input_tokens","output_tokens","cache_read_tokens","by_worker":{...},"by_model":{...}}` |
@@ -135,14 +143,24 @@ is persisted in the owning pack's DB.
 
 ## Packs
 
+**Identity**: a pack's identity is the `name` field of its pack.yaml;
+directories are storage locations only. The seeded layout makes the
+distinction load-bearing — `artex init` seeds `packs/dev` whose manifest
+says `name: software-dev`. Every pack reference on this API (`POST
+/api/tasks` `pack`, the verify job's `pack` param) accepts **either** the
+manifest `name` (canonical — what the packs list surfaces) or the bundle
+directory name (back-compat, e.g. `artex run -pack dev`). The per-pack
+database is keyed by the canonical name. Unknown references fail with an
+error listing every available pack by both name and directory.
+
 | Method | Path | Response |
 |---|---|---|
 | GET | `/api/packs?validate=1` | `{"packs":[{"dir","name","version","description"?,"keywords"?,"valid"?,"problems"?}]}` |
 
-`dir` is the PacksDir entry name — the `"pack"` value used by `/api/tasks`
-and the verify job. Without `?validate=1`, `valid`/`problems` are absent
-(on-demand validation; never cached). Validation failures still list the
-pack with `valid:false` and one-line problems.
+`name` is the canonical identity; `dir` is the PacksDir entry name
+(storage). Without `?validate=1`, `valid`/`problems` are absent (on-demand
+validation; never cached). Validation failures still list the pack with
+`valid:false` and one-line problems.
 
 ## Jobs (wizard / interview / verify)
 
@@ -162,11 +180,30 @@ In-memory jobs (a server restart clears history). Job DTO:
   problems; YAML/schema errors ⇒ job `error`.
 - **interview** — `params: {"description":"…"}`. Non-interactive surveyor
   (needs the LLM provider) then the wizard path above.
-- **verify** — `params: {"pack","level":0|1}`. Thin L0/L1 gate
+- **verify** — `params: {"pack","level":0|1,"workdir"?}`. Thin L0/L1 gate
   (structural + provers build; reimplemented over pack/wizard/provers —
   `cmd/verify-pack` is package main and not importable). L2 (golden run) is
   intentionally a manager task (`POST /api/tasks`), not a job.
+  `pack` is a pack reference (pack.yaml `name` canonical, bundle directory
+  back-compat); `workdir` is accepted and reserved for a future L2-over-jobs
+  path — L0/L1 do not use it. An unresolvable `pack` is a `done` job with
+  `pass:false` and the resolver's problem line (not a job error).
   `result: {"pack","level","pass","level_reached","problems":[]}`.
+
+## LLM config
+
+The effective LLM endpoint selection. GET reports what the server is
+running with; PUT validates the model non-empty and persists **both**
+values to `<DataDir>/config.json` (unknown config fields preserved). The
+persisted values take full effect on the next process start — the shared
+LLM provider is built once per process — and env vars still beat the file
+on that read (`ARTEX_MODEL` / `ARTEX_BASE_URL` per internal/config's
+precedence).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/llm` | — | `{"model","base_url"}` | 401 |
+| PUT | `/api/llm` | `{"model","base_url"?}` (model required; empty `base_url` clears the override) | 200 `{"model","base_url"}` (the updated values; subsequent GETs reflect them) | 400 empty model; 500 persistence failure |
 
 ## Chat (HITL main role)
 

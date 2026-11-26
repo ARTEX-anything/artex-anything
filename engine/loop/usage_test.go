@@ -293,3 +293,85 @@ func TestConcurrentWorkerUsageNotCrossTagged(t *testing.T) {
 		t.Fatalf("both workers must record usage; saw %v (rows: %d)", sawWorker, len(usage))
 	}
 }
+
+// openAIStyleProvider reproduces norma's OpenAI-format stream shape: usage
+// arrives ONLY as one final SEMessageDelta carrying BOTH input and output
+// (there is no message_start). This is the production shape that made
+// input_tokens=0: the old decorator read output only off message_delta and
+// discarded the input side.
+type openAIStyleProvider struct{ in, out, cache int }
+
+func (p *openAIStyleProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "hi"}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn",
+			Usage: llm.Usage{InputTokens: p.in, OutputTokens: p.out, CacheReadTokens: p.cache}}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *openAIStyleProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("hi")}},
+		"end_turn", llm.Usage{InputTokens: p.in, OutputTokens: p.out, CacheReadTokens: p.cache}, nil
+}
+
+// Regression: an OpenAI-format streamed call must journal its input tokens
+// (non-zero) — the final message_delta's input side is the only report the
+// decorator ever gets on that provider shape.
+func TestStreamUsageInputFromFinalDelta(t *testing.T) {
+	var got []UsageDetail
+	p := WithUsageTracking(&openAIStyleProvider{in: 1234, out: 56, cache: 7}, "stream-model",
+		func(_ context.Context, d UsageDetail) { got = append(got, d) })
+
+	ctx := context.Background()
+	for _, err := range p.Stream(ctx, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("usage reports = %d, want 1 (%+v)", len(got), got)
+	}
+	d := got[0]
+	if d.InputTokens != 1234 || d.OutputTokens != 56 || d.CacheReadTokens != 7 {
+		t.Errorf("usage detail = in=%d out=%d cache=%d, want 1234/56/7 — input side dropped",
+			d.InputTokens, d.OutputTokens, d.CacheReadTokens)
+	}
+}
+
+// The Anthropic shape still works: input rides message_start, output the
+// (cumulative) message_delta — and a delta echoing input must not
+// double-count it.
+func TestStreamUsageAnthropicShape(t *testing.T) {
+	inner := func(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(yield func(llm.StreamEvent, error) bool) {
+			yield(llm.StreamEvent{Type: llm.SEMessageStart,
+				Usage: llm.Usage{InputTokens: 100, CacheReadTokens: 3}}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 10}}, nil)
+			// A hypothetical input echo (norma's anthropic adapter never
+			// sends one; the max() fold must keep it harmless if it does).
+			yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 12, InputTokens: 100}}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		}
+	}
+	var got []UsageDetail
+	p := WithUsageTracking(streamFuncProvider(inner), "m",
+		func(_ context.Context, d UsageDetail) { got = append(got, d) })
+	for range p.Stream(context.Background(), llm.CompletionRequest{}) {
+	}
+	if len(got) != 1 || got[0].InputTokens != 100 || got[0].OutputTokens != 12 || got[0].CacheReadTokens != 3 {
+		t.Errorf("usage detail = %+v, want in=100 out=12 cache=3 (no double count)", got)
+	}
+}
+
+// streamFuncProvider adapts a stream function to llm.Provider (Complete is
+// never called by these tests).
+type streamFuncProvider func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error]
+
+func (f streamFuncProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return f(ctx, req)
+}
+
+func (f streamFuncProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "end_turn", llm.Usage{}, nil
+}

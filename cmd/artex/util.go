@@ -18,6 +18,7 @@ import (
 
 	"github.com/artex-anything/artex-anything/engine"
 	"github.com/artex-anything/artex-anything/internal/config"
+	"github.com/artex-anything/artex-anything/internal/packs"
 )
 
 // newFlagSet builds a named flag set with ContinueOnError so main can map
@@ -69,11 +70,29 @@ func resolveDefaultDir(val, envKey, defaultRel string) (string, error) {
 // init` seeds into <DataDir>/packs/dev, then ./examples/dev under the cwd
 // (source checkouts). An explicit "-" means "no default" (verify's
 // -exemplar - skips the diff); callers handle that before calling.
+//
+// A flag/env value that is not an existing directory is additionally tried
+// as a pack reference under PacksDir — the pack.yaml `name` is the
+// canonical identity (internal/packs), so `artex run -pack software-dev`
+// resolves onto the seeded packs/dev bundle. Unresolvable values are
+// returned verbatim (pack.Load reports them clearly).
 func resolvePackDir(val string, cfg *config.Config) (string, error) {
 	if strings.TrimSpace(val) != "" {
+		if dirExists(val) {
+			return val, nil
+		}
+		if _, dir, err := packs.Resolve(cfg.PacksDir(), val); err == nil {
+			return dir, nil
+		}
 		return val, nil
 	}
 	if env := os.Getenv("ARTEX_PACK_DIR"); strings.TrimSpace(env) != "" {
+		if dirExists(env) {
+			return env, nil
+		}
+		if _, dir, err := packs.Resolve(cfg.PacksDir(), env); err == nil {
+			return dir, nil
+		}
 		return env, nil
 	}
 	if seeded := cfg.PackDir("dev"); dirExists(seeded) {
