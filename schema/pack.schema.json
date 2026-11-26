@@ -2,6 +2,7 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://artex-anything.dev/schemas/2026-11-26/pack.schema.json",
   "title": "ARTEX-anything domain pack manifest",
+  "$comment": "This schema covers pack.yaml only; the optional sibling mcp.json (MCP servers) is documented in docs/design/01-pack-spec.md.",
   "type": "object",
   "required": ["apiVersion", "name", "version"],
   "additionalProperties": false,

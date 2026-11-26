@@ -42,6 +42,11 @@ var registeredRoutes = []string{
 	"GET /api/jobs/{id}",
 	"GET /api/llm",
 	"PUT /api/llm",
+	"GET /api/mcp",
+	"GET /api/mcp/tools",
+	"POST /api/mcp/{pack}/{server}/refresh",
+	"GET /api/mcp/{pack}/{server}/health",
+	"GET /api/logs/stream",
 	"POST /api/chat",
 	"/api/",
 }
@@ -73,7 +78,7 @@ func TestCP3ContractListsEveryRoute(t *testing.T) {
 // docParamNotation converts mux {param} patterns to the doc's :param prose.
 func docParamNotation(route string) string {
 	out := route
-	for _, p := range []string{"{id}", "{nodeID}"} {
+	for _, p := range []string{"{id}", "{nodeID}", "{pack}", "{server}"} {
 		out = strings.ReplaceAll(out, p, ":"+strings.Trim(p, "{}"))
 	}
 	return out

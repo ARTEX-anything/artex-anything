@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -92,6 +93,7 @@ func (p *Pack) validateIn(dir string) error {
 
 	v.checkIdentity()
 	v.checkRoles()
+	v.checkMCPServers()
 	v.checkTools()
 	v.checkProvers()
 	v.checkEntities()
@@ -223,6 +225,48 @@ func (v *validator) isToolName(name string) bool {
 	return v.packToolNames[name]
 }
 
+// checkMCPServers re-applies the mcp.json invariants for in-memory packs
+// (Validate() must stand alone — wizard-generated manifests never round-trip
+// through Load). The loader already rejects malformed files; this pass covers
+// a Pack struct assembled programmatically and keeps the error taxonomy in
+// field-path form.
+func (v *validator) checkMCPServers() {
+	for _, name := range mcpServerNames(v.pack.MCPServers) {
+		s := v.pack.MCPServers[name]
+		field := fmt.Sprintf("mcpServers.%s", name)
+		if !mcpServerNameRe.MatchString(name) {
+			v.add(field, "name %q must match ^[A-Za-z][A-Za-z0-9_-]*$ (names become mcp__<name>__<tool>)", name)
+		}
+		switch s.Transport {
+		case MCPTransportStdio:
+			if s.Command == "" {
+				v.add(field, "transport stdio requires command")
+			}
+		case MCPTransportHTTP, MCPTransportSSE:
+			if s.URL == "" {
+				v.add(field, "transport %s requires url", s.Transport)
+			}
+		case "":
+			v.add(field, "transport is required (stdio|http|sse)")
+		default:
+			v.add(field, "unknown transport %q (want %s)", s.Transport, strings.Join(knownMCPTransports, "|"))
+		}
+		if s.Command != "" && s.URL != "" {
+			v.add(field, "command and url are mutually exclusive")
+		}
+	}
+}
+
+// mcpServerNames returns the sorted server names (deterministic error lines).
+func mcpServerNames(m map[string]MCPServerSpec) []string {
+	out := make([]string, 0, len(m))
+	for name := range m {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // --- tools ----------------------------------------------------------------
 
 func (v *validator) checkTools() {
@@ -241,6 +285,9 @@ func (v *validator) checkTools() {
 		case "mcp":
 			if t.MCPServer == "" {
 				v.add(field, "kind mcp requires mcpServer")
+			} else if _, ok := v.pack.MCPServers[t.MCPServer]; !ok {
+				v.add(field, "mcpServer %q is not declared in mcp.json (declared: %s)",
+					t.MCPServer, strings.Join(mcpServerNames(v.pack.MCPServers), ", "))
 			}
 			if t.MCPTool == "" {
 				v.add(field, "kind mcp requires mcpTool")

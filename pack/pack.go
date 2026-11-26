@@ -51,6 +51,11 @@ type Pack struct {
 	Guard      GuardSpec    `yaml:"guard,omitempty" json:"guard,omitempty"`
 	Tuning     TuningSpec   `yaml:"tuning,omitempty" json:"tuning,omitempty"`
 	Variables  []Variable   `yaml:"variables,omitempty" json:"variables,omitempty"`
+
+	// MCPServers comes from the sibling mcp.json (not pack.yaml — hence no
+	// yaml tag). Empty when the pack ships no mcp.json; tool specs of
+	// kind:mcp reference entries here by name (MCPServer field).
+	MCPServers map[string]MCPServerSpec `yaml:"-" json:"mcpServers,omitempty"`
 }
 
 type Requires struct {
@@ -268,6 +273,11 @@ func Load(dir string) (*Pack, error) {
 	if p.Name == "" || p.Version == "" {
 		return nil, fmt.Errorf("pack: name and version are required")
 	}
+	servers, err := loadMCPServers(dir)
+	if err != nil {
+		return nil, err
+	}
+	p.MCPServers = servers
 	return &p, nil
 }
 

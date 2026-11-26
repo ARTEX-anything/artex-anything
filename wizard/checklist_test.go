@@ -36,7 +36,7 @@ REVIEW CHECKLIST — verify each item before using this pack:
      in the surveyor's final summary).
 
 Next step — machine-check the pack against its own provers:
-  go run ./cmd/verify-pack -pack my-pack -workdir <workdir> -goal "<one golden task>"
+  go run ./cmd/artex verify -pack my-pack -workdir <workdir> -goal "<one golden task>"
 `
 	if got != want {
 		t.Fatalf("checklist drifted from the golden text.\ngot:\n%s\nwant:\n%s", got, want)
@@ -54,7 +54,7 @@ func TestPrintReviewChecklistCoversItemsAndPackDir(t *testing.T) {
 	for i, fragment := range []string{
 		"generated-pack and it passed pack.ValidatePack",
 		"1. Identity", "2. Prover", "3. Tools", "4. Guard", "5. Language", "6. Assumptions",
-		"go run ./cmd/verify-pack -pack generated-pack",
+		"go run ./cmd/artex verify -pack generated-pack",
 	} {
 		if !strings.Contains(got, fragment) {
 			t.Errorf("checklist missing item %d: %q", i+1, fragment)

@@ -187,8 +187,48 @@ All `tuning` fields are optional; zero/empty means "engine default" (the values 
 - `${ENV_VAR}` is **reserved for environment expansion** in tool commands and MCP config — never interpolated into prompts. Two namespaces, deliberately separated (Claude Code convention).
 - Resolution order (ARTEX mechanism, ported): DB override (if the host runs the DB-backed catalog) → pack file → engine default → raw fallback. Prompts are versioned wherever stored.
 
-## Variables & secrets
+## MCP servers (`mcp.json`)
 
+A **separate sibling file** — `pack.schema.json` covers only pack.yaml and
+carries no MCP keys. Format is Claude Code `.mcp.json`-compatible:
+
+```json
+{
+  "mcpServers": {
+    "repo-index": {"command": "./bin/indexer", "args": ["--port", "9"], "env": {"IDX_TOKEN": "t"}},
+    "web-search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer …"}},
+    "legacy-sse": {"url": "https://old.example.com/sse", "type": "sse", "insecure": false}
+  }
+}
+```
+
+- **Transports** — `stdio` | `http` | `sse`, inferred from shape when
+  absent: `command` present ⇒ stdio, `url` present ⇒ http; an explicit
+  `type` (or `transport`) key overrides (`sse` for servers speaking only the
+  2024-11-05 legacy transport; `http` is Streamable HTTP, 2025-06-18).
+- **`env` doubles as headers** for http/sse servers — one spec shape serves
+  both (a bearer token is `{"Authorization": "Bearer …"}`). The explicit
+  `headers` key is accepted as the HTTP spelling and merges **over** `env`.
+- **Exclusivity**: exactly one of `command`/`url` per server (a stdio server
+  may not carry a url and vice versa). `insecure: true` skips TLS
+  verification for self-signed remote endpoints.
+- **Names** must match `^[A-Za-z][A-Za-z0-9_-]*$` — each name is embedded
+  into `mcp__<name>__<tool>`, which must stay a valid tool identifier.
+- **`enabled`** (default `true`): a disabled server stays declared (tool
+  lists may reference it) but the engine never connects, and the server API
+  refuses refresh with 409.
+- **Load-time validation** (all failures are load errors naming the problem):
+  malformed JSON (including **duplicate keys** — json otherwise silently
+  keeps the last), missing transport shape, unknown transport, bad url
+  (absolute http/https only), invalid names, and more than 64 servers per
+  pack. An **absent** mcp.json is an empty map — packs predating MCP load
+  unchanged.
+- The packfest pass cross-references: a `tools[]` entry of `kind: mcp`
+  whose `mcpServer` is not declared here is a validation error.
+- `${ENV_VAR}` expansion is reserved for command args and header values at
+  runtime (same namespace as CLI tool commands — never prompts).
+
+## Variables & secrets
 - `secret: true` variables resolve **only from the environment** at runtime; they are never defaulted, never logged, never persisted by the loader.
 - Non-secret values live in `values.yaml` or the host's task config; `pack.yaml` declares the schema, values instantiate it (Helm split).
 - Loader validation: every `{{var}}` used in prompts/commands must be either engine-provided or declared in `variables` — otherwise the pack fails to load.

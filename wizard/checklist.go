@@ -37,6 +37,6 @@ REVIEW CHECKLIST — verify each item before using this pack:
      in the surveyor's final summary).
 
 Next step — machine-check the pack against its own provers:
-  go run ./cmd/verify-pack -pack %s -workdir <workdir> -goal "<one golden task>"
+  go run ./cmd/artex verify -pack %s -workdir <workdir> -goal "<one golden task>"
 `, packDir, packDir)
 }

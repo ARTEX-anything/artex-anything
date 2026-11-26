@@ -162,8 +162,52 @@ error listing every available pack by both name and directory.
 validation; never cached). Validation failures still list the pack with
 `valid:false` and one-line problems.
 
-## Jobs (wizard / interview / verify)
+## MCP registry
 
+The read-side view over every pack's `mcp.json` (see 01-pack-spec.md
+§MCP servers). The registry **never connects to servers on read** — it
+merges the declarations with the on-disk cache mirror at
+`<packdir>/.cache/mcp/<server>.json` (written by refresh/health), so a page
+load never spawns a stdio subprocess or hits a remote endpoint. Connects
+happen on demand only (refresh / health), bounded by a 45s timeout.
+
+Server DTO: `{"name","pack","dir","transport","enabled","url"?,"command"?,"tool_count","updated_at"?,"last_health"?}` —
+`pack` is the canonical pack.yaml name, `dir` the bundle directory;
+`tool_count`/`updated_at`/`last_health` come from the cache mirror (0 /
+absent = never refreshed). `last_health` is
+`{"ok","checked_at","error"?}`.
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/mcp` | — | `{"servers":[server…]}` (across every loadable pack) | — |
+| GET | `/api/mcp/tools?pack=&server=` | — | `{"pack","server","transport","updated_at","tools":[tool…],"count"}` — the cached list from the last refresh | 400 missing params; 404 unknown pack/server or no cache yet |
+| POST | `/api/mcp/{pack}/{server}/refresh` | — | 200 same shape as tools (freshly fetched; mirror written) | 404 unknown pack/server; **409 disabled server**; 502 connect/list failure (error message names the transport fault) |
+| GET | `/api/mcp/{pack}/{server}/health` | — | 200 `{"pack","server","ok","error"?,"checked_at","latency_ms"}` — **failures are data, not errors**: a dead server is `ok:false` with a structured `error`, never a 5xx | 404 unknown pack/server |
+
+`pack` accepts the canonical name or the bundle directory (the same dual
+resolution as `POST /api/tasks`). Cached tool rows are
+`{"name","description"?,"schema"?}` — `name` is the full `mcp__<server>__<tool>`
+identifier for http/sse tools, the remote tool name for stdio (the
+`mcp__` prefix is applied at engine assembly time).
+
+## Server logs
+
+Every `s.logf` line lands in a bounded in-memory ring (1000 entries,
+monotonic `seq` starting at 1) — the ring is a tail, evicted entries are
+gone (server logs have no durable ledger behind them, unlike activity rows).
+
+| Method | Path | Response |
+|---|---|---|
+| GET | `/api/logs/stream?since=<seq>` | **SSE**, frame shape `id: <seq>\ndata: {"seq","ts","line"}\n\n` |
+
+Same stream discipline as the activity stream: `Last-Event-ID` wins over
+`?since=` (auto-reconnect resumes exactly after it), subscribe-before-replay
+with seq-based dedup, `: ping` keep-alives, per-frame flush,
+`X-Accel-Buffering: no`. A slow consumer drops live entries (the ring is the
+source of truth — reconnect with the last `seq` to replay the gap it still
+holds).
+
+## Jobs (wizard / interview / verify)
 Jobs persist: each job mirrors its full state to
 `<DataDir>/jobs/<id>.json` (`{id, kind, status, created_at, params, log,
 result, error}`), so history survives a page refresh and a server restart.

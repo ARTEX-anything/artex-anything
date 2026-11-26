@@ -60,7 +60,7 @@ tuning:
 
 	// A human approves through the API; the run unblocks and the command
 	// executes.
-	body := fmt.Sprintf(`{"approve":true,"reason":"looked fine"}`)
+	body := `{"approve":true,"reason":"looked fine"}`
 	res := f.do("POST", fmt.Sprintf("/api/approvals/%d/decide", a.ID), body)
 	if res.Code != http.StatusOK {
 		t.Fatalf("decide: %d %s", res.Code, res.Body.String())

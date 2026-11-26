@@ -64,6 +64,7 @@ type Server struct {
 	auth  *authStore
 	jobs  *jobTable
 	logf  func(string, ...any)
+	ring  *logRing // every logf line, for GET /api/logs/stream
 }
 
 // Handler builds the server's HTTP handler (and the Server handle, for
@@ -81,6 +82,14 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 	logf := deps.Logf
 	if logf == nil {
 		logf = func(string, ...any) {}
+	}
+	// Mirror every server log line into the bounded ring behind
+	// GET /api/logs/stream; the configured sink still sees the original call.
+	ring := newLogRing()
+	sink := logf
+	logf = func(format string, args ...any) {
+		ring.append(fmt.Sprintf(format, args...))
+		sink(format, args...)
 	}
 	mgr := deps.Manager
 	if mgr == nil {
@@ -104,6 +113,7 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 		auth: loadAuth(deps.DataDir),
 		jobs: newJobTable(deps.DataDir),
 		logf: logf,
+		ring: ring,
 	}
 	return s.routes(), s, nil
 }
@@ -174,6 +184,13 @@ func (s *Server) routes() http.Handler {
 	// --- LLM config ---
 	mux.HandleFunc("GET /api/llm", s.requireAuth(s.handleLLMGet))
 	mux.HandleFunc("PUT /api/llm", s.requireAuth(s.handleLLMPut))
+
+	// --- MCP registry & server logs ---
+	mux.HandleFunc("GET /api/mcp", s.requireAuth(s.handleMCPRegistry))
+	mux.HandleFunc("GET /api/mcp/tools", s.requireAuth(s.handleMCPTools))
+	mux.HandleFunc("POST /api/mcp/{pack}/{server}/refresh", s.requireAuth(s.handleMCPRefresh))
+	mux.HandleFunc("GET /api/mcp/{pack}/{server}/health", s.requireAuth(s.handleMCPHealth))
+	mux.HandleFunc("GET /api/logs/stream", s.requireAuth(s.handleLogsStream))
 
 	// --- chat (HITL main role) ---
 	mux.HandleFunc("POST /api/chat", s.requireAuth(s.handleChat))
