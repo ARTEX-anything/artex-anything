@@ -227,7 +227,55 @@ carries no MCP keys. Format is Claude Code `.mcp.json`-compatible:
 - The packfest pass cross-references: a `tools[]` entry of `kind: mcp`
   whose `mcpServer` is not declared here is a validation error.
 - `${ENV_VAR}` expansion is reserved for command args and header values at
-  runtime (same namespace as CLI tool commands — never prompts).
+  runtime (same namespace as CLI tool commands — never prompts). Only the
+  `${VAR}` form expands (bare `$VAR` never does); an unset variable fails
+  the connect with a named error —
+  `environment variable X not set (referenced in mcp server "name" url)` —
+  and the pool's warn-once semantics cache it. Files always store the
+  raw template; the expanded value never persists anywhere.
+
+### User-level MCP servers (`<DataDir>/mcp_servers.json`)
+
+Beyond pack-scoped mcp.json, users configure servers that apply across ALL
+packs in the data directory's registry file — same envelope, one extra
+per-server field:
+
+```json
+{
+  "mcpServers": {
+    "z.ai-web-search-sse": {
+      "url": "https://api.z.ai/api/mcp/web_search/sse?Authorization=${ANTHROPIC_AUTH_TOKEN}"
+    },
+    "scoped": {"command": "npx", "args": ["-y", "srv"], "roles": ["worker"]}
+  }
+}
+```
+
+- **`roles`** scopes the server to a role subset (absent/empty = all
+  roles). Pack mcp.json rows may also carry it (additive), but only the
+  user registry makes per-role scoping meaningful across packs.
+- **Names** allow dots (`^[A-Za-z][A-Za-z0-9_.-]*$`) — Claude-Code-style
+  names (`z.ai-web-search-sse`) are the motivating case. Dots are sanitized
+  to `_` in the derived session tool name (`mcp__z_ai-web-search-sse__tool`)
+  because provider tool-name rules forbid them; the registry name itself is
+  unchanged everywhere else.
+- **Merge**: at engine-run/chat-turn pool build, the registry merges UNDER
+  the pack's mcp.json — on a name conflict the PACK server wins (pack
+  authors explicitly declared it) and one warning names the dropped user
+  row. The registry is re-read per run/turn, so CRUD edits apply without a
+  restart. User servers attach EAGERLY to every role they are scoped to
+  (no pack tool spec needed), routed through the run's guard policy.
+- **Secrets**: values are `${VAR}` templates expanded from the serve
+  process environment at connect time only — never at load/save/registry
+  read time. The CRUD API (see 03-server-api.md §MCP user registry) stores
+  and returns templates verbatim. There is deliberately no raw-secret
+  detection on write: the documented contract is "reference secrets as
+  `${VAR}`".
+- Same validation taxonomy as mcp.json (name regex minus dots, transport
+  inference + enum, command xor url, env/headers merge, duplicate-key
+  rejection, 64-server cap), atomic whole-file persistence
+  (write-temp-rename), and a broken registry degrades to "no user servers"
+  with a warning — never a failed run.
 
 ### Role visibility & attachment (`kind: mcp`)
 

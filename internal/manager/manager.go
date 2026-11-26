@@ -36,6 +36,7 @@ import (
 	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/internal/config"
 	"github.com/artex-anything/artex-anything/internal/packs"
 	"github.com/artex-anything/artex-anything/pack"
 
@@ -76,6 +77,13 @@ type Options struct {
 	// DataDir is the per-pack database root: DataDir/data/<pack>.db where
 	// <pack> is the canonical manifest name.
 	DataDir string
+	// UserMCPPath is the user-level MCP registry file
+	// (<DataDir>/mcp_servers.json; see internal/config). Empty = no user
+	// registry (pack mcp.json servers only). Loaded fresh per engine run
+	// and per chat turn so CRUD edits apply without a restart; a load error
+	// degrades to "no user servers" with a log line (a broken registry must
+	// never take existing runs down).
+	UserMCPPath string
 	// Model is the model name recorded on usage rows (attribution only).
 	Model string
 	// Concurrency caps live engine runs; <=0 uses DefaultConcurrency.
@@ -226,6 +234,26 @@ func (m *Manager) ResolvePack(ref string) (*pack.Pack, string, error) {
 // pack resolves (and caches) a pack bundle for a reference. Identity is the
 // pack.yaml `name`; bundle directories are storage locations only — the
 // resolution order lives in internal/packs.Resolve (exact dir-name match
+// userMCPServers loads the user-level MCP registry fresh on every call (so
+// CRUD edits apply to the next run/turn without a restart). Empty map when
+// no path is configured; a load failure degrades to empty with a log line —
+// a broken registry never takes existing runs down (the offending file is
+// fixed via the API or by hand, and the next load re-reads it).
+func (m *Manager) userMCPServers() map[string]pack.MCPServerSpec {
+	if m.opts.UserMCPPath == "" {
+		return nil
+	}
+	servers, err := config.LoadUserMCPServers(m.opts.UserMCPPath)
+	if err != nil {
+		m.logf("loading user MCP registry %s: %v (continuing without user servers)", m.opts.UserMCPPath, err)
+		return nil
+	}
+	if len(servers) == 0 {
+		return nil
+	}
+	return servers
+}
+
 // first for back-compat, then the manifest-name scan).
 func (m *Manager) pack(ref string) (*pack.Pack, string, error) {
 	m.mu.Lock()
@@ -451,6 +479,9 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, 
 		AskPolicy:      loop.AskQueue,
 		Approvals:      loop.StoreApprovalSink{Store: st},
 		Logf:           m.logf,
+		// User-level MCP registry (fresh read per run): merged under the
+		// pack's mcp.json in the run's MCP pool (pack wins on conflicts).
+		UserMCPServers: m.userMCPServers(),
 	}
 
 	m.mu.Lock()

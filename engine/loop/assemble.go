@@ -239,6 +239,11 @@ func (a *SessionAssembler) Assemble(ctx context.Context, graphTools []tool.CoreT
 		}
 	}
 
+	// User-level MCP servers (the global <DataDir>/mcp_servers.json
+	// registry): role-scoped, eager, failure-tolerant (see
+	// AssembleUserMCP in mcp.go).
+	a.AssembleUserMCP(ctx, seen, st)
+
 	// Attach locked names to their gating skills: a skill reveals + unlocks
 	// the locked tools of exactly the servers its mcps names.
 	if a.skills != nil {

@@ -54,6 +54,11 @@ type MCPServerSpec struct {
 	URL      string            `json:"url,omitempty"`
 	Insecure bool              `json:"insecure,omitempty"` // skip TLS verification (self-signed endpoints)
 	Enabled  bool              `json:"enabled"`
+	// Roles scopes the server to a role subset (empty/absent = all roles).
+	// Populated by the user-level MCP registry (<DataDir>/mcp_servers.json);
+	// pack-level mcp.json rows may also carry it (additive, parsed below).
+	// The pool/assembly reads it through roleMatches.
+	Roles []string `json:"roles,omitempty"`
 }
 
 // mcpJSONServer is one raw mcp.json row before defaults/inference.
@@ -66,6 +71,7 @@ type mcpJSONServer struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 	URL       string            `json:"url,omitempty"`
 	Insecure  bool              `json:"insecure,omitempty"`
+	Roles     []string          `json:"roles,omitempty"`
 	Enabled   *bool             `json:"enabled,omitempty"`
 }
 
@@ -104,6 +110,7 @@ func loadMCPServers(dir string) (map[string]MCPServerSpec, error) {
 			Insecure: row.Insecure,
 			URL:      row.URL,
 			Args:     row.Args,
+			Roles:    row.Roles,
 		}
 		if row.Command != nil {
 			spec.Command = strings.TrimSpace(*row.Command)

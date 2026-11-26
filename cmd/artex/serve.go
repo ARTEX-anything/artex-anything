@@ -34,13 +34,14 @@ var serveFn = serveWithServer
 // HTTP server (blocking until ListenAndServe returns).
 func serveWithServer(cfg *config.Config) error {
 	deps := server.Deps{
-		DataDir:  cfg.DataDir,
-		PacksDir: cfg.PacksDir(),
-		Addr:     cfg.ServerAddr,
-		Model:    cfg.Model,
-		BaseURL:  cfg.BaseURL,
-		Version:  Version,
-		WorkDir:  serveWorkDir(cfg),
+		DataDir:     cfg.DataDir,
+		PacksDir:    cfg.PacksDir(),
+		UserMCPPath: cfg.MCPServersPath(),
+		Addr:        cfg.ServerAddr,
+		Model:       cfg.Model,
+		BaseURL:     cfg.BaseURL,
+		Version:     Version,
+		WorkDir:     serveWorkDir(cfg),
 		NewProvider: func() (llm.Provider, error) {
 			return newProvider(cfg, "")
 		},

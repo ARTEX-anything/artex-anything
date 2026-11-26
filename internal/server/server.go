@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -29,6 +30,10 @@ var Version = "dev"
 type Deps struct {
 	// DataDir holds auth.json (and, via the manager, the per-pack DBs).
 	DataDir string
+	// UserMCPPath is the user-level MCP registry file
+	// (<DataDir>/mcp_servers.json — the CRUD API + the manager pools). Empty
+	// defaults to <DataDir>/mcp_servers.json.
+	UserMCPPath string
 	// PacksDir is the pack bundle root (packs page, wizard/interview jobs).
 	PacksDir string
 	// Addr is the listen address ("127.0.0.1:8080").
@@ -58,13 +63,14 @@ type Deps struct {
 
 // Server holds the handler dependencies.
 type Server struct {
-	deps  Deps
-	cfgMu sync.Mutex // guards deps.Model/BaseURL (PUT /api/llm vs GET)
-	mgr   *manager.Manager
-	auth  *authStore
-	jobs  *jobTable
-	logf  func(string, ...any)
-	ring  *logRing // every logf line, for GET /api/logs/stream
+	deps      Deps
+	cfgMu     sync.Mutex // guards deps.Model/BaseURL (PUT /api/llm vs GET)
+	userMCPMu sync.Mutex // serializes user-registry read-modify-write (PUT/DELETE)
+	mgr       *manager.Manager
+	auth      *authStore
+	jobs      *jobTable
+	logf      func(string, ...any)
+	ring      *logRing // every logf line, for GET /api/logs/stream
 }
 
 // Handler builds the server's HTTP handler (and the Server handle, for
@@ -75,6 +81,9 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 	}
 	if deps.PacksDir == "" {
 		deps.PacksDir = deps.DataDir
+	}
+	if deps.UserMCPPath == "" {
+		deps.UserMCPPath = filepath.Join(deps.DataDir, "mcp_servers.json")
 	}
 	if deps.Version != "" {
 		Version = deps.Version
@@ -97,6 +106,7 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 		mgr, err = manager.New(manager.Options{
 			PacksDir:    deps.PacksDir,
 			DataDir:     deps.DataDir,
+			UserMCPPath: deps.UserMCPPath,
 			Model:       deps.Model,
 			Concurrency: deps.Concurrency,
 			WorkDir:     deps.WorkDir,
@@ -188,6 +198,11 @@ func (s *Server) routes() http.Handler {
 	// --- MCP registry & server logs ---
 	mux.HandleFunc("GET /api/mcp", s.requireAuth(s.handleMCPRegistry))
 	mux.HandleFunc("GET /api/mcp/tools", s.requireAuth(s.handleMCPTools))
+	mux.HandleFunc("GET /api/mcp/user", s.requireAuth(s.handleMCPUserList))
+	mux.HandleFunc("PUT /api/mcp/user/{server}", s.requireAuth(s.handleMCPUserPut))
+	mux.HandleFunc("DELETE /api/mcp/user/{server}", s.requireAuth(s.handleMCPUserDelete))
+	mux.HandleFunc("POST /api/mcp/user/{server}/refresh", s.requireAuth(s.handleMCPUserRefresh))
+	mux.HandleFunc("GET /api/mcp/user/{server}/health", s.requireAuth(s.handleMCPUserHealth))
 	mux.HandleFunc("POST /api/mcp/{pack}/{server}/refresh", s.requireAuth(s.handleMCPRefresh))
 	mux.HandleFunc("GET /api/mcp/{pack}/{server}/health", s.requireAuth(s.handleMCPHealth))
 	mux.HandleFunc("GET /api/logs/stream", s.requireAuth(s.handleLogsStream))

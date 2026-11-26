@@ -171,18 +171,56 @@ merges the declarations with the on-disk cache mirror at
 load never spawns a stdio subprocess or hits a remote endpoint. Connects
 happen on demand only (refresh / health), bounded by a 45s timeout.
 
-Server DTO: `{"name","pack","dir","transport","enabled","url"?,"command"?,"tool_count","updated_at"?,"last_health"?}` —
+Server DTO: `{"name","pack","dir","transport","enabled","url"?,"command"?,"source","roles"?,"tool_count","updated_at"?,"last_health"?}` —
 `pack` is the canonical pack.yaml name, `dir` the bundle directory;
-`tool_count`/`updated_at`/`last_health` come from the cache mirror (0 /
-absent = never refreshed). `last_health` is
-`{"ok","checked_at","error"?}`.
+`source` is `"pack"` (mcp.json) or `"user"` (`<DataDir>/mcp_servers.json`,
+`pack:"user"`, `dir:""`); `tool_count`/`updated_at`/`last_health` come from
+the cache mirror (0 / absent = never refreshed). `last_health` is
+`{"ok","checked_at","error"?}`. `url`/`command` are **stored templates** —
+`${VAR}` expansion happens at connect time only. `roles` (user rows) is the
+role scoping (absent/empty = all roles).
+
+**Merge**: user servers appear alongside pack rows (each tagged with its
+`source`). A name declared by BOTH a pack and the user registry lists TWICE
+— the pack row is what every engine/chat pool actually connects (pack
+wins; the shadowed user row stays visible so the UI can flag it).
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
-| GET | `/api/mcp` | — | `{"servers":[server…]}` (across every loadable pack) | — |
+| GET | `/api/mcp` | — | `{"servers":[server…]}` (every loadable pack + the user registry, `source`-tagged) | — |
 | GET | `/api/mcp/tools?pack=&server=` | — | `{"pack","server","transport","updated_at","tools":[tool…],"count"}` — the cached list from the last refresh | 400 missing params; 404 unknown pack/server or no cache yet |
 | POST | `/api/mcp/{pack}/{server}/refresh` | — | 200 same shape as tools (freshly fetched; mirror written) | 404 unknown pack/server; **409 disabled server**; 502 connect/list failure (error message names the transport fault) |
 | GET | `/api/mcp/{pack}/{server}/health` | — | 200 `{"pack","server","ok","error"?,"checked_at","latency_ms"}` — **failures are data, not errors**: a dead server is `ok:false` with a structured `error`, never a 5xx | 404 unknown pack/server |
+
+## MCP user registry
+
+The user-level servers (across all packs; see 01-pack-spec.md §User-level
+MCP servers). Separate `/api/mcp/user/…` routes — chosen over overloading
+`{pack}` with a sentinel — so a user server resolves without a pack
+parameter and the two namespaces never collide (`user` would otherwise be a
+legal pack directory name). Tool mirrors live at
+`<DataDir>/.cache/mcp/<server>.json` (`"pack": "user"`).
+
+Registry DTO (values **as stored** — templates, never expanded):
+`{"name","transport","url"?,"command"?,"args"?,"env"?,"insecure"?,"roles"?,"enabled"}`
+(`env` is the merged env+headers set; `roles` absent/empty = all roles).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/mcp/user` | — | `{"servers":[registry-DTO…]}` — the whole registry as stored | 500 unreadable registry |
+| PUT | `/api/mcp/user/{server}` | registry DTO (`headers` merges over `env`; `enabled` default true; `transport`/`type` both accepted) | 200 the stored DTO (transport inference applied) | 400 validation failure (name regex `^[A-Za-z][A-Za-z0-9_.-]*$`, command xor url, transport enum, absolute http/https url, 64-server cap) |
+| DELETE | `/api/mcp/user/{server}` | — | `{"ok":true,"name"}` | 404 unknown name |
+| POST | `/api/mcp/user/{server}/refresh` | — | same shape as the pack refresh response (`"pack":"user"`) | 404 unknown; **409 disabled**; **409 unset `${VAR}`** (error names the variable — a config fault, distinct from connect failures); 502 connect/list failure |
+| GET | `/api/mcp/user/{server}/health` | — | 200 same shape as the pack health response (`"pack":"user"`) — connect failures are `ok:false` data | 404 unknown; **409 unset `${VAR}`** |
+
+`${VAR}` semantics: PUT passes templates through untouched; expansion uses
+the serve process environment at connect time only (pool + probes). The
+registry file on disk always contains the raw template — verified by test
+(`TestMCPUserZaiExampleTemplateOnDisk`). Raw-secret detection is
+deliberately NOT attempted: the documented contract is "reference secrets
+as `${VAR}`". A name conflict with a pack server is accepted (stored) but
+shadowed at connect time (pack wins) — the UI should surface it via the
+merged `/api/mcp` rows.
 
 `pack` accepts the canonical name or the bundle directory (the same dual
 resolution as `POST /api/tasks`). Cached tool rows are

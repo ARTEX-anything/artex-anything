@@ -13,13 +13,17 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/Autumn-27/norma/mcp"
+	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
 
+	"github.com/artex-anything/artex-anything/internal/config"
 	"github.com/artex-anything/artex-anything/internal/mcphttp"
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -59,11 +63,18 @@ type poolEntry struct {
 	err    error
 }
 
-// MCPPool lazily connects pack-declared MCP servers and caches each client
-// with its Tools result. Safe for concurrent use (workers assemble their
+// MCPPool lazily connects MCP servers and caches each client with its Tools
+// result. The server map is MERGED: the pack's mcp.json declarations plus
+// the user-level registry (Config.UserMCPServers — global across packs).
+// On a name conflict the PACK server wins (the user registry shadows
+// nothing a pack author explicitly declared); the constructor warns once
+// per conflicted name. Safe for concurrent use (workers assemble their
 // sessions in parallel).
 type MCPPool struct {
 	pack *pack.Pack
+	// user is the merged-under registry (pack wins on name conflicts — the
+	// conflicting rows are dropped here so resolution stays one lookup).
+	user map[string]pack.MCPServerSpec
 	// warn receives one persistent diagnostic per failed server (the loop
 	// journals it as a warning row; chat lands it on the transcript).
 	warn func(format string, args ...any)
@@ -75,17 +86,39 @@ type MCPPool struct {
 	closed  bool
 }
 
-// NewMCPPool builds an empty pool over a loaded pack. warn (may be nil)
-// receives connect-failure diagnostics; logf (may be nil) receives
-// informational lines.
+// NewMCPPool builds an empty pool over a loaded pack (no user registry).
+// warn (may be nil) receives connect-failure diagnostics; logf (may be nil)
+// receives informational lines.
 func NewMCPPool(p *pack.Pack, warn func(format string, args ...any), logf func(format string, args ...any)) *MCPPool {
-	return &MCPPool{
+	return NewMCPPoolFor(p, nil, warn, logf)
+}
+
+// NewMCPPoolFor builds a pool over the pack's mcp.json MERGED with the
+// user-level registry (user under pack — a pack server with the same name
+// takes precedence and the user row is dropped, with one warning). The user
+// map must already be loaded (Config.UserMCPServers; the manager loads
+// <DataDir>/mcp_servers.json fresh per run/turn so registry edits apply
+// without a restart).
+func NewMCPPoolFor(p *pack.Pack, user map[string]pack.MCPServerSpec, warn func(format string, args ...any), logf func(format string, args ...any)) *MCPPool {
+	merged := make(map[string]pack.MCPServerSpec, len(user))
+	for name, spec := range user {
+		if _, clash := p.MCPServers[name]; clash {
+			if warn != nil {
+				warn("user mcp server %q ignored: pack %q declares a server with the same name — pack wins", name, p.Name)
+			}
+			continue
+		}
+		merged[name] = spec
+	}
+	m := &MCPPool{
 		pack:    p,
+		user:    merged,
 		warn:    warn,
 		logf:    logf,
 		entries: map[string]*poolEntry{},
 		connect: defaultConnect,
 	}
+	return m
 }
 
 func (p *MCPPool) log(format string, args ...any) {
@@ -148,11 +181,16 @@ func (p *MCPPool) entry(ctx context.Context, server string) (*poolEntry, error) 
 
 // connectEntry runs the (uncached) connect + tools/list for one server.
 // Never fails the caller: every failure lands in the returned entry and is
-// journalled here exactly once.
+// journalled here exactly once. ${VAR} interpolation happens HERE — connect
+// time — never at load/save time, so registry files only ever store
+// templates and a changed environment applies on the next connect.
 func (p *MCPPool) connectEntry(ctx context.Context, server string) *poolEntry {
 	spec, ok := p.pack.MCPServers[server]
 	if !ok {
-		e := &poolEntry{err: fmt.Errorf("loop: mcp server %q is not declared in mcp.json", server)}
+		spec, ok = p.user[server]
+	}
+	if !ok {
+		e := &poolEntry{err: fmt.Errorf("loop: mcp server %q is not declared in mcp.json or the user MCP registry", server)}
 		p.warnf("%v", e.err)
 		return e
 	}
@@ -161,6 +199,13 @@ func (p *MCPPool) connectEntry(ctx context.Context, server string) *poolEntry {
 		p.warnf("%v", e.err)
 		return e
 	}
+	expanded, err := config.ExpandMCPServerSpec(spec)
+	if err != nil {
+		e := &poolEntry{err: fmt.Errorf("loop: %v", err)}
+		p.warnf("%v (its tools are unavailable this run)", e.err)
+		return e
+	}
+	spec = expanded
 	client, err := p.connect(ctx, spec)
 	if err != nil {
 		e := &poolEntry{err: fmt.Errorf("loop: connecting mcp server %q (%s): %v", server, spec.Transport, err)}
@@ -188,6 +233,102 @@ func (p *MCPPool) connectEntry(ctx context.Context, server string) *poolEntry {
 // defensive fallback, not a live path).
 func remoteToolName(server, name string) string {
 	return strings.TrimPrefix(name, "mcp__"+server+"__")
+}
+
+// --- ${VAR} interpolation at connect ------------------------------------------
+// (the expansion itself is config.ExpandMCPServerSpec — one implementation
+// shared with the server's refresh/health probes; only the wiring lives here)
+
+// --- user-level servers in sessions --------------------------------------------
+
+// userServerNames returns the merged pool's user-level server names, sorted
+// (deterministic tool ordering across sessions).
+func (p *MCPPool) userServerNames() []string {
+	out := make([]string, 0, len(p.user))
+	for name := range p.user {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// AssembleUserMCP attaches every user-level MCP server this role is scoped
+// to (Roles empty = all roles; roleMatches), connecting lazily through the
+// pool's failure-cached path. User tools are eager: the registry is a
+// deliberate user opt-in, so schemas advertise without a pack tool spec or
+// skill gate. ARTEX semantics hold — a server that fails to connect (bad
+// url, unset ${VAR}, dead endpoint) never fails the session: the pool has
+// already journalled the warning and the role assembles without it. A tool
+// name collision with an already-assembled name skips just that tool (pack
+// wins — the same precedence the pool applies on server names).
+func (a *SessionAssembler) AssembleUserMCP(ctx context.Context, seen map[string]bool, st *SessionTools) {
+	if a.pool == nil {
+		return
+	}
+	for _, server := range a.pool.userServerNames() {
+		spec := a.pool.user[server]
+		if !spec.Enabled {
+			continue
+		}
+		if !roleMatches(spec.Roles, a.role.Key) {
+			continue
+		}
+		entry, err := a.pool.entry(ctx, server)
+		if err != nil {
+			a.log("user mcp server %q skipped: %v", server, err)
+			continue
+		}
+		for _, remote := range sortedToolNames(entry.byName) {
+			full := "mcp__" + userToolServerPart(server) + "__" + remote
+			if seen[full] {
+				a.log("user mcp tool %q skipped: name already assembled (pack wins)", full)
+				continue
+			}
+			seen[full] = true
+			st.tools = append(st.tools, wrapUserMCPTool(full, entry.byName[remote], a.policy))
+		}
+	}
+}
+
+// userToolServerPart sanitizes a user server name for tool-name use. The
+// registry allows dots (Claude-Code-style names like "z.ai-web-search-sse"),
+// but provider tool-name rules do not — dots become underscores in the
+// derived mcp__<server>__<tool> session name (the registry name itself is
+// unchanged everywhere else).
+var userToolServerPart = strings.NewReplacer(".", "_").Replace
+
+// sortedToolNames lists one connected server's remote tool names sorted.
+func sortedToolNames(byName map[string]tool.CoreTool) []string {
+	out := make([]string, 0, len(byName))
+	for name := range byName {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// wrapUserMCPTool re-publishes one pool CoreTool under its full
+// mcp__<server>__<tool> name, routing permissions through the run's guard
+// policy (the same decide path pack mcp tools take). Schema and description
+// come from the remote tool.
+func wrapUserMCPTool(full string, remote tool.CoreTool, policy *guardPolicy) tool.CoreTool {
+	schema := remote.InputSchema()
+	if schema == nil {
+		schema = map[string]any{"type": "object"}
+	}
+	description := remote.Description()
+	return tool.Build(tool.Spec{
+		Name:        full,
+		Description: description,
+		Prompt:      description,
+		Schema:      schema,
+		Permissions: func(ctx context.Context, in json.RawMessage, _ permission.Context) permission.Decision {
+			return policy.decide(ctx, full, in)
+		},
+		Run: func(ctx context.Context, in json.RawMessage, tc *tool.ToolContext) (tool.Result, error) {
+			return remote.Call(ctx, in, tc)
+		},
+	})
 }
 
 // Close tears down every live connection (stdio children are killed by the

@@ -183,6 +183,11 @@ type Config struct {
 	// mcp.InProcessServer-backed dialers; hosts could add transports).
 	// nil = the real transports (stdio subprocess, Streamable HTTP, SSE).
 	MCPConnect func(ctx context.Context, spec pack.MCPServerSpec) (MCPDialer, error)
+	// UserMCPServers is the user-level MCP registry (the caller loads
+	// <DataDir>/mcp_servers.json fresh per run), merged UNDER
+	// Pack.MCPServers: pack wins on name conflicts, user servers scope by
+	// Roles (empty = all roles). nil = pack servers only.
+	UserMCPServers map[string]pack.MCPServerSpec
 }
 
 type tuned struct {
@@ -406,7 +411,7 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	// they never fail the run. Teardown happens in complete (normal settle)
 	// and here on every other exit path, so stdio children never outlive
 	// the run.
-	s.mcp = NewMCPPool(cfg.Pack, func(format string, args ...any) { s.warnTask(fmt.Sprintf(format, args...)) }, logf)
+	s.mcp = NewMCPPoolFor(cfg.Pack, cfg.UserMCPServers, func(format string, args ...any) { s.warnTask(fmt.Sprintf(format, args...)) }, logf)
 	if cfg.MCPConnect != nil {
 		s.mcp.connect = cfg.MCPConnect
 	}

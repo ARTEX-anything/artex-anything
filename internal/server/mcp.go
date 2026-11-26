@@ -17,6 +17,7 @@ import (
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/artex-anything/artex-anything/internal/config"
 	"github.com/artex-anything/artex-anything/internal/mcphttp"
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -51,16 +52,21 @@ type mcpCacheFile struct {
 	LastHealth *mcpHealthInfo `json:"last_health,omitempty"`
 }
 
-// mcpServerDTO is one registry entry on GET /api/mcp.
+// mcpServerDTO is one registry entry on GET /api/mcp. Source distinguishes
+// pack-declared servers (mcp.json) from user-level ones
+// (<DataDir>/mcp_servers.json); url/command are STORED templates — ${VAR}
+// expansion happens at connect time only.
 type mcpServerDTO struct {
 	Name       string         `json:"name"`
-	Pack       string         `json:"pack"` // canonical pack.yaml name
-	Dir        string         `json:"dir"`  // bundle directory under PacksDir
+	Pack       string         `json:"pack"` // canonical pack.yaml name ("user" for user-level rows)
+	Dir        string         `json:"dir"`  // bundle directory under PacksDir ("" for user rows)
 	Transport  string         `json:"transport"`
 	Enabled    bool           `json:"enabled"`
 	URL        string         `json:"url,omitempty"`
 	Command    string         `json:"command,omitempty"`
-	ToolCount  int            `json:"tool_count"` // from the cache mirror (0 = never refreshed)
+	Source     string         `json:"source"`          // "pack" | "user"
+	Roles      []string       `json:"roles,omitempty"` // user rows: role scoping (empty = all roles)
+	ToolCount  int            `json:"tool_count"`      // from the cache mirror (0 = never refreshed)
 	UpdatedAt  *time.Time     `json:"updated_at,omitempty"`
 	LastHealth *mcpHealthInfo `json:"last_health,omitempty"`
 }
@@ -141,6 +147,7 @@ func (s *Server) handleMCPRegistry(w http.ResponseWriter, r *http.Request) {
 				Enabled:   spec.Enabled,
 				URL:       spec.URL,
 				Command:   spec.Command,
+				Source:    "pack",
 			}
 			if cache, err := readMCPCache(dir, name); err == nil {
 				dto.ToolCount = len(cache.Tools)
@@ -151,6 +158,7 @@ func (s *Server) handleMCPRegistry(w http.ResponseWriter, r *http.Request) {
 			out = append(out, dto)
 		}
 	}
+	out = s.mergeUserMCPRegistry(out)
 	writeJSON(w, http.StatusOK, map[string]any{"servers": out})
 }
 
@@ -326,6 +334,12 @@ type mcpConnector interface {
 }
 
 func (s *Server) mcpConnect(ctx context.Context, spec pack.MCPServerSpec) (mcpConnector, error) {
+	// ${VAR} templates expand here — connect time — for pack and user
+	// servers alike; files and registry responses always carry templates.
+	spec, err := config.ExpandMCPServerSpec(spec)
+	if err != nil {
+		return nil, err
+	}
 	switch spec.Transport {
 	case pack.MCPTransportStdio:
 		c, err := mcp.NewStdioClient(ctx, spec.Name, spec.Command, spec.Env, spec.Args...)

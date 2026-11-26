@@ -168,9 +168,11 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 	policy := loop.NewGuardPolicy(eval, loop.AskQueue, loop.StoreApprovalSink{Store: st}, taskID, m.logf)
 
 	// Per-turn MCP pool (D1): one connection per referenced server for this
-	// turn, closed when the turn ends (stdio children killed).
+	// turn, closed when the turn ends (stdio children killed). The user-level
+	// registry merges under the pack's mcp.json (pack wins on conflicts) and
+	// is loaded fresh per turn, so CRUD edits apply immediately.
 	warn := m.chatWarn(taskID)
-	pool := loop.NewMCPPool(p, warn, m.logf)
+	pool := loop.NewMCPPoolFor(p, m.userMCPServers(), warn, m.logf)
 	defer pool.Close()
 
 	role := loop.RoleFor(p, "main")
