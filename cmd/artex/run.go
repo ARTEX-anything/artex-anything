@@ -1,25 +1,10 @@
 package main
 
-// run.go — `artex run`: the golden-task runner (absorbs cmd/golden
-// verbatim, plus -json for scripting).
-//
-// Flag map vs cmd/golden (all carried over, same meanings and defaults):
-//
-//	-goal    task goal (default: "Make `go test ./...` pass in the target
-//	         repository.")
-//	-pack    domain pack dir OR pack.yaml name (resolved under PacksDir);
-//	         default chain now: flag > $ARTEX_PACK_DIR >
-//	         the init-seeded <DataDir>/packs/dev > ./examples/dev
-//	-workdir target repository; default: $ARTEX_WORKDIR, else
-//	         <pack>/testdata/tinyrepo (unchanged)
-//	-sqlite  database path; default is now per-pack: <DataDir>/data/<pack>.db
-//	         (was: a fresh temp file per invocation)
-//	-timeout wall-clock budget (0 = unbounded; unchanged)
-//	-model   model id; default chain: flag > $ARTEX_MODEL > config.json
-//	         Model > engine.DefaultModel
-//	-json    NEW: print ONLY the engine.EngineResult JSON on stdout (human
-//	         progress goes to stderr) so scripts can consume the result
-//	         directly. Without -json, output is identical to cmd/golden.
+// run.go — `artex run`: drive one golden task through the engine loop on a
+// target repository. Without -json, human progress streams to stdout and a
+// verdict line summarizes the outcome; with -json, stdout carries exactly
+// one engine.EngineResult document (progress moves to stderr) so scripts
+// never have to scrape text. See the flag help for per-flag defaults.
 
 import (
 	"context"
@@ -217,7 +202,7 @@ func executeRun(o executeRunOpts) (engine.EngineResult, string, error) {
 }
 
 // printRunResult writes the human result block: the engine result plus the
-// per-intent trail (mirrors cmd/golden's output).
+// per-intent trail.
 func printRunResult(out io.Writer, st store.GraphStore, ctx context.Context, taskID int64, res engine.EngineResult) {
 	fmt.Fprintln(out, "\n=== engine result ===")
 	b, _ := json.MarshalIndent(res, "", "  ")
@@ -233,8 +218,7 @@ func printRunResult(out io.Writer, st store.GraphStore, ctx context.Context, tas
 	}
 }
 
-// reportRunResult applies cmd/golden's success oracle and prints the
-// verdict line. Success: goal_met with at least one goal verified, or the
+// reportRunResult applies the success oracle and prints the verdict line. Success: goal_met with at least one goal verified, or the
 // goalless-done path (task legitimately has nothing to do). Everything else
 // — error, timeout, max_rounds — exits 1 with the reason.
 func reportRunResult(stdout, stderr io.Writer, jsonOut bool, res engine.EngineResult, packName string) error {

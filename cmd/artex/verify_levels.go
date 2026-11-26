@@ -1,9 +1,7 @@
 package main
 
-// verify_levels.go — the Phase-4 smoke-test gate (ported verbatim from
-// cmd/verify-pack/levels.go — the finalizer deletes the original; keep the
-// two behaviorally identical until then). A generated pack must prove it
-// can run before a human reviews it:
+// verify_levels.go — the `artex verify` smoke-test gate. A generated pack
+// must prove it can run before a human reviews it:
 //
 //	L0 structural   — pack.Load + pack.ValidatePack + tool-resolution
 //	                  spot-checks (role tools must resolve to the engine
@@ -74,9 +72,8 @@ type Options struct {
 	// Stdout receives the report; nil discards.
 	Stdout io.Writer
 	// Provider, when non-nil, replaces the environment-built provider
-	// (cmd/artex: tests inject a fake; the CLI passes nil). Deviation from
-	// the cmd/verify-pack original, added so the gate is testable without
-	// network access above L0.
+	// (tests inject a fake; the CLI passes nil), so the gate is testable
+	// without network access above L0.
 	Provider llm.Provider
 }
 
@@ -391,7 +388,7 @@ func dirExists(path string) bool {
 
 // level2 drives one real golden task through the engine loop against the
 // target repository, streaming the engine log, then prints the result and
-// the per-intent trail (mirroring cmd/golden). PASS iff the run settles as
+// the per-intent trail. PASS iff the run settles as
 // goal_met with at least one goal verified.
 func level2(ctx context.Context, o Options, p *pack.Pack, provider llm.Provider, out io.Writer) (engine.EngineResult, []string, error) {
 	if o.Timeout > 0 {
@@ -433,7 +430,7 @@ func level2(ctx context.Context, o Options, p *pack.Pack, provider llm.Provider,
 		WorkDir:  o.WorkDir,
 		Tuning:   p.Tuning,
 		// The smoke task's goal is verifiable (pack goalTemplate prover);
-		// seed it so the run can settle goal_met, mirroring cmd/golden.
+		// seed it so the run can settle goal_met.
 		SeedOriginGoal: true,
 		Logf:           func(f string, a ...any) { fmt.Fprintf(out, "[engine] "+f+"\n", a...) },
 	})

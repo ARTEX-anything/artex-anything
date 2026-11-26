@@ -36,11 +36,11 @@ import (
 	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/provers"
 	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/engine/textutil"
 	"github.com/artex-anything/artex-anything/pack"
 )
 
-// AbortCause names why the engine cancelled agent runs (ARTEX
-// agent/cancelcause.go pattern, trimmed to Phase-2 causes).
+// AbortCause names why the engine cancelled agent runs.
 type AbortCause struct {
 	Code  string
 	Short string
@@ -69,7 +69,7 @@ var (
 		Text: "engine infrastructure error; task failed"}
 )
 
-// Tuning defaults (ARTEX values; docs/design/00-domainpack.md §4). The
+// Tuning defaults (docs/design/00-domainpack.md §4). The
 // heartbeat default here is 60s — Phase 2 runs small tasks; the pack schema
 // default of 600s applies when a pack explicitly wants long heartbeats.
 const (
@@ -107,8 +107,8 @@ const settleGrace = 2 * time.Second
 
 // Config configures one engine run over one pre-created task.
 //
-// The task must already exist: the caller (e.g. cmd/golden) calls
-// store.CreateTask and passes TaskID — Run does not create it. graphtools
+// The task must already exist: the caller calls store.CreateTask and
+// passes TaskID — Run does not create it. graphtools
 // seeds the origin fact if absent.
 type Config struct {
 	// Pack is the loaded domain pack.
@@ -132,7 +132,7 @@ type Config struct {
 	// MaxRounds caps planner rounds; <=0 uses DefaultMaxRounds (25).
 	MaxRounds int
 	// Tuning carries the pack's engine constants; zero values fall back to
-	// the ARTEX defaults above.
+	// the defaults above.
 	Tuning pack.TuningSpec
 	// PlannerWakePolicy overrides Tuning.PlannerWakePolicy when set:
 	// "fixed" (every heartbeat tick wakes the planner) or "adaptive"
@@ -144,7 +144,7 @@ type Config struct {
 	// graph has none (criteria=task goal, prover=pack goalTemplate.prover),
 	// so the run can settle as goal_met instead of a goalless stop that
 	// verifies nothing. Off by default: callers that drive tasks from free
-	// text goals (e.g. cmd/golden) opt in; goalless exploration tasks keep
+	// text goals opt in; goalless exploration tasks keep
 	// their no-goal semantics.
 	SeedOriginGoal bool
 	// Logf receives progress logs; nil defaults to the standard logger.
@@ -374,7 +374,7 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 			if _, err := cfg.Store.AddNode(ctx, cfg.TaskID, "goal", payload, 0, "open", "origin"); err != nil {
 				logf("seeding origin goal: %v", err)
 			} else {
-				logf("seeded origin goal: %s", truncRunes(s.taskGoal, 120))
+				logf("seeded origin goal: %s", textutil.TruncRunes(s.taskGoal, 120))
 			}
 		}
 	}
@@ -527,9 +527,8 @@ func (s *state) failInfra(err error) {
 	s.logf("error channel full; infrastructure error #%d never reached the planner (surfaced on the settle line)", n)
 }
 
-// rearmHeartbeat drains and resets the heartbeat timer (ARTEX
-// resetPlannerTimer). Used after every wake and after a skipped adaptive
-// heartbeat tick.
+// rearmHeartbeat drains and resets the heartbeat timer. Used after every
+// wake and after a skipped adaptive heartbeat tick.
 func rearmHeartbeat(t *time.Timer, d time.Duration) {
 	if !t.Stop() {
 		select {
@@ -562,9 +561,8 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 	var pending []engine.DoneEvent
 	rounds := 0
 
-	// Seed round (ARTEX Run kicks the first plan unless the frontier is
-	// already populated): a fresh task has no events and no heartbeat due,
-	// so the first wake happens here, unconditionally.
+	// Seed round: a fresh task has no events and no heartbeat due, so the
+	// first wake happens here, unconditionally.
 	if done, res, rerr := s.wake(ctx, nil, true, &rounds); done {
 		return res, rerr
 	}
@@ -585,7 +583,7 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 		case ev := <-s.doneCh:
 			pending = append(pending, ev)
 			// Debounce: coalesce the burst of completions into one round
-			// (ARTEX runRound drain window; fixed from drain start).
+			// (fixed window from drain start).
 			timer := time.NewTimer(s.tuning.debounce)
 		drain:
 			for {
@@ -635,7 +633,6 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 			events = nil
 		}
 
-		// Re-arm the heartbeat after every wake (ARTEX resetPlannerTimer).
 		rearmHeartbeat(heartbeat, s.tuning.heartbeat)
 
 		done, res, rerr := s.wake(ctx, events, false, &rounds)
@@ -657,7 +654,7 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 		return true, s.complete(ctx, engine.TerminalGoalMet, "done", AbortGoalMet), nil
 	}
 
-	// 2. Goalless branch (ARTEX runRound): no open goal at all. On the very
+	// 2. Goalless branch: no open goal at all. On the very
 	// first wake we still force one planner round (the seed round — the
 	// planner turns the task description into goals/intents).
 	active, _ := s.store.HasActiveIntent(ctx, s.cfg.TaskID)
@@ -777,7 +774,7 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 }
 
 // sweepRunningIntents CASes every intent still in state `running` to
-// `stopped` (the existing ARTEX terminal taxonomy — no new state). Called
+// `stopped` (no new state). Called
 // from complete after the worker pool has been cancelled and its settle
 // grace expired: a `running` intent at this point belongs to a worker that
 // will never return (cancelled mid-intent, or stuck in a ctx-ignoring
@@ -825,7 +822,7 @@ func (s *state) queueHint(text string) {
 		return
 	}
 	s.hints = append(s.hints, text)
-	s.logf("hint received: %s", truncRunes(text, 120))
+	s.logf("hint received: %s", textutil.TruncRunes(text, 120))
 }
 
 // takeHints drains the pending hints (single consumer).
@@ -1012,14 +1009,6 @@ func runCommand(ctx context.Context, argv []string, dir string, timeout time.Dur
 	return out, nil
 }
 
-func truncRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n]) + " …(truncated)"
-}
-
 func firstLine(s string) string {
 	if i := strings.IndexByte(s, '\n'); i >= 0 {
 		return s[:i]
@@ -1037,7 +1026,7 @@ func nodeSummary(n engine.Node) string {
 	}
 	if len(n.Payload) > 0 {
 		if b, err := json.Marshal(n.Payload); err == nil {
-			return truncRunes(string(b), 200)
+			return textutil.TruncRunes(string(b), 200)
 		}
 	}
 	return "?"

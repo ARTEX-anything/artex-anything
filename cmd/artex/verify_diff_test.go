@@ -1,5 +1,9 @@
 package main
 
+// Tests for the exemplar-vs-target review diff engine (verify_diff.go,
+// ported verbatim from cmd/verify-pack's diff.go; these tests ported with
+// it, expectations unchanged).
+
 import (
 	"bytes"
 	"fmt"
@@ -10,12 +14,12 @@ import (
 	"time"
 )
 
-func lines(s string) []string {
+func diffLines(s string) []string {
 	return strings.Split(strings.TrimRight(s, "\n"), "\n")
 }
 
 func TestLineDiffIdentical(t *testing.T) {
-	a := lines("one\ntwo\nthree")
+	a := diffLines("one\ntwo\nthree")
 	ops := lineDiff(a, a)
 	if added, removed := diffCounts(ops); added != 0 || removed != 0 {
 		t.Fatalf("identical inputs produced +%d/-%d ops", added, removed)
@@ -26,8 +30,8 @@ func TestLineDiffIdentical(t *testing.T) {
 }
 
 func TestLineDiffKnownChange(t *testing.T) {
-	a := lines("alpha\nbeta\ngamma\ndelta\nepsilon")
-	b := lines("alpha\nbeta\nGAMMA\ndelta\nepsilon\nzeta")
+	a := diffLines("alpha\nbeta\ngamma\ndelta\nepsilon")
+	b := diffLines("alpha\nbeta\nGAMMA\ndelta\nepsilon\nzeta")
 	ops := lineDiff(a, b)
 	added, removed := diffCounts(ops)
 	if added != 2 || removed != 1 { // gamma→GAMMA counts -1/+1, zeta +1
@@ -53,16 +57,16 @@ func TestLineDiffKnownChange(t *testing.T) {
 
 func TestSplitHunksMergesCloseChanges(t *testing.T) {
 	// Changes two lines apart share context, so they must merge into one hunk.
-	a := lines("l1\nl2\nl3\nl4\nl5\nl6\nl7")
-	b := lines("L1\nl2\nl3\nl4\nl5\nl6\nL7")
+	a := diffLines("l1\nl2\nl3\nl4\nl5\nl6\nl7")
+	b := diffLines("L1\nl2\nl3\nl4\nl5\nl6\nL7")
 	ops := lineDiff(a, b)
 	hunks := splitHunks(ops, 3)
 	if len(hunks) != 1 {
 		t.Fatalf("close changes produced %d hunks, want 1 (merged through context)", len(hunks))
 	}
 	// Changes far apart stay separate hunks.
-	c := lines("A1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12")
-	d := lines("a1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nB12")
+	c := diffLines("A1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12")
+	d := diffLines("a1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nB12")
 	hunks = splitHunks(lineDiff(c, d), 1)
 	if len(hunks) != 2 {
 		t.Fatalf("distant changes produced %d hunks, want 2", len(hunks))

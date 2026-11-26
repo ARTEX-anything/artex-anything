@@ -43,9 +43,8 @@ func testHome(t *testing.T) {
 	}
 }
 
-// testRepoRoot resolves the repo root from this source file (the same
-// test-only trick as cmd/verify-pack) so the wizard smoke test can reach
-// examples/surveys from any cwd.
+// testRepoRoot resolves the repo root from this source file so the wizard
+// smoke test can reach examples/surveys from any cwd.
 func testRepoRoot(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
@@ -330,17 +329,16 @@ func packDevPath(t *testing.T, cfg *config.Config) string {
 	return cfg.PackDir("dev")
 }
 
-// TestRunTinyrepoGoldenLive is the live flagship: the exact cmd/golden demo
+// TestRunTinyrepoGoldenLive is the live flagship: the golden demo
 // (goal: make `go test ./...` pass on tinyrepo) through the seeded pack,
 // asserting the golden success oracle (goal_met, goals 1/1) and the -json
 // document.
 //
-// Opt-in, like cmd/verify-pack's documented level-2 invocation: it needs a
-// working provider (ANTHROPIC_AUTH_TOKEN) AND an explicit ARTEX_LIVE_GOLDEN=1
-// — a bare `go test ./...` on a token-bearing machine must not go red on
-// LLM pacing (the engine's planner/prover rounds are model-speed dependent;
-// the 20-minute budget matches verify-pack's documented L2 window, and even
-// that is not a hard guarantee of goal_met). When run, give go test a
+// Opt-in: it needs a working provider (ANTHROPIC_AUTH_TOKEN) AND an
+// explicit ARTEX_LIVE_GOLDEN=1 — a bare `go test ./...` on a token-bearing
+// machine must not go red on LLM pacing (the engine's planner/prover rounds
+// are model-speed dependent; the 20-minute budget matches the documented L2
+// window, and even that is not a hard guarantee of goal_met). When run, give go test a
 // matching budget: ARTEX_LIVE_GOLDEN=1 go test -timeout 30m ./cmd/artex/
 func TestRunTinyrepoGoldenLive(t *testing.T) {
 	if os.Getenv("ANTHROPIC_AUTH_TOKEN") == "" {
@@ -431,12 +429,6 @@ func TestInterviewDispatchSmoke(t *testing.T) {
 type interviewAnswersProvider struct {
 	mu    sync.Mutex
 	calls int
-}
-
-func (p *interviewAnswersProvider) callsSoFar() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.calls
 }
 
 // interviewTurn returns the scripted turn for call n (1-based).
@@ -657,8 +649,8 @@ func TestResolvePackDirFlagWins(t *testing.T) {
 	}
 }
 
-// resolvePackDir: $ARTEX_PACK_DIR beats the seeded pack (legacy env keeps
-// working for the absorbed CLIs' users).
+// resolvePackDir: $ARTEX_PACK_DIR beats the seeded pack (the legacy env
+// keeps working).
 func TestResolvePackDirEnvBeatsSeeded(t *testing.T) {
 	cfg := initTempLayout(t)
 	envPack := t.TempDir()
@@ -685,8 +677,8 @@ func TestResolvePackDirSeededBeatsSourceCheckout(t *testing.T) {
 	}
 }
 
-// resolveDefaultDir: the cwd-relative fallback (ported cmd/golden behavior)
-// still anchors to the working directory, never the source tree.
+// resolveDefaultDir: the cwd-relative fallback anchors to the working
+// directory, never the source tree.
 func TestResolveDefaultDirCwdFallback(t *testing.T) {
 	testHome(t)
 	wd := t.TempDir()

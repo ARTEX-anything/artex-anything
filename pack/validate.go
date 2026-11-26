@@ -101,6 +101,7 @@ func (p *Pack) validateIn(dir string) error {
 	v.checkGuard()
 	v.checkEnrichment()
 	v.checkTuning()
+	v.checkReservedVocabulary()
 
 	if len(v.problems) == 0 {
 		return nil
@@ -436,6 +437,39 @@ func (v *validator) checkGuard() {
 		if r.Match.Tool == "" && r.Match.Input == "" {
 			v.add(field, "match must set tool and/or input")
 		}
+	}
+}
+
+// checkReservedVocabulary rejects pack-declared names that collide with the
+// engine-reserved vocabularies (docs/design/00-domainpack.md §6). Node
+// kinds, edge relations, and the intent state machine are engine-owned
+// namespaces: a tool or prover named like a node kind would shadow the
+// reasoning graph's vocabulary in prompts and role tool lists; an
+// extraRelations entry duplicating a reserved relation is ambiguity, not
+// extension (extras are appended to the reserved set); and the intent state
+// machine is documented as non-extendable (see NodeSpec.StateExtensions).
+func (v *validator) checkReservedVocabulary() {
+	for i, t := range v.pack.Tools {
+		if contains(ReservedNodeKinds, t.Name) {
+			v.add(fmt.Sprintf("tools[%d] (%s)", i, t.Name),
+				"name %q collides with the engine-reserved node-kind vocabulary (rename the tool)", t.Name)
+		}
+	}
+	for i, pr := range v.pack.Provers {
+		if contains(ReservedNodeKinds, pr.Name) {
+			v.add(fmt.Sprintf("provers[%d] (%s)", i, pr.Name),
+				"name %q collides with the engine-reserved node-kind vocabulary (rename the prover)", pr.Name)
+		}
+	}
+	for i, rel := range v.pack.Domain.Edges.ExtraRelations {
+		if contains(ReservedEdgeRels, rel) {
+			v.add(fmt.Sprintf("domain.edges.extraRelations[%d]", i),
+				"relation %q is engine-reserved (extras are appended to the reserved set; duplicates are rejected)", rel)
+		}
+	}
+	if _, ok := v.pack.Domain.Nodes.StateExtensions["intent"]; ok {
+		v.add("domain.nodes.stateExtensions",
+			`"intent" is engine-reserved: the intent state machine cannot be extended`)
 	}
 }
 

@@ -1,18 +1,9 @@
-// usage.go: token-usage accounting (Stage A).
-//
-// WithUsageTracking wraps the run's llm.Provider so every model call —
-// planner sessions, worker sessions, and the judge prover's direct calls —
-// is journalled as one usage ledger row (an activity row of kind "usage")
-// plus the matching usage Event carrying the row id.
-//
-// Attribution: the calling session's role travels in the context
-// (WithRole; planner | worker-N | judge), so concurrent workers cannot
-// cross-tag each other's rows — each Prompt call carries its own context,
-// and the decorator reads the role off the context it was invoked with.
-//
-// Model name: llm.CompletionRequest carries no model and the Provider
-// interface exposes none, so the model is an explicit argument (Config.
-// Model; "unknown" when unset).
+// usage.go: token-usage accounting. WithUsageTracking wraps the run's
+// llm.Provider so every model call — planner sessions, worker sessions,
+// and the judge prover's direct calls — is journalled as one usage ledger
+// row (an activity row of kind "usage") plus the matching usage Event
+// carrying the row id. Attribution and the model name are documented on
+// WithRole and WithUsageTracking.
 package loop
 
 import (
@@ -30,8 +21,9 @@ import (
 type roleKey struct{}
 
 // WithRole tags ctx with the session role (planner | worker-N | judge).
-// The role is what usage rows are attributed to; without it a usage row
-// would be indistinguishable from another session's.
+// The role is what usage rows are attributed to; each Prompt call carries
+// its own context and the decorator reads the role off the context it was
+// invoked with, so concurrent workers cannot cross-tag each other's rows.
 func WithRole(ctx context.Context, role string) context.Context {
 	if role == "" {
 		return ctx
@@ -57,6 +49,10 @@ const defaultUsageRole = "engine"
 // with the model name and the call's token counts. The context emit
 // receives is the call's context (carry the session role with WithRole).
 // A call reporting an all-zero Usage (some test fakes) is not journalled.
+//
+// Model: llm.CompletionRequest carries no model and the Provider
+// interface exposes none, so the model is an explicit argument (Config.
+// Model; "unknown" when unset) — attribution only.
 func WithUsageTracking(p llm.Provider, model string, emit func(ctx context.Context, d UsageDetail)) llm.Provider {
 	if p == nil {
 		return nil

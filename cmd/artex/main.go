@@ -9,10 +9,6 @@
 //	artex serve       HTTP server + API (wired via the serveFn seam)
 //	artex version     print the build version
 //
-// It absorbs the four Phase 2-4 CLIs (cmd/golden, cmd/wizard,
-// cmd/interview, cmd/verify-pack) with flag-compatible subcommands; see
-// each subcommand's file for the flag map against its predecessor.
-//
 // Configuration resolves through internal/config: defaults <
 // <DataDir>/config.json < ARTEX_* environment < command-line flags.
 package main

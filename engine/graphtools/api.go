@@ -67,8 +67,7 @@ type GraphTools struct {
 	deps   Deps
 
 	// ownerNode is the intent node this view's write tools attribute
-	// yields/anchors to. It is 0 on the parent and pinned on worker-scoped
-	// views (ForWorker); it is never mutated after construction.
+	// yields/anchors to: 0 on the parent, pinned on ForWorker views.
 	ownerNode int64
 	counts    *writeCounters
 }

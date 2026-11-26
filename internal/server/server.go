@@ -5,13 +5,6 @@
 // Contract snapshot for the frontend: docs/design/03-server-api.md (CP3) —
 // every endpoint there has a handler here, and a route-list test keeps the
 // two from drifting.
-//
-// Config adapter note (Stage B): B1's internal/config lands in parallel, so
-// this package is config-agnostic — it consumes a Deps struct of primitives
-// (DataDir, PacksDir, Addr, Model, BaseURL). cmd/artex/serve maps
-// config.Config → Deps: DataDir←DataDir, Addr←ServerAddr, Model←Model,
-// BaseURL←BaseURL, PacksDir←PacksDir(), plus Manager built via
-// manager.New(manager.Options{...DBPath: cfg.DBPath}).
 package server
 
 import (
@@ -32,7 +25,7 @@ import (
 var Version = "dev"
 
 // Deps carries the server's configuration as primitives — deliberately
-// config-package-agnostic (see the package comment for the adapter mapping).
+// config-package-agnostic (cmd/artex/serve maps config.Config onto it).
 type Deps struct {
 	// DataDir holds auth.json (and, via the manager, the per-pack DBs).
 	DataDir string

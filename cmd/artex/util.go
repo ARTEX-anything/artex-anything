@@ -32,16 +32,9 @@ func newFlagSet(name string) *flag.FlagSet {
 	return fs
 }
 
-// parseFlags parses args on fs, mapping flag.ErrHelp through unchanged
-// (mainExit turns it into exit 0).
-func parseFlags(fs *flag.FlagSet, args []string) error {
-	return fs.Parse(args)
-}
-
 // resolveDefaultDir resolves a directory argument: an explicit (flag) value
 // wins, then the environment variable, then defaultRel — returned verbatim
-// when absolute, else joined under the current working directory. Ported
-// from cmd/golden (and cmd/verify-pack's identical copy) with one fix: an
+// when absolute, else joined under the current working directory. An
 // absolute default (the pack-relative tinyrepo default is absolute whenever
 // the pack dir is) must not be filepath.Join'd onto the cwd, which would
 // splice an absolute path into a relative one. Defaults come from the
@@ -66,10 +59,10 @@ func resolveDefaultDir(val, envKey, defaultRel string) (string, error) {
 
 // resolvePackDir resolves a domain-pack directory for -pack / -exemplar
 // style flags: an explicit flag value wins, then $ARTEX_PACK_DIR (the
-// legacy env the absorbed CLIs document), then the exemplar pack `artex
-// init` seeds into <DataDir>/packs/dev, then ./examples/dev under the cwd
-// (source checkouts). An explicit "-" means "no default" (verify's
-// -exemplar - skips the diff); callers handle that before calling.
+// legacy env), then the exemplar pack `artex init` seeds into
+// <DataDir>/packs/dev, then ./examples/dev under the cwd (source
+// checkouts). An explicit "-" means "no default" (verify's -exemplar -
+// skips the diff); callers handle that before calling.
 //
 // A flag/env value that is not an existing directory is additionally tried
 // as a pack reference under PacksDir — the pack.yaml `name` is the

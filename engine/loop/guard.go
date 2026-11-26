@@ -1,16 +1,8 @@
 // guard.go: enforcement of pack.GuardSpec decisions inside the engine loop.
 //
 // The evaluator (engine/guard) decides allow | deny | ask; this file turns
-// those decisions into norma permission.Decisions:
-//   - allow → permission.Allowed
-//   - deny  → permission.Denied (reason forwarded)
-//   - ask   → AskDeny (default, headless): Denied
-//     AskQueue + sink: insert a persisted approval and poll until
-//     decided or timed out (timed out = denied)
-//     AskQueue without a sink: Allowed (queue mode wired no ledger;
-//     the operator chose queueing without wiring one — refusing
-//     every ask call would deadlock the run)
-//
+// those decisions into norma permission.Decisions (allow→Allowed, deny→
+// Denied with the reason, ask→the AskPolicy flow documented on decide).
 // The evaluator is consulted for every non-graph tool call: pack CLI tools
 // (via their Spec.Permissions) and the norma built-ins (Bash, Write, … via
 // a wrapping CoreTool). Graph tools keep their own self-allow — they are
@@ -59,7 +51,10 @@ func (g *guardPolicy) decide(ctx context.Context, toolName string, input json.Ra
 
 	if g.ask == AskQueue {
 		if g.approvals == nil {
-			return permission.Allowed() // queue mode wired no ledger
+			// AskQueue without a sink: queue mode was wired with no approval
+			// ledger; refusing every ask call would deadlock the run, so the
+			// ask degrades to allow.
+			return permission.Allowed()
 		}
 		timeout := d.Timeout
 		if timeout <= 0 {

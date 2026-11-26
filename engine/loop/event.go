@@ -17,6 +17,7 @@ import (
 
 	"github.com/artex-anything/artex-anything/engine/guard"
 	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/engine/textutil"
 )
 
 // Event kinds (one per activity-ledger row kind, plus forward declarations
@@ -186,8 +187,8 @@ func (t *toolTracer) toolUse(tu *llm.ContentBlock) {
 	t.mu.Unlock()
 
 	input := string(tu.Input)
-	summary := truncRunes(tu.Name+"("+guard.SerializeInput(tu.Input)+")", toolEventSummaryMax)
-	row := t.s.appendActivityRow(t.ctx, t.nodeID, t.worker, EventToolUse, tu.Name, summary, truncRunes(input, maxActivityDetail))
+	summary := textutil.TruncRunes(tu.Name+"("+guard.SerializeInput(tu.Input)+")", toolEventSummaryMax)
+	row := t.s.appendActivityRow(t.ctx, t.nodeID, t.worker, EventToolUse, tu.Name, summary, textutil.TruncRunes(input, maxActivityDetail))
 	if row == 0 {
 		return
 	}
@@ -209,8 +210,8 @@ func (t *toolTracer) toolResult(tr *llm.ContentBlock) {
 		}
 	}
 	text := b.String()
-	summary := truncRunes(text, toolEventSummaryMax)
-	row := t.s.appendActivityRow(t.ctx, t.nodeID, t.worker, EventToolResult, t.name(tr.ToolUseID), summary, truncRunes(text, maxActivityDetail))
+	summary := textutil.TruncRunes(text, toolEventSummaryMax)
+	row := t.s.appendActivityRow(t.ctx, t.nodeID, t.worker, EventToolResult, t.name(tr.ToolUseID), summary, textutil.TruncRunes(text, maxActivityDetail))
 	if row == 0 {
 		return
 	}

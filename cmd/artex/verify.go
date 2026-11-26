@@ -1,24 +1,9 @@
 package main
 
-// verify.go — `artex verify`: the smoke-test gate front-end (absorbs
-// cmd/verify-pack's main.go; the gate engine is verify_levels.go, the diff
-// presentation is verify_diff.go, both ported verbatim).
-//
-// Flag map vs cmd/verify-pack (same meanings, evolved defaults):
-//
-//	-pack      domain pack directory under test (required, unchanged)
-//	-level     gate level 0/1/2, cumulative (default 1, unchanged)
-//	-workdir   target repository for the level-2 golden run (unchanged)
-//	-goal      level-2 task goal (default unchanged)
-//	-model     model id (default: $ARTEX_MODEL, else config.json Model,
-//	           else engine.DefaultModel)
-//	-sqlite    level-2 database path; default is now per-pack:
-//	           <DataDir>/data/<pack>.db (was: a fresh temp file per run)
-//	-timeout   level-2 wall-clock budget (default 20m, unchanged)
-//	-exemplar  reference pack for the review diff; default chain: flag >
-//	           $ARTEX_PACK_DIR > the init-seeded packs/dev > ./examples/dev;
-//	           "-" skips the diff (unchanged sentinel)
-//	-diff-out  write the full exemplar diff to this file (unchanged)
+// verify.go — `artex verify`: the smoke-test gate front-end. The gate
+// engine is verify_levels.go, the exemplar-diff presentation is
+// verify_diff.go. On gate failure the level results print above and the
+// process exits 1. See the flag help for per-flag defaults.
 
 import (
 	"context"
@@ -33,7 +18,7 @@ import (
 	"github.com/artex-anything/artex-anything/pack"
 )
 
-// defaultVerifyTimeout mirrors cmd/verify-pack's -timeout default.
+// defaultVerifyTimeout is the -timeout default for the level-2 golden run.
 const defaultVerifyTimeout = 20 * time.Minute
 
 // runVerifyArgs implements `artex verify`. prov, when non-nil, replaces the

@@ -1,17 +1,9 @@
 package main
 
-// wizard.go — `artex wizard`: the Phase-3 setup wizard (absorbs cmd/wizard;
-// its run() logic is ported here unchanged in behavior). It conducts the
-// questionnaire (interactive) or reads a saved answers file
-// (-answers), generates a draft domain pack, validates the result with
-// pack.ValidatePack, and prints the canonical review checklist
-// (wizard.PrintReviewChecklist).
-//
-// Flag map vs cmd/wizard (unchanged):
-//
-//	-answers  path to a saved answers YAML file (non-interactive mode)
-//	-out      output pack directory (default "generated-pack")
-//	-yes      skip the final generate confirmation
+// wizard.go — `artex wizard`: the setup wizard. It conducts the
+// questionnaire (interactive) or replays a saved answers file (-answers),
+// generates a draft domain pack, validates it with pack.ValidatePack, and
+// prints the canonical review checklist (wizard.PrintReviewChecklist).
 //
 // Usage:
 //

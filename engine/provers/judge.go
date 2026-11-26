@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/textutil"
 	"github.com/artex-anything/artex-anything/pack"
 )
 
@@ -730,7 +731,7 @@ func (j *judgeProver) userPrompt(req pack.VerifyRequest) string {
 		if criteriaBudget < 200 {
 			criteriaBudget = 200
 		}
-		criteria = truncRunes(criteria, criteriaBudget)
+		criteria = textutil.TruncRunes(criteria, criteriaBudget)
 		criteriaLen = runeLen(criteria)
 
 		items, dropped = fitEvidenceItems(items, available-criteriaLen)
@@ -784,7 +785,7 @@ func fitEvidenceItems(items []string, budget int) ([]string, int) {
 		if share < judgeEvidenceFloorRunes {
 			share = judgeEvidenceFloorRunes
 		}
-		out[i] = truncRunes(item, share)
+		out[i] = textutil.TruncRunes(item, share)
 		used += runeLen(out[i])
 	}
 	dropped := 0
@@ -837,15 +838,7 @@ func evidenceSummary(n pack.Node) string {
 	if s == "" {
 		s = "(empty payload)"
 	}
-	return truncRunes(s, judgeEvidenceSummaryRunes)
-}
-
-func truncRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n]) + " …(truncated)"
+	return textutil.TruncRunes(s, judgeEvidenceSummaryRunes)
 }
 
 // parseJudgeEnvelope extracts the JSON verdict object from model output:

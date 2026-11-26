@@ -194,8 +194,8 @@ func (g *GraphTools) ownerNodeID() int64 {
 	return g.ownerNode
 }
 
-// Write tallies. Counters are shared atomics (see writeCounters in api.go):
-// worker-scoped views bump the same totals the parent reports.
+// Write tallies bump the shared atomics (see writeCounters in api.go):
+// worker-scoped views count into the totals the parent reports.
 func (g *GraphTools) bumpFacts()    { g.counts.facts.Add(1) }
 func (g *GraphTools) bumpEntities() { g.counts.entities.Add(1) }
 func (g *GraphTools) bumpFindings() { g.counts.findings.Add(1) }

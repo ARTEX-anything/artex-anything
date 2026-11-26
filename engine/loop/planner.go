@@ -98,13 +98,15 @@ const defaultWorkerPrompt = `你是 {{.Pack.Name}} 领域包的「执行者」�
 4. 干完（或确认走不通）就停：不再发起新意图、不空转等待；走不通时在最终回复里说清卡点。`
 
 // artifactTailTmpl is the code-owned prompt tail appended to every role's
-// rendered body (ARTEX artifactSpec pattern).
+// rendered body.
 const artifactTailTmpl = `## Artifact rule（中间产物规约）
 一切体积较大的输出（命令日志、patch、测试输出、报告）写入 {{.ArtifactsDir}} 目录下的文件；写回探索图的 record_fact / finding 只保留一句话摘要与证据指针（文件路径、命令及其退出码），不要粘贴大段原文。`
 
-// roleFor finds a pack role by engine kind (planner|worker|main), falling
-// back to the role key, then to a synthetic spec (defaults apply).
-func roleFor(p *pack.Pack, kind string) pack.RoleSpec {
+// RoleFor finds a pack role by engine kind (planner|worker|main), falling
+// back to the role key, then to a synthetic spec (defaults apply). Shared
+// with the manager chat path (internal/manager), which resolves the main
+// role the same way.
+func RoleFor(p *pack.Pack, kind string) pack.RoleSpec {
 	for _, r := range p.Roles {
 		if r.Kind == kind {
 			return r
@@ -228,7 +230,7 @@ func (s *state) sessionOptions(system string, tools []tool.CoreTool, maxTurns in
 
 // runPlannerRound runs one planning round: fresh session, one prompt.
 func (s *state) runPlannerRound(ctx context.Context, events []engine.DoneEvent, stalled bool) error {
-	role := roleFor(s.cfg.Pack, "planner")
+	role := RoleFor(s.cfg.Pack, "planner")
 	system, err := s.renderPrompt(role, defaultPlannerPrompt)
 	if err != nil {
 		return err

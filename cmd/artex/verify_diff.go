@@ -1,9 +1,8 @@
 package main
 
-// verify_diff.go — exemplar diff presentation (Phase 4 review aid; ported
-// verbatim from cmd/verify-pack/diff.go — the finalizer deletes the
-// original): the human
-// reviews a DIFF against the exemplar pack, not from-scratch artifacts.
+// verify_diff.go — exemplar diff presentation (the `artex verify` review
+// aid): the human reviews a DIFF against the exemplar pack, not
+// from-scratch artifacts.
 // Everything unchanged from the exemplar is already validated, so the
 // report leads with the delta: a unified diff of pack.yaml (LCS-based line
 // diff, no new dependencies) plus a per-file summary of the prompts/

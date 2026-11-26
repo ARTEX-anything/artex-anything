@@ -14,10 +14,11 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/textutil"
 )
 
 // claimPollInterval is the idle sleep between frontier polls when nothing
-// was claimable (ARTEX workerLoop backoff).
+// was claimable.
 const claimPollInterval = time.Second
 
 // maxActivityDetail bounds the activity-log detail blob (the planner
@@ -80,14 +81,14 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 	workCtx, workCancel := context.WithCancelCause(ctx)
 	defer workCancel(nil)
 
-	// Worker-scoped toolset view with this intent pinned as owner (ARTEX
-	// per-worker toolset pattern): yields/anchors are attributed to THIS
+	// Worker-scoped toolset view with this intent pinned as owner: yields
+	// and anchors are attributed to THIS
 	// session's intent. One view per claim, never shared — concurrent
 	// workers must not share a mutable owner (the old SetOwnerNode field
 	// raced and misattributed facts across workers).
 	gt := s.gt.ForWorker(intent.ID)
 
-	role := roleFor(s.cfg.Pack, "worker")
+	role := RoleFor(s.cfg.Pack, "worker")
 	system, err := s.renderPrompt(role, defaultWorkerPrompt)
 	if err != nil {
 		// Infrastructure failure: settle the intent so the graph stays
@@ -152,14 +153,14 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 func (s *state) settleIntent(ctx context.Context, intent engine.Node, workerName, state, text string) {
 	qctx := context.WithoutCancel(ctx)
 	summary := nodeSummary(intent)
-	conclusion := truncRunes(text, 800)
+	conclusion := textutil.TruncRunes(text, 800)
 	ok, err := s.store.CompareAndSetIntentState(qctx, s.cfg.TaskID, intent.ID, "running", state)
 	if err != nil {
 		s.logf("%s: settling intent #%d → %s: %v", workerName, intent.ID, state, err)
 	} else if !ok {
 		s.logf("%s: intent #%d no longer running; state write to %s skipped", workerName, intent.ID, state)
 	}
-	detail := truncRunes(text, maxActivityDetail)
+	detail := textutil.TruncRunes(text, maxActivityDetail)
 	if id, err := s.store.AppendActivity(qctx, s.cfg.TaskID, intent.ID, workerName, "result", "", conclusion, detail); err != nil {
 		s.logf("%s: activity for intent #%d: %v", workerName, intent.ID, err)
 	} else {

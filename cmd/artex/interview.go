@@ -1,23 +1,10 @@
 package main
 
-// interview.go — `artex interview`: the Phase-4 agentic surveyor (absorbs
-// cmd/interview; its run() logic is ported here unchanged in behavior). An
-// LLM agent interviews the user about a domain (or works from a
-// -description seed) and produces a validated wizard.Answers survey, from
-// which it generates a draft domain pack (wizard.Generate), validates it
-// (pack.ValidatePack), and prints the canonical review checklist.
-//
-// Flag map vs cmd/interview (unchanged):
-//
-//	-description     seed description of the domain
-//	-in              read the user's replies from a file (default stdin)
-//	-out             interview transcript + answers YAML file (default stdout)
-//	-non-interactive run without a user attached
-//	-model           model id (default: $ARTEX_MODEL, else config.json
-//	                 Model, else the engine default)
-//	-out-dir         output directory for the generated draft pack
-//	-max-questions   hard cap on ask_user questions per interview
-//	                 (0 = never ask; surveyor defaults everything)
+// interview.go — `artex interview`: the agentic surveyor. An LLM agent
+// interviews the user about a domain (or works from a -description seed)
+// and produces a validated wizard.Answers survey, from which it generates
+// a draft domain pack (wizard.Generate), validates it (pack.ValidatePack),
+// and prints the canonical review checklist.
 //
 // Usage:
 //

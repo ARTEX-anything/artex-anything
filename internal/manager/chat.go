@@ -29,6 +29,7 @@ import (
 	"github.com/artex-anything/artex-anything/engine/graphtools"
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
+	"github.com/artex-anything/artex-anything/engine/textutil"
 	"github.com/artex-anything/artex-anything/pack"
 )
 
@@ -70,22 +71,6 @@ type chatPromptData struct {
 		Name    string
 		Version string
 	}
-}
-
-// roleForKind finds a pack role by engine kind, then key (mirror of the
-// loop's roleFor; unexported there).
-func roleForKind(p *pack.Pack, kind string) pack.RoleSpec {
-	for _, r := range p.Roles {
-		if r.Kind == kind {
-			return r
-		}
-	}
-	for _, r := range p.Roles {
-		if r.Key == kind {
-			return r
-		}
-	}
-	return pack.RoleSpec{Key: kind, Kind: kind}
 }
 
 // Chat appends the human turn to the main transcript and runs one main-role
@@ -150,7 +135,7 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 		return
 	}
 
-	role := roleForKind(p, "main")
+	role := loop.RoleFor(p, "main")
 	system, err := renderChatPrompt(role, dir, p, taskID, st)
 	if err != nil {
 		m.journalError(taskID, err)
@@ -200,7 +185,7 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 		m.journalError(taskID, errors.New("chat session ended without a reply"))
 		return
 	}
-	out := truncRunes(reply.String(), maxChatReplyRunes)
+	out := textutil.TruncRunes(reply.String(), maxChatReplyRunes)
 	if _, err := m.journalRow(taskID, 0, "main", "result", "", out, ""); err != nil {
 		m.logf("chat task %d: journalling reply: %v", taskID, err)
 	}
@@ -209,20 +194,11 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 // maxChatReplyRunes bounds one journalled assistant reply.
 const maxChatReplyRunes = 8000
 
-// truncRunes truncates s to at most n runes with an ellipsis marker.
-func truncRunes(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n]) + " …(truncated)"
-}
-
 // journalError lands a chat-side failure on the main transcript as an error
 // row (the stream renders it; the HTTP caller is long gone).
 func (m *Manager) journalError(taskID int64, err error) {
 	m.logf("chat task %d: %v", taskID, err)
-	if _, jerr := m.journalRow(taskID, 0, "main", "error", "", truncRunes(err.Error(), 500), ""); jerr != nil {
+	if _, jerr := m.journalRow(taskID, 0, "main", "error", "", textutil.TruncRunes(err.Error(), 500), ""); jerr != nil {
 		m.logf("chat task %d: journalling error row: %v", taskID, err)
 	}
 }
@@ -275,6 +251,8 @@ func renderChatPrompt(role pack.RoleSpec, packDir string, p *pack.Pack, taskID i
 		data.Task.ID, data.Task.Goal, data.Task.Description = t.ID, t.Goal, t.Description
 	}
 
+	// Missing prompt file → keep the built-in default (pack validation
+	// catches it); any other read error fails the turn.
 	body := defaultMainPrompt
 	if role.Prompt != "" {
 		raw, err := os.ReadFile(filepath.Join(packDir, filepath.FromSlash(role.Prompt)))
@@ -282,7 +260,6 @@ func renderChatPrompt(role pack.RoleSpec, packDir string, p *pack.Pack, taskID i
 			body = string(raw)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", fmt.Errorf("manager: reading main prompt for pack %s: %w", p.Name, err)
-			// missing file → built-in default (pack validation catches it)
 		}
 	}
 	tpl, err := template.New("main-" + role.Key).Option("missingkey=error").Parse(body)
