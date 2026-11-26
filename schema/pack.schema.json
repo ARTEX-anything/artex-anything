@@ -192,7 +192,7 @@
         "format": { "enum": ["go-test-json", "junit", "jest"] },
         "baseline": { "type": "boolean", "default": false },
         "rubric": { "type": "string", "$comment": "kind: judge — policy body path (semantic pass: must exist)" },
-        "model": { "type": "object" },
+        "model": { "type": "object", "$comment": "free-form per-prover LLM profile; the judge kind reads model.model (advisory model id) and model.max_tokens (response-token cap, default 16384)" },
         "approvers": { "type": "array", "items": { "type": "string" } },
         "handler": { "type": "string", "$comment": "kind: custom — registered Go prover name" }
       }

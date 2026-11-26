@@ -123,7 +123,10 @@ provers:
   - name: readability               # template: judge (fuzzy goals)
     kind: judge
     rubric: policies/readability-rubric.md
-    model: {}                       # optional LLM profile override
+    model: {}                       # optional per-prover LLM profile:
+                                    #   model: <id>            advisory model id
+                                    #   max_tokens: <int>      response cap (default 16384; thinking-forcing
+                                    #                          providers spend it on the reasoning block)
     cost: expensive
   - name: human-signoff
     kind: manual

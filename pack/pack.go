@@ -162,15 +162,19 @@ type ToolSpec struct {
 // ProverSpec declares a goal verifier. Builtin kinds are parameterized
 // entirely in YAML; kind:custom resolves to a registered Go Prover.
 type ProverSpec struct {
-	Name      string         `yaml:"name" json:"name"`
-	Kind      string         `yaml:"kind" json:"kind"` // command|test-parser|judge|manual|scheduled|custom
-	Cost      string         `yaml:"cost,omitempty" json:"cost,omitempty"`
-	Command   []string       `yaml:"command,omitempty" json:"command,omitempty"`
-	Workdir   string         `yaml:"workdir,omitempty" json:"workdir,omitempty"`
-	PassWhen  string         `yaml:"passWhen,omitempty" json:"passWhen,omitempty"` // exitZero|parse
-	Format    string         `yaml:"format,omitempty" json:"format,omitempty"`     // go-test-json|junit|jest
-	Baseline  bool           `yaml:"baseline,omitempty" json:"baseline,omitempty"`
-	Rubric    string         `yaml:"rubric,omitempty" json:"rubric,omitempty"`
+	Name     string   `yaml:"name" json:"name"`
+	Kind     string   `yaml:"kind" json:"kind"` // command|test-parser|judge|manual|scheduled|custom
+	Cost     string   `yaml:"cost,omitempty" json:"cost,omitempty"`
+	Command  []string `yaml:"command,omitempty" json:"command,omitempty"`
+	Workdir  string   `yaml:"workdir,omitempty" json:"workdir,omitempty"`
+	PassWhen string   `yaml:"passWhen,omitempty" json:"passWhen,omitempty"` // exitZero|parse
+	Format   string   `yaml:"format,omitempty" json:"format,omitempty"`     // go-test-json|junit|jest
+	Baseline bool     `yaml:"baseline,omitempty" json:"baseline,omitempty"`
+	Rubric   string   `yaml:"rubric,omitempty" json:"rubric,omitempty"`
+	// Model is a free-form per-prover LLM profile. Keys read by the engine
+	// (judge kind): "model" — advisory model id; "max_tokens" — per-request
+	// response-token cap (default 16384; raise it for providers whose
+	// thinking blocks consume the budget). Unknown keys are ignored.
 	Model     map[string]any `yaml:"model,omitempty" json:"model,omitempty"`
 	Approvers []string       `yaml:"approvers,omitempty" json:"approvers,omitempty"`
 	Handler   string         `yaml:"handler,omitempty" json:"handler,omitempty"`

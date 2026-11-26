@@ -14,7 +14,9 @@ package wizard
 //
 //	ask_user      — one clarifying question (interactive: reads a reply from
 //	                the reader; non-interactive: told to default for itself);
-//	                hard-capped at MaxRounds calls.
+//	                hard-capped at MaxRounds calls. Not registered at all
+//	                when MaxRounds is 0 — a zero budget means "do not
+//	                interview", enforced by construction, not at runtime.
 //	submit_answers — the whole survey document; run through ValidateAnswers,
 //	                with the problem list returned to the model for
 //	                self-correction (bounded correction rounds).
@@ -104,7 +106,9 @@ func WithModel(model string) SurveyorOption {
 }
 
 // WithMaxRounds caps the number of ask_user calls an interview may make
-// (hard budget; values below zero are clamped to zero). Default
+// (hard budget; values below zero are clamped to zero). A zero budget does
+// not register the ask_user tool at all: the surveyor chooses defaults for
+// every unanswered field and completes via submit_answers. Default
 // DefaultMaxRounds.
 func WithMaxRounds(n int) SurveyorOption {
 	return func(s *Surveyor) {
@@ -292,14 +296,31 @@ func toolErrorf(format string, args ...any) tool.Result {
 	return tool.Errorf(fmt.Sprintf(format, args...))
 }
 
-// sessionTools builds the surveyor's exactly-two tools for one interview.
+// sessionTools builds the surveyor's tools for one interview: ask_user
+// (only when the question budget is positive) and submit_answers. With a
+// zero budget the ask_user tool is not registered at all — budget
+// exhaustion must be impossible by construction, not a runtime trip-wire —
+// and the doctrine (SystemPrompt) tells the surveyor to pick defaults.
 func (s *Surveyor) sessionTools(sio SurveyIO, st *surveyState) []tool.CoreTool {
 	allow := func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 		return permission.Allowed()
 	}
 	readOnly := func(json.RawMessage) bool { return true }
 
-	askUser := tool.Build(tool.Spec{
+	var tools []tool.CoreTool
+	if s.maxRounds > 0 {
+		tools = append(tools, s.buildAskUserTool(sio, st, allow, readOnly))
+	}
+	return append(tools, s.buildSubmitAnswersTool(allow, readOnly, st))
+}
+
+// buildAskUserTool constructs the ask_user tool (one clarifying question
+// per call, hard-capped at maxRounds).
+func (s *Surveyor) buildAskUserTool(sio SurveyIO, st *surveyState,
+	allow func(context.Context, json.RawMessage, permission.Context) permission.Decision,
+	readOnly func(json.RawMessage) bool,
+) tool.CoreTool {
+	return tool.Build(tool.Spec{
 		Name: "ask_user",
 		Description: "Ask the human user ONE clarifying question about the domain being surveyed. " +
 			"Use it only for answers that change the generated pack (identity, provers, tools, guards). " +
@@ -371,8 +392,17 @@ func (s *Surveyor) sessionTools(sio SurveyIO, st *surveyState) []tool.CoreTool {
 			}
 		},
 	})
+}
 
-	submitAnswers := tool.Build(tool.Spec{
+// buildSubmitAnswersTool constructs the submit_answers tool: the whole
+// survey document, validated immediately, problems fed back for bounded
+// self-correction, a valid submission terminal.
+func (s *Surveyor) buildSubmitAnswersTool(
+	allow func(context.Context, json.RawMessage, permission.Context) permission.Decision,
+	readOnly func(json.RawMessage) bool,
+	st *surveyState,
+) tool.CoreTool {
+	return tool.Build(tool.Spec{
 		Name: "submit_answers",
 		Description: "Submit the complete survey document (the only way to finish the interview). " +
 			"The answers are validated immediately: validation problems are returned to you to fix and resubmit; " +
@@ -414,8 +444,6 @@ func (s *Surveyor) sessionTools(sio SurveyIO, st *surveyState) []tool.CoreTool {
 			return tool.Text("OK — answers accepted. The interview is complete; summarize your assumptions briefly and stop."), nil
 		},
 	})
-
-	return []tool.CoreTool{askUser, submitAnswers}
 }
 
 // rejectSubmit records an invalid submission, enforces the correction-round
@@ -534,14 +562,33 @@ declarative SURVEY — a wizard.Answers document — from which the engine gener
 domain pack. That pack's dedup keys, provers, tools and guards decide whether the
 resulting autonomous work is grounded in reality or silently wrong. You are the
 quality gate: a vague survey generates a pack that proves nothing.
-
+`)
+	if s.maxRounds > 0 {
+		fmt.Fprintf(&b, `
 You have exactly two tools:
   - ask_user: ask the user one clarifying question (interactive) or learn that no
     user is attached and you must default for yourself (non-interactive).
+    Hard budget for this interview: %d question(s) — when it is spent, stop
+    asking and finish with your best-supported values.
+  - submit_answers: submit the complete survey document. This is the ONLY way to
+    finish. A valid submission ends the interview; validation problems come back
+    to you to fix and resubmit.
+`, s.maxRounds)
+	} else {
+		b.WriteString(`
+You have exactly one tool:
   - submit_answers: submit the complete survey document. This is the ONLY way to
     finish. A valid submission ends the interview; validation problems come back
     to you to fix and resubmit.
 
+This interview allows ZERO questions: no question tool exists in this session.
+Choose the best-supported default for every field you would have asked about,
+guided by the question policy and the exemplars below, and note each assumed
+answer in your final summary.
+`)
+	}
+
+	b.WriteString(`
 ## The question policy
 
 Each line below is one field of the survey document, exactly as the static wizard
@@ -555,7 +602,8 @@ tuning -> variables. Never invent fields beyond these.
 		b.WriteString("\n")
 	}
 
-	b.WriteString(`
+	if s.maxRounds > 0 {
+		b.WriteString(`
 ## Clarification discipline
 
 - Ask ONLY about answers that change generated artifacts: entity identity (dedupKey),
@@ -568,7 +616,20 @@ tuning -> variables. Never invent fields beyond these.
 - When no user is attached (ask_user returns NOT_AVAILABLE), pick the
   best-supported default yourself, guided by the exemplars, and say so in your
   final summary. Never leave a required field empty because you could not ask.
+`)
+	} else {
+		b.WriteString(`
+## Clarification discipline
 
+- No questions are allowed in this interview. Fill every field from the
+  question policy and the exemplars below; where reality is unknowable from
+  the description, choose the conservative default and note the assumption.
+- Never leave a required field empty because you could not ask: a default
+  with a stated assumption always beats a blank.
+`)
+	}
+
+	b.WriteString(`
 ## Domain probes — the questions that decide whether the pack works
 
 - dedupKey realism: "What field uniquely identifies one <entity> in the real

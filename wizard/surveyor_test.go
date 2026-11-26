@@ -269,6 +269,49 @@ func TestSurveyAskBudgetExceeded(t *testing.T) {
 	}
 }
 
+// --- (d2) zero question budget: no ask_user tool at all --------------------------
+
+// TestSurveyZeroMaxRoundsOffersNoAskUser: a zero (or negative, clamped to
+// zero) question budget is a real configuration — "do not interview, choose
+// defaults" — not a runtime trip-wire. The ask_user tool must not exist in
+// the session at all, the doctrine must not advertise it (the surveyor is
+// told to pick defaults and note its assumptions), and the interview must
+// complete via submit_answers alone. Regression: the surveyor used to
+// compose an ask_user call, trip the zero cap, and abort the whole interview.
+func TestSurveyZeroMaxRoundsOffersNoAskUser(t *testing.T) {
+	for _, rounds := range []int{0, -3} {
+		t.Run(fmt.Sprintf("rounds=%d", rounds), func(t *testing.T) {
+			prov := &scriptedSurveyorProvider{turns: []scriptTurn{
+				{tools: []fakeToolUse{{name: "submit_answers", input: submitInput(t, surveyAnswers())}}},
+				{text: "no questions were allowed; chose defaults and noted assumptions"},
+			}}
+			s := NewSurveyor(prov, WithMaxRounds(rounds))
+
+			for _, tl := range s.sessionTools(SurveyIO{Out: io.Discard}, &surveyState{}) {
+				if tl.Name() == "ask_user" {
+					t.Errorf("ask_user offered with MaxRounds %d — a zero budget must not register the tool", rounds)
+				}
+			}
+			if strings.Contains(s.SystemPrompt(), "ask_user") {
+				t.Errorf("system prompt still advertises ask_user with MaxRounds %d", rounds)
+			}
+
+			var out strings.Builder
+			ans, err := s.Survey(surveyCtx(t), SurveyIO{Out: &out},
+				"Survey a bug-triage domain; no questions are allowed.")
+			if err != nil {
+				t.Fatalf("Survey: %v", err)
+			}
+			if problems := ValidateAnswers(ans); len(problems) > 0 {
+				t.Errorf("answers invalid: %v", problems)
+			}
+			if got := prov.callCount(); got != 1 {
+				t.Errorf("provider calls = %d, want 1 (submit is terminal; no ask round)", got)
+			}
+		})
+	}
+}
+
 // --- (e) prompt grounding: policy lines + exemplars ------------------------------
 
 func TestSystemPromptGroundsPolicyAndExemplars(t *testing.T) {

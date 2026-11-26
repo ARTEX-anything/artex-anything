@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Autumn-27/norma/llm"
@@ -420,6 +421,116 @@ func TestInterviewDispatchSmoke(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failProvider") {
 		t.Errorf("error should surface the provider failure; got: %v", err)
+	}
+}
+
+// interviewAnswersProvider is a scripted surveyor provider: turn 1 calls
+// ask_user (what a model does when the doctrine offers it), turn 2 submits
+// a minimal valid survey, later turns are text. Both entry points emit the
+// same turns (norma's harness may use either off the session).
+type interviewAnswersProvider struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *interviewAnswersProvider) callsSoFar() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// interviewTurn returns the scripted turn for call n (1-based).
+func interviewTurn(n int) (tools []llm.ContentBlock, text string, stop string) {
+	switch n {
+	case 1:
+		tools = []llm.ContentBlock{{
+			Type: llm.BlockToolUse, ID: "toolu_ask_1", Name: "ask_user",
+			Input: json.RawMessage(`{"question":"What command proves a triage is good?","why_it_matters":"goal.command"}`),
+		}}
+		stop = "tool_use"
+	case 2:
+		tools = []llm.ContentBlock{{
+			Type: llm.BlockToolUse, ID: "toolu_submit_2", Name: "submit_answers",
+			Input: json.RawMessage(`{"answers":{"domain":{"name":"bug-triage","description":"Autonomous bug-report triage: read incoming reports, reproduce, and record verified diagnoses.","keywords":["bugs","triage"]},"entities":[{"name":"bug_report","label":"Bug report","description":"One incoming report.","dedupKey":["tracker","report_id"]}],"goal":{"autoProve":true,"proverKind":"manual"}}}`),
+		}}
+		stop = "tool_use"
+	default:
+		text = "No questions were allowed; defaults chosen and noted."
+		stop = "end_turn"
+	}
+	return tools, text, stop
+}
+
+func (p *interviewAnswersProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.mu.Lock()
+	p.calls++
+	n := p.calls
+	p.mu.Unlock()
+	tools, text, stop := interviewTurn(n)
+	blocks := append([]llm.ContentBlock{}, tools...)
+	if text != "" {
+		blocks = append(blocks, llm.TextBlock(text))
+	}
+	return llm.Message{Role: llm.RoleAssistant, Content: blocks}, stop, llm.Usage{}, nil
+}
+
+func (p *interviewAnswersProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		p.mu.Lock()
+		p.calls++
+		n := p.calls
+		p.mu.Unlock()
+		tools, text, stop := interviewTurn(n)
+		if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
+			return
+		}
+		for _, tb := range tools {
+			if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: tb.ID, ToolName: tb.Name}, nil) {
+				return
+			}
+			if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: string(tb.Input)}, nil) {
+				return
+			}
+		}
+		if text != "" && !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: text}, nil) {
+			return
+		}
+		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: stop}, nil) {
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+// TestInterviewZeroMaxQuestionsCompletes: `-max-questions 0` is a legitimate
+// "do not interview" configuration — the surveyor must not be offered (or
+// ask) a single question and the CLI must complete end-to-end (answers
+// saved, pack generated + validated, checklist printed). Regression: a
+// zero budget used to trip the ask_user cap fatally, aborting the interview.
+func TestInterviewZeroMaxQuestionsCompletes(t *testing.T) {
+	testHome(t)
+	outDir := filepath.Join(t.TempDir(), "interview-pack")
+	var stdout bytes.Buffer
+	err := runInterviewArgs([]string{
+		"-non-interactive",
+		"-description", "triage incoming bug reports",
+		"-out-dir", outDir,
+		"-max-questions", "0",
+	}, &stdout, strings.NewReader(""), &interviewAnswersProvider{})
+	if err != nil {
+		t.Fatalf("interview with -max-questions 0 must complete: %v\nstdout:\n%s", err, stdout.String())
+	}
+	for _, path := range []string{
+		filepath.Join(outDir, "pack.yaml"),
+		filepath.Join(outDir, "REVIEW.md"),
+		outDir + ".answers.yaml",
+	} {
+		if !fileExists(path) {
+			t.Errorf("missing artifact %s", path)
+		}
+	}
+	if !strings.Contains(stdout.String(), "REVIEW CHECKLIST") {
+		t.Errorf("stdout missing the review checklist; got:\n%s", stdout.String())
 	}
 }
 

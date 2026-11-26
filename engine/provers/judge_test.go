@@ -661,6 +661,70 @@ func TestJudgeInvalidJSONRetriesThenInconclusive(t *testing.T) {
 	}
 }
 
+// TestJudgeMaxTokensDefaultAndSpecOverride: thinking-forcing providers
+// (e.g. GLM-backed proxies) spend the request's entire max_tokens budget on
+// a thinking block and return stop_reason=max_tokens with no text, so the
+// verdict JSON never arrives and the judge parse-fails. The default response
+// cap must therefore be high enough to leave room for the verdict after the
+// thinking block, and a pack must be able to tune it per-prover via
+// spec.Model["max_tokens"].
+func TestJudgeMaxTokensDefaultAndSpecOverride(t *testing.T) {
+	score := 0.9
+	verdict := judgeVerdictJSON("pass", &score,
+		`{"name":"C1. Correctness","pass":true,"comment":"ok"}`, "ok")
+
+	// Default: the completion request carries the raised default cap.
+	fake := &fakeJudgeLLM{responses: []string{verdict}}
+	p := newTestJudge(t, judgeSpec(nil), fake)
+	if v := runVerify(t, p, judgeRequest("do it", nil)); v.Result != pack.VerdictPass {
+		t.Fatalf("result = %v, summary: %s", v.Result, v.Summary)
+	}
+	if got := fake.lastRequest().MaxTokens; got != 16384 {
+		t.Errorf("default request MaxTokens = %d, want 16384 (2048 is consumed entirely by a thinking-forcing provider)", got)
+	}
+
+	// A pack overrides the cap per-prover via spec.Model["max_tokens"].
+	overridden := &fakeJudgeLLM{responses: []string{verdict}}
+	p2 := newTestJudge(t, judgeSpec(func(s *pack.ProverSpec) {
+		s.Model = map[string]any{"max_tokens": 8192}
+	}), overridden)
+	if v := runVerify(t, p2, judgeRequest("do it", nil)); v.Result != pack.VerdictPass {
+		t.Fatalf("result = %v, summary: %s", v.Result, v.Summary)
+	}
+	if got := overridden.lastRequest().MaxTokens; got != 8192 {
+		t.Errorf("spec-overridden request MaxTokens = %d, want 8192 (spec.Model[\"max_tokens\"] must win)", got)
+	}
+}
+
+// TestJudgeRetrySkipsEmptyAssistant: a thinking-only response carries empty
+// TEXT content. Appending that empty assistant turn to the correction-retry
+// request makes strict providers reject the whole request (NoneType text),
+// so the retry must replay the previous turn only when it has text — the
+// correction instruction alone is the new user message — and the judge must
+// still recover with exactly one retry.
+func TestJudgeRetrySkipsEmptyAssistant(t *testing.T) {
+	verdict := judgeVerdictJSON("pass", nil,
+		`{"name":"C1. Correctness","pass":true,"comment":"ok"}`, "ok")
+	fake := &fakeJudgeLLM{responses: []string{"", verdict}} // call 1: thinking-only, empty text
+	p := newTestJudge(t, judgeSpec(nil), fake)
+	v := runVerify(t, p, judgeRequest("do it", nil))
+	if v.Result != pack.VerdictPass {
+		t.Fatalf("result = %v, want pass after one retry; summary: %s", v.Result, v.Summary)
+	}
+	if fake.callCount() != 2 {
+		t.Fatalf("provider calls = %d, want 2 (one correction retry)", fake.callCount())
+	}
+	retry := fake.requests[1]
+	if len(retry.Messages) != 2 {
+		t.Fatalf("retry messages = %d, want 2 (original user + correction; the empty assistant turn must be skipped)", len(retry.Messages))
+	}
+	for i, m := range retry.Messages {
+		if m.Role == llm.RoleAssistant {
+			t.Errorf("retry message %d is an assistant turn; an empty-text assistant reply must not be replayed", i)
+		}
+	}
+}
+
 func TestJudgeInvalidDecisionRetries(t *testing.T) {
 	// A syntactically-valid JSON with a non-contract decision is a parse
 	// failure and gets the same one retry.

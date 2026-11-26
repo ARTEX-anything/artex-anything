@@ -17,6 +17,7 @@ package main
 //	                 Model, else the engine default)
 //	-out-dir         output directory for the generated draft pack
 //	-max-questions   hard cap on ask_user questions per interview
+//	                 (0 = never ask; surveyor defaults everything)
 //
 // Usage:
 //
@@ -55,7 +56,7 @@ func runInterviewArgs(args []string, stdout io.Writer, stdin io.Reader, prov llm
 	nonInteractive := fs.Bool("non-interactive", false, "run without a user attached; the surveyor chooses sensible defaults itself")
 	model := flagModel(fs)
 	outDir := fs.String("out-dir", "generated-pack", "output directory for the generated draft pack")
-	maxQuestions := fs.Int("max-questions", wizard.DefaultMaxRounds, "hard cap on ask_user questions per interview")
+	maxQuestions := fs.Int("max-questions", wizard.DefaultMaxRounds, "hard cap on ask_user questions per interview (0 = never ask; the surveyor defaults everything and notes its assumptions)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

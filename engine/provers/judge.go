@@ -38,6 +38,7 @@ type judgeProver struct {
 	builtin
 	provider  llm.Provider
 	model     string // resolved model; advisory (llm.Provider carries the model in its Config, no per-request override exists)
+	maxTokens int    // per-request response-token cap (judgeMaxTokens, or spec.Model["max_tokens"])
 	criteria  []Criterion
 	rubricRaw string
 }
@@ -111,8 +112,14 @@ const (
 	judgeEvidenceSummaryRunes = 500
 	// judgeMaxEvidenceItems caps how many evidence nodes are rendered.
 	judgeMaxEvidenceItems = 20
-	// judgeMaxTokens bounds the verdict JSON response.
-	judgeMaxTokens = 2048
+	// judgeMaxTokens bounds the verdict JSON response. Thinking-forcing
+	// providers (e.g. GLM-backed proxies that always emit a reasoning block)
+	// spend the request's whole token budget on the thinking part and return
+	// stop_reason=max_tokens with no text — at 2048 the verdict JSON never
+	// arrived and every judge verdict parse-failed. The default leaves room
+	// for a large thinking block plus the verdict; packs can tune it
+	// per-prover via spec.Model["max_tokens"].
+	judgeMaxTokens = 16384
 	// judgePromptBudgetRunes caps the whole judge user message (goal criteria
 	// + evidence summaries + rubric concatenated can exceed the model
 	// context). Truncation order, documented in userPrompt: the rubric is
@@ -365,11 +372,16 @@ func newJudgeProver(spec pack.ProverSpec, cfg config) (Prover, error) {
 	} else if m, ok := spec.Model["model"].(string); ok && m != "" {
 		model = m
 	}
+	maxTokens := judgeMaxTokens
+	if n, ok := maxTokensFrom(spec); ok {
+		maxTokens = n
+	}
 
 	j := &judgeProver{
 		builtin:   builtin{spec: spec, cfg: cfg},
 		provider:  cfg.provider,
 		model:     model,
+		maxTokens: maxTokens,
 		criteria:  criteria,
 		rubricRaw: string(raw),
 	}
@@ -400,7 +412,7 @@ func (j *judgeProver) verify(ctx context.Context, req pack.VerifyRequest) (pack.
 	base := llm.CompletionRequest{
 		System:      []string{j.systemPrompt()},
 		Messages:    []llm.Message{llm.UserText(j.userPrompt(req))},
-		MaxTokens:   judgeMaxTokens,
+		MaxTokens:   j.maxTokens,
 		Temperature: ptrFloat(0), // judging is deterministic grading, not sampling
 	}
 
@@ -416,8 +428,16 @@ func (j *judgeProver) verify(ctx context.Context, req pack.VerifyRequest) (pack.
 		// One correction retry (ARTEX retester discipline: parse failure is
 		// a fixable format problem exactly once, then it is inconclusive).
 		retry := base
+		// A thinking-only reply has empty text content (the whole token
+		// budget went to the thinking block). Replaying that empty assistant
+		// turn makes strict providers reject the retry request (NoneType
+		// text), so the previous output is replayed only when it has text;
+		// the correction instruction below is then the sole new message.
+		if strings.TrimSpace(out) != "" {
+			retry.Messages = append(retry.Messages,
+				llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(out)}})
+		}
 		retry.Messages = append(retry.Messages,
-			llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(out)}},
 			llm.UserText("Your previous output was not valid JSON for the required contract. "+
 				"Respond again with ONLY the JSON object: {\"decision\":\"pass|fail|inconclusive\",\"score\":0.0-1.0,"+
 				"\"criteria\":[{\"name\":\"...\",\"pass\":true,\"comment\":\"...\"}],\"summary\":\"one paragraph\"} — "+
@@ -441,6 +461,39 @@ func (j *judgeProver) verify(ctx context.Context, req pack.VerifyRequest) (pack.
 }
 
 func ptrFloat(f float64) *float64 { return &f }
+
+// maxTokensFrom resolves the per-prover response-token cap from the spec's
+// model profile: spec.Model["max_tokens"]. YAML and JSON decode the value as
+// int, float64, or numeric string depending on the source, so all three are
+// accepted; anything absent, non-numeric, or non-positive reports false and
+// the caller keeps the judgeMaxTokens default.
+func maxTokensFrom(spec pack.ProverSpec) (int, bool) {
+	v, ok := spec.Model["max_tokens"]
+	if !ok {
+		return 0, false
+	}
+	var n float64
+	switch t := v.(type) {
+	case int:
+		n = float64(t)
+	case int64:
+		n = float64(t)
+	case float64:
+		n = t
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(t), 64)
+		if err != nil {
+			return 0, false
+		}
+		n = f
+	default:
+		return 0, false
+	}
+	if n <= 0 {
+		return 0, false
+	}
+	return int(n), true
+}
 
 // runTimeout resolves the per-run deadline (request timeout or default).
 func (j *judgeProver) runTimeout(d time.Duration) time.Duration {
