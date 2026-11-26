@@ -9,7 +9,6 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -114,18 +113,16 @@ function JobPanel({ jobId, kind, onDone }: { jobId: string; kind: string; onDone
 function WizardLauncher({ onLaunched }: { onLaunched: (id: string, kind: string) => void }) {
   const t = useTranslations("packs.wizard");
   const [answersYaml, setAnswersYaml] = React.useState("");
-  const [outDir, setOutDir] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
   async function launch() {
     setBusy(true);
     try {
-      const params: Record<string, unknown> = { answers: answersYaml };
-      if (outDir.trim()) params.out_dir = outDir.trim();
-      const created = await api.jobCreate({ kind: "wizard", params });
+      // wizard params are {"answers": <survey YAML string>} — the server
+      // generates the pack under PacksDir/<domain.name> itself (no out_dir).
+      const created = await api.jobCreate({ kind: "wizard", params: { answers: answersYaml } });
       toast.success(t("launched", { id: created.id }));
       setAnswersYaml("");
-      setOutDir("");
       onLaunched(created.id, "wizard");
     } catch (e) {
       toast.error(`${t("failed")}: ${(e as Error).message}`);
@@ -151,12 +148,6 @@ function WizardLauncher({ onLaunched }: { onLaunched: (id: string, kind: string)
             placeholder={t("answersPlaceholder")}
             className="font-mono text-xs"
           />
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="wizard-outdir">
-            {t("outDir")} <span className="text-muted-foreground text-xs">({t("optional")})</span>
-          </Label>
-          <Input id="wizard-outdir" value={outDir} onChange={(e) => setOutDir(e.target.value)} />
         </div>
         <Button size="sm" onClick={() => void launch()} disabled={busy || !answersYaml.trim()}>
           <PlayIcon />
@@ -216,19 +207,20 @@ function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: 
   const t = useTranslations("packs.verify");
   const [pack, setPack] = React.useState("");
   const [level, setLevel] = React.useState("1");
-  const [workdir, setWorkdir] = React.useState("");
   const [busy, setBusy] = React.useState(false);
 
+  // The verify job resolves its target under PacksDir by pack identity
+  // (`name`, the pack.yaml field — dir fallback for an entry without one).
   React.useEffect(() => {
-    setPack((cur) => cur || packs[0]?.name || "");
+    setPack((cur) => cur || packs[0]?.name || packs[0]?.dir || "");
   }, [packs]);
 
   async function launch() {
     setBusy(true);
     try {
-      const params: Record<string, unknown> = { pack, level: Number(level) };
-      if (workdir.trim()) params.workdir = workdir.trim();
-      const created = await api.jobCreate({ kind: "verify", params });
+      // verify params are {"pack","level"} — the pack must live in PacksDir;
+      // there is no workdir override on the job.
+      const created = await api.jobCreate({ kind: "verify", params: { pack, level: Number(level) } });
       toast.success(t("launched", { id: created.id }));
       onLaunched(created.id, "verify");
     } catch (e) {
@@ -254,8 +246,8 @@ function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: 
               </SelectTrigger>
               <SelectContent>
                 {packs.map((p) => (
-                  <SelectItem key={p.dir} value={p.name}>
-                    {p.name}
+                  <SelectItem key={p.dir} value={p.name || p.dir}>
+                    {p.name || p.dir}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -273,12 +265,6 @@ function VerifyLauncher({ packs, onLaunched }: { packs: PackInfo[]; onLaunched: 
               </SelectContent>
             </Select>
           </div>
-        </div>
-        <div className="flex flex-col gap-1.5">
-          <Label htmlFor="verify-workdir">
-            {t("workdir")} <span className="text-muted-foreground text-xs">({t("optional")})</span>
-          </Label>
-          <Input id="verify-workdir" value={workdir} onChange={(e) => setWorkdir(e.target.value)} />
         </div>
         <Button size="sm" onClick={() => void launch()} disabled={busy || !pack}>
           <PlayIcon />
@@ -368,7 +354,12 @@ export default function PacksPage() {
           {(packs ?? []).map((p) => (
             <TableRow key={p.dir}>
               <TableCell>
-                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs">{p.name}</code>
+                <code
+                  className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                  title={p.dir !== p.name ? `${p.name} · ${t("dirLabel")} ${p.dir}` : p.dir}
+                >
+                  {p.name || p.dir}
+                </code>
               </TableCell>
               <TableCell className="tabular-nums">{p.version || "—"}</TableCell>
               <TableCell className="max-w-md">

@@ -70,6 +70,10 @@ export interface TaskCreateInput {
 // Reserved node kinds; packs may add extras — treat `kind` as open.
 export type NodeKind = "goal" | "intent" | "fact" | "finding" | "hint" | "digest" | (string & {});
 
+// Node/edge ids are int64 on the wire (decimal integers); api.ts normalizes
+// them to opaque strings at the client boundary (JS numbers lose precision
+// above 2^53, and every consumer — React Flow, the digest-collapse maps —
+// keys nodes by string id).
 export interface GraphNode {
   id: string;
   kind: NodeKind;
@@ -98,6 +102,7 @@ export interface GraphData {
 }
 
 export interface Entity {
+  // int64 on the wire, normalized to a string like node ids (see GraphNode).
   id: string;
   type: string;
   payload: unknown;
@@ -134,6 +139,7 @@ export type Worker = "planner" | "main" | "engine" | (string & {});
 export interface Event {
   id: number;
   task_id: number;
+  // int64 on the wire, normalized to a string like GraphNode.id.
   node_id?: string;
   worker: Worker;
   kind: EventKind;
@@ -206,11 +212,14 @@ export interface ApprovalDecisionResponse {
 // ── Packs ─────────────────────────────────────────────────────────────────────
 
 export interface PackInfo {
+  // `name` is the pack.yaml identity (canonical for POST /api/tasks and the
+  // verify job); `dir` is the PacksDir entry name it was loaded from.
   dir: string;
   name: string;
   version: string;
   description?: string;
   keywords?: string[];
+  // Present only on GET /api/packs?validate=1 (on-demand validation).
   valid?: boolean;
   problems?: string[];
 }
@@ -266,6 +275,13 @@ export interface Health {
 export interface Version {
   name: string;
   version: string;
+  model: string;
+  base_url: string;
+}
+
+// ── LLM config (GET/PUT /api/llm) ─────────────────────────────────────────────
+
+export interface LlmConfig {
   model: string;
   base_url: string;
 }

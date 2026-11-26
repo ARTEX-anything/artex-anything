@@ -69,11 +69,16 @@ function CreateTaskDialog({
   React.useEffect(() => {
     if (!open) return;
     setLoadingPacks(true);
+    // ?validate=1 so the select can badge each pack and keep unloadable ones
+    // out of the submit path (the server would 422 them anyway).
     api
-      .packs()
+      .packs(true)
       .then((r) => {
         setPacks(r.packs);
-        setPack((cur) => cur || r.packs[0]?.name || "");
+        // `name` (pack.yaml) is the canonical identity POST /api/tasks
+        // resolves; a pack that failed to load has no name — fall back to its
+        // dir so the entry stays selectable (creating from it 422s honestly).
+        setPack((cur) => cur || r.packs.find((p) => p.valid !== false)?.name || r.packs[0]?.name || "");
       })
       .catch((e: unknown) => toast.error((e as Error).message))
       .finally(() => setLoadingPacks(false));
@@ -96,8 +101,9 @@ function CreateTaskDialog({
       setWorkdir("");
       onOpenChange(false);
     } catch (e) {
-      // 409 at-cap, 404 unknown pack, 422 pack fails to load — all come back
-      // as {"error": "..."} and land here via the http wrapper.
+      // 409 at-cap, 404 unknown pack ("unknown pack: …"), 422 pack fails to
+      // load — all come back as {"error": "..."} and land here via the http
+      // wrapper, so the server's own text is what the toast shows.
       toast.error(`${tc("failed")}: ${(e as Error).message}`);
     } finally {
       setSubmitting(false);
@@ -120,9 +126,17 @@ function CreateTaskDialog({
               </SelectTrigger>
               <SelectContent>
                 {packs.map((p) => (
-                  <SelectItem key={p.dir} value={p.name}>
-                    {p.name}
-                    {p.version && <span className="text-muted-foreground text-xs"> · v{p.version}</span>}
+                  <SelectItem key={p.dir} value={p.name || p.dir} disabled={p.valid === false}>
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span className="truncate">{p.name || p.dir}</span>
+                      {p.version && <span className="text-muted-foreground text-xs">v{p.version}</span>}
+                      {p.valid === true && (
+                        <span className="text-[10px] text-emerald-600 dark:text-emerald-400">{tc("valid")}</span>
+                      )}
+                      {p.valid === false && (
+                        <span className="text-[10px] text-red-600 dark:text-red-400">{tc("invalid")}</span>
+                      )}
+                    </span>
                   </SelectItem>
                 ))}
               </SelectContent>

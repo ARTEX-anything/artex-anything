@@ -26,6 +26,7 @@ import type {
   Job,
   JobCreated,
   JobCreateInput,
+  LlmConfig,
   PacksResponse,
   PasswordChange,
   Task,
@@ -157,17 +158,30 @@ export const api = {
   taskCancel: (id: number) => post<{ canceling: number }>(`/tasks/${id}/cancel`),
 
   // ---- graph / data ----
+  // Node/edge/entity ids are int64 on the wire (the server serializes Go
+  // int64s as JSON numbers) — normalize to opaque strings at this boundary:
+  // JS numbers lose precision above 2^53 and every consumer keys nodes by
+  // string id (React Flow, the digest-collapse maps, ?node= deep links).
   taskGraph: (id: number) =>
-    get<GraphData>(`/tasks/${id}/graph`).then((r) => ({ nodes: arr(r.nodes), edges: arr(r.edges) })),
-  taskNode: (id: number, nodeID: string) => get<GraphNode>(`/tasks/${id}/nodes/${encodeURIComponent(nodeID)}`),
+    get<GraphData>(`/tasks/${id}/graph`).then((r) => ({
+      nodes: arr(r.nodes).map((n) => ({ ...n, id: String(n.id) })),
+      edges: arr(r.edges).map((e) => ({ ...e, from: String(e.from), to: String(e.to) })),
+    })),
+  taskNode: (id: number, nodeID: string) =>
+    get<GraphNode>(`/tasks/${id}/nodes/${encodeURIComponent(nodeID)}`).then((n) => ({
+      ...n,
+      id: String(n.id),
+    })),
   taskEntities: (id: number) =>
-    get<EntitiesResponse>(`/tasks/${id}/entities`).then((r) => ({ entities: arr(r.entities) })),
+    get<EntitiesResponse>(`/tasks/${id}/entities`).then((r) => ({
+      entities: arr(r.entities).map((e) => ({ ...e, id: String(e.id) })),
+    })),
   taskOverview: (id: number) => get<GraphOverview>(`/tasks/${id}/overview`),
 
   // ---- activity ----
   taskActivity: (id: number, query?: ActivityQuery) =>
     get<ActivityResponse>(`/tasks/${id}/activity${activityQuery(query)}`).then((r) => ({
-      activity: arr(r.activity),
+      activity: arr(r.activity).map((e) => (e.node_id == null ? e : { ...e, node_id: String(e.node_id) })),
     })),
   // SSE stream paths (open via sseUrl() — EventSource can't set headers).
   taskActivityStreamPath: (id: number, after?: number) =>
@@ -193,6 +207,10 @@ export const api = {
 
   // ---- chat ----
   chatSend: (input: ChatSendInput) => post<ChatAccepted>("/chat", input),
+
+  // ---- llm config ----
+  llmGet: () => get<LlmConfig>("/llm"),
+  llmPut: (input: LlmConfig) => http<LlmConfig>("/llm", { method: "PUT", body: JSON.stringify(input) }),
 };
 
 export const MOCK_ENABLED = MOCK;

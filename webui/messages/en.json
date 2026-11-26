@@ -82,9 +82,15 @@
       "currentConfig": "Current configuration",
       "model": "Model",
       "baseUrl": "Base URL",
-      "serverName": "Server",
       "notLoaded": "Could not load the current configuration.",
-      "readOnlyNote": "This CP3 snapshot exposes the LLM settings read-only (via the public version endpoint). Editing the model, base URL or API key lands together with the LLM configuration API."
+      "modelPlaceholder": "claude-opus-5-5",
+      "baseUrlPlaceholder": "https://api.anthropic.com",
+      "save": "Save",
+      "saving": "Saving…",
+      "savedToast": "LLM configuration saved",
+      "saveFailed": "Save failed",
+      "unsaved": "Unsaved changes",
+      "modelRequired": "Model is required"
     },
     "logs": {
       "subtitle": "Server log stream",
@@ -248,7 +254,9 @@
       "cancel": "Cancel",
       "submit": "Create task",
       "submitting": "Creating…",
-      "failed": "Create failed"
+      "failed": "Create failed",
+      "valid": "valid",
+      "invalid": "invalid"
     },
     "loadFailed": "Failed to load tasks",
     "empty": "No tasks yet — create the first one",
@@ -298,10 +306,19 @@
         "factsFindings": "Facts / findings",
         "duration": "Duration",
         "loading": "Loading…",
-        "windowsTitle": "Graph windows",
         "metricsTitle": "Metrics",
         "usageTitle": "Token usage",
-        "overviewRawTitle": "Graph overview"
+        "overviewRawTitle": "Graph overview",
+        "totalsTitle": "Graph totals",
+        "factsTotal": "Facts",
+        "findingsTotal": "Findings",
+        "doneIntentsTotal": "Intents done",
+        "frontierOpen": "Open intents",
+        "intentsDone": "{count, plural, one {# intent done} other {# intents done}}",
+        "intentsFailed": "{count, plural, one {# failed} other {# failed}}",
+        "tokensIn": "in",
+        "tokensOut": "out",
+        "tokensCache": "cache"
       },
       "activity": {
         "live": "Streaming live",
@@ -392,8 +409,6 @@
       "description": "Paste a completed survey answers YAML; the wizard generates and validates the pack.",
       "answers": "Answers YAML",
       "answersPlaceholder": "domain:\n  name: my-pack\n  description: …",
-      "outDir": "Output directory",
-      "optional": "optional",
       "launch": "Run wizard",
       "launched": "Wizard job {id} started",
       "failed": "Launch failed"
@@ -414,12 +429,11 @@
       "level": "Level",
       "level0": "structural scan",
       "level1": "provers build",
-      "workdir": "Working directory",
-      "optional": "optional",
       "launch": "Run verify",
       "launched": "Verify job {id} started",
       "failed": "Launch failed"
-    }
+    },
+    "dirLabel": "dir"
   },
   "llm-records": {
     "title": "Usage",

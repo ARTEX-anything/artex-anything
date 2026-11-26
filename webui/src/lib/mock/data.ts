@@ -3,7 +3,18 @@
 // pages without the Go server. Written for this project (not copied from
 // ARTEX); ARTEX's mock suite was order-of-magnitude larger than this needs.
 
-import type { Approval, Event, GraphData, Health, Job, PackInfo, Task, UsageTotals, Version } from "@/lib/types";
+import type {
+  Approval,
+  Event,
+  GraphData,
+  Health,
+  Job,
+  LlmConfig,
+  PackInfo,
+  Task,
+  UsageTotals,
+  Version,
+} from "@/lib/types";
 
 export const health: Health = { ok: true, version: "0.1.0-mock" };
 export const version: Version = {
@@ -12,6 +23,7 @@ export const version: Version = {
   model: "mock-model",
   base_url: "http://localhost:11434",
 };
+export const llm: LlmConfig = { model: "mock-model", base_url: "http://localhost:11434" };
 
 export const tasks: Task[] = [
   {
@@ -295,9 +307,27 @@ export const globalUsage = {
   },
 };
 
+// graphtools overviewJSON shape (windows are folded into honest totals;
+// coverage lives under metrics) — see engine/graphtools/overview.go.
 export const overview41 = {
-  windows: { facts: { total: 24, recent: 6 }, findings: { total: 4, recent: 1 } },
-  metrics: { coverage: 0.62, intents_open: 2 },
+  task: {
+    id: 41,
+    pack: "software-dev",
+    goal: tasks[1].goal,
+    description: tasks[1].description,
+    status: tasks[1].status,
+  },
+  goals: [{ id: "g1", state: "open", criteria: "CI green on the shard runner" }],
+  open_intents: [],
+  frontier_open: 2,
+  running_intents: [],
+  recent_done_intents: [],
+  done_intents_total: 6,
+  recent_facts: [],
+  facts_total: 24,
+  findings: [],
+  findings_total: 4,
+  metrics: { coverage: { scoped: 12, anchored: 8, pct: 0.66, note: "advisory coverage share" } },
 };
 
 // ── Stage C3 mock story: a bugfix task (#43) progressing to goal_met ──────────

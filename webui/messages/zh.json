@@ -82,9 +82,15 @@
       "currentConfig": "当前配置",
       "model": "模型",
       "baseUrl": "Base URL",
-      "serverName": "服务器",
       "notLoaded": "无法加载当前配置。",
-      "readOnlyNote": "当前 CP3 快照仅只读展示 LLM 配置（来自公开的版本接口）。模型、Base URL 与 API Key 的编辑将随 LLM 配置接口一同提供。"
+      "modelPlaceholder": "claude-opus-5-5",
+      "baseUrlPlaceholder": "https://api.anthropic.com",
+      "save": "保存",
+      "saving": "保存中…",
+      "savedToast": "LLM 配置已保存",
+      "saveFailed": "保存失败",
+      "unsaved": "有未保存的修改",
+      "modelRequired": "模型为必填项"
     },
     "logs": {
       "subtitle": "服务端日志流",
@@ -248,7 +254,9 @@
       "cancel": "取消",
       "submit": "创建任务",
       "submitting": "创建中…",
-      "failed": "创建失败"
+      "failed": "创建失败",
+      "valid": "有效",
+      "invalid": "无效"
     },
     "loadFailed": "任务加载失败",
     "empty": "还没有任务 — 创建第一个吧",
@@ -298,10 +306,19 @@
         "factsFindings": "事实 / 发现",
         "duration": "耗时",
         "loading": "加载中…",
-        "windowsTitle": "图谱窗口",
         "metricsTitle": "指标",
         "usageTitle": "Token 用量",
-        "overviewRawTitle": "图谱总览"
+        "overviewRawTitle": "图谱总览",
+        "totalsTitle": "图谱统计",
+        "factsTotal": "事实",
+        "findingsTotal": "发现",
+        "doneIntentsTotal": "已完成意图",
+        "frontierOpen": "待办意图",
+        "intentsDone": "完成意图 {count}",
+        "intentsFailed": "失败 {count}",
+        "tokensIn": "输入",
+        "tokensOut": "输出",
+        "tokensCache": "缓存"
       },
       "activity": {
         "live": "实时推送中",
@@ -392,8 +409,6 @@
       "description": "粘贴填写好的调查问卷 YAML，向导将生成并校验能力包。",
       "answers": "问卷 YAML",
       "answersPlaceholder": "domain:\n  name: my-pack\n  description: …",
-      "outDir": "输出目录",
-      "optional": "可选",
       "launch": "运行向导",
       "launched": "向导任务 {id} 已启动",
       "failed": "启动失败"
@@ -414,12 +429,11 @@
       "level": "级别",
       "level0": "结构扫描",
       "level1": "prover 构建",
-      "workdir": "工作目录",
-      "optional": "可选",
       "launch": "运行校验",
       "launched": "校验任务 {id} 已启动",
       "failed": "启动失败"
-    }
+    },
+    "dirLabel": "目录"
   },
   "llm-records": {
     "title": "用量",

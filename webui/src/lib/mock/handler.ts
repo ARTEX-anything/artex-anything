@@ -31,9 +31,17 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   const query = new URLSearchParams(queryString ?? "");
   const seg = rawPath.split("/").filter(Boolean);
 
-  // GET /health | /version
+  // GET /health | /version | /llm
   if (method === "GET" && path === "/health") return D.health as T;
   if (method === "GET" && path === "/version") return D.version as T;
+  if (method === "GET" && path === "/llm") return { ...D.llm } as T;
+  if (method === "PUT" && path === "/llm") {
+    const input = parseBody(body);
+    if (typeof input.model !== "string" || !input.model.trim()) throw new Error("model is required");
+    D.llm.model = String(input.model);
+    D.llm.base_url = String(input.base_url ?? "");
+    return { ...D.llm } as T;
+  }
 
   // ---- auth ----
   if (method === "POST" && path === "/auth/init") {

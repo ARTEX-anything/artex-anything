@@ -5,15 +5,16 @@ import * as React from "react";
 import { useTranslations } from "next-intl";
 
 import { fmtDuration, fmtTokens } from "@/components/function/format";
-import { PayloadView, parsePayload } from "@/components/function/payload-view";
+import { PayloadView } from "@/components/function/payload-view";
 import { StatusBadge } from "@/components/status-badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { GraphOverview, Task, TaskUsageResponse } from "@/lib/types";
 
-// Overview tab: the task DTO plus the graph_overview payload (windows with
-// honest totals + metrics coverage) and per-task usage totals. graphtools
-// overview shapes are pack-defined, so unknown blocks render generically.
+// Overview tab: the task DTO (incl. the settled engine `result`), the
+// graph_overview payload (honest totals + lists, coverage under metrics —
+// engine/graphtools/overview.go) and per-task usage totals. Overview blocks
+// beyond the scalar totals render generically (pack-defined shapes).
 
 function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -28,28 +29,33 @@ function numberOrNull(v: unknown): number | null {
   return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
-// OverviewWindows renders the graphtools windows block
-// ({facts:{total,recent}, findings:{total,recent}, ...}) if present.
-function OverviewWindows({ windows }: { windows: Record<string, unknown> }) {
+// OverviewTotals renders the graphtools overview's honest totals
+// (facts_total / findings_total / done_intents_total / frontier_open). The
+// windows-with-lists blocks (goals, recent_facts, findings, …) render in the
+// generic overview card below; only the scalar counts get tiles.
+function OverviewTotals({ overview }: { overview: GraphOverview }) {
+  const t = useTranslations("tasks.detail.overview");
+  const tiles: Array<[string, number]> = [
+    ["factsTotal", overview.facts_total],
+    ["findingsTotal", overview.findings_total],
+    ["doneIntentsTotal", overview.done_intents_total],
+    ["frontierOpen", overview.frontier_open],
+  ]
+    .map(([key, v]) => [key, numberOrNull(v)] as const)
+    .filter((pair): pair is [string, number] => pair[1] != null);
+  if (tiles.length === 0) return null;
   return (
     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      {Object.entries(windows).map(([key, value]) => {
-        const obj = parsePayload(value);
-        const total = obj ? numberOrNull(obj.total) : null;
-        const recent = obj ? numberOrNull(obj.recent) : null;
-        if (total == null) return null;
-        return (
-          <Card key={key} className="gap-1 py-3">
-            <CardHeader className="pb-0">
-              <CardTitle className="font-medium text-muted-foreground text-xs capitalize">{key}</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="font-semibold text-2xl tabular-nums">{total}</div>
-              {recent != null && <div className="text-[10px] text-muted-foreground">recent {recent}</div>}
-            </CardContent>
-          </Card>
-        );
-      })}
+      {tiles.map(([key, value]) => (
+        <Card key={key} className="gap-1 py-3">
+          <CardHeader className="pb-0">
+            <CardTitle className="font-medium text-muted-foreground text-xs">{t(key)}</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="font-semibold text-2xl tabular-nums">{value}</div>
+          </CardContent>
+        </Card>
+      ))}
     </div>
   );
 }
@@ -77,13 +83,15 @@ export function OverviewTab({ taskId }: { taskId: number }) {
     };
   }, [taskId]);
 
-  const windows =
-    overview && typeof overview.windows === "object" && overview.windows !== null
-      ? (overview.windows as Record<string, unknown>)
-      : null;
   const metrics =
     overview && typeof overview.metrics === "object" && overview.metrics !== null
       ? (overview.metrics as Record<string, unknown>)
+      : null;
+  // The generic card carries the non-scalar blocks (task, goals, open_intents,
+  // recent_facts, findings, …) — everything except the metrics subtree.
+  const overviewBody =
+    overview && Object.keys(overview).some((k) => k !== "metrics")
+      ? Object.fromEntries(Object.entries(overview).filter(([k]) => k !== "metrics"))
       : null;
 
   return (
@@ -113,7 +121,8 @@ export function OverviewTab({ taskId }: { taskId: number }) {
                     {task.result.goals_met}/{task.result.goals_total}
                   </InfoRow>
                   <InfoRow label={t("intents")}>
-                    {task.result.intents_done} done · {task.result.intents_failed} failed
+                    {t("intentsDone", { count: task.result.intents_done })} ·{" "}
+                    {t("intentsFailed", { count: task.result.intents_failed })}
                   </InfoRow>
                   <InfoRow label={t("factsFindings")}>
                     {task.result.facts} facts · {task.result.findings} findings
@@ -128,10 +137,10 @@ export function OverviewTab({ taskId }: { taskId: number }) {
         </CardContent>
       </Card>
 
-      {windows && Object.keys(windows).length > 0 && (
+      {overview && (
         <div>
-          <h3 className="mb-2 font-semibold text-muted-foreground text-xs">{t("windowsTitle")}</h3>
-          <OverviewWindows windows={windows} />
+          <h3 className="mb-2 font-semibold text-muted-foreground text-xs">{t("totalsTitle")}</h3>
+          <OverviewTotals overview={overview} />
         </div>
       )}
 
@@ -153,9 +162,15 @@ export function OverviewTab({ taskId }: { taskId: number }) {
             </CardHeader>
             <CardContent className="flex flex-col gap-2 text-xs">
               <div className="flex gap-4 font-semibold tabular-nums">
-                <span>{fmtTokens(usage.input_tokens)} in</span>
-                <span>{fmtTokens(usage.output_tokens)} out</span>
-                <span>{fmtTokens(usage.cache_read_tokens)} cache</span>
+                <span>
+                  {fmtTokens(usage.input_tokens)} {t("tokensIn")}
+                </span>
+                <span>
+                  {fmtTokens(usage.output_tokens)} {t("tokensOut")}
+                </span>
+                <span>
+                  {fmtTokens(usage.cache_read_tokens)} {t("tokensCache")}
+                </span>
               </div>
               <PayloadView payload={{ by_worker: usage.by_worker, by_model: usage.by_model }} />
             </CardContent>
@@ -163,13 +178,13 @@ export function OverviewTab({ taskId }: { taskId: number }) {
         )}
       </div>
 
-      {overview && !windows && !metrics && (
+      {overviewBody && Object.keys(overviewBody).length > 0 && (
         <Card>
           <CardHeader>
             <CardTitle className="text-sm">{t("overviewRawTitle")}</CardTitle>
           </CardHeader>
           <CardContent>
-            <PayloadView payload={overview} />
+            <PayloadView payload={overviewBody} />
           </CardContent>
         </Card>
       )}
