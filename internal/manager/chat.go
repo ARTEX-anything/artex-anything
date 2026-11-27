@@ -64,15 +64,22 @@ const defaultMainPrompt = `You are the {{.Pack.Name}} main assistant (role {{.Ro
 counterpart of an autonomous exploration run over this domain pack. The human
 talks to you directly; you can see and write the reasoning graph.
 
-当前时间：{{.Now}}
+Current time: {{.Now}}
 
 Working rules:
 - Answer the human's question directly and concisely.
 - Use the graph tools to record durable facts the run should know, to add goals
   or intents when the human steers the work, and to read the current state.
-- Be honest about what the graph actually contains; never invent findings.
+- Be honest about what the graph actually contains; never invent findings.`
 
-New work on a settled task:
+// resumeContractBlock is appended to EVERY main-chat system prompt after the
+// rendered body (default OR pack-supplied). It is engine-owned on purpose:
+// the auto-resume trigger keys on set_goals/add_intent tool calls, so the
+// contract must reach the model regardless of what a pack's main prompt
+// happens to say.
+const resumeContractBlock = `
+
+## New work on a settled task
 - When the human requests NEW work and the task has already settled (its run
   finished), bring the work to the GRAPH: call set_goals for each new outcome
   (with acceptance criteria the pack provers can verify) and add_intent for
@@ -80,7 +87,9 @@ New work on a settled task:
   reply the engine resumes the run automatically and the planner takes over
   from the graph — no further action needed.
 - Do NOT write instruction files to disk expecting the planner to read them:
-  the planner reads the graph, not the workspace.
+  the planner reads the graph, not the workspace. Without set_goals the
+  engine will NOT resume — intent-only writes settle immediately because the
+  met-goal graph settles regardless of open intents.
 - While a run is live, steer it with steer_work / kill_work and the planner
   hint channel instead; goals/intents written during a live run are steering,
   not a restart.`
@@ -450,6 +459,9 @@ func renderChatPrompt(role pack.RoleSpec, packDir string, p *pack.Pack, taskID i
 	if err := tpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("manager: rendering main prompt for pack %s: %w", p.Name, err)
 	}
+	// The resume contract rides every prompt, engine-owned (see
+	// resumeContractBlock) — pack prompts cannot accidentally omit it.
+	buf.WriteString(resumeContractBlock)
 	return buf.String(), nil
 }
 

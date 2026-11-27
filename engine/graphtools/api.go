@@ -100,8 +100,24 @@ func (g *GraphTools) PlannerTools() []tool.CoreTool { return g.toolsForRole("pla
 // record_fact, report_finding, node_detail, …).
 func (g *GraphTools) WorkerTools() []tool.CoreTool { return g.toolsForRole("worker") }
 
-// MainTools returns tools bound to the main (HITL) role.
-func (g *GraphTools) MainTools() []tool.CoreTool { return g.toolsForRole("main") }
+// MainTools returns tools bound to the main (HITL) role. When the pack
+// declares no main bindings, an engine baseline applies — read tools plus
+// set_goals/add_intent — because the chat resume contract needs the main
+// agent to write new work into the graph even on packs that never modeled
+// chat (ARTEX's main agent carries the same baseline regardless of pack).
+func (g *GraphTools) MainTools() []tool.CoreTool {
+	if role, ok := g.pack.RoleByKey("main"); ok && len(role.Tools) > 0 {
+		return g.toolsForRole("main")
+	}
+	all := g.allTools("main")
+	out := make([]tool.CoreTool, 0, 5)
+	for _, name := range []string{"graph_overview", "list_facts", "node_detail", "set_goals", "add_intent"} {
+		if t, ok := all[name]; ok {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 // GoalMet reports whether every goal node is in a met state, with counts.
 func (g *GraphTools) GoalMet(ctx context.Context) (met bool, goalsMet, goalsTotal int, err error) {

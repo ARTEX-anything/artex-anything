@@ -1051,3 +1051,40 @@ func TestRoleFiltering(t *testing.T) {
 		t.Fatal("graph tools must self-allow (guard layer governs real actions)")
 	}
 }
+
+// TestMainToolsBaselineWhenPackDeclaresNone: a pack whose main role binds no
+// tools still yields the chat baseline (read tools + set_goals/add_intent) —
+// the resume contract requires the main agent to write new work into the
+// graph. Packs that declare explicit main bindings are honored as-is.
+func TestMainToolsBaselineWhenPackDeclaresNone(t *testing.T) {
+	st := newTestStore(t)
+	p := testPack()
+	for i := range p.Roles {
+		if p.Roles[i].Key == "main" {
+			p.Roles[i].Tools = nil
+		}
+	}
+	g := mustBuild(t, p, st, Deps{})
+	names := map[string]bool{}
+	for _, tl := range g.MainTools() {
+		names[tl.Name()] = true
+	}
+	for _, want := range []string{"graph_overview", "list_facts", "node_detail", "set_goals", "add_intent"} {
+		if !names[want] {
+			t.Errorf("baseline MainTools missing %q: %v", want, names)
+		}
+	}
+	if names["prove_goal"] {
+		t.Errorf("baseline MainTools should not carry prove_goal (planner-owned)")
+	}
+
+	// Explicit bindings win over the baseline.
+	g2 := mustBuild(t, testPack(), st, Deps{})
+	names2 := map[string]bool{}
+	for _, tl := range g2.MainTools() {
+		names2[tl.Name()] = true
+	}
+	if names2["set_goals"] || !names2["node_detail"] {
+		t.Errorf("explicit main bindings not honored: %v", names2)
+	}
+}
