@@ -20,7 +20,7 @@ import (
 // intents_test.go: the per-intent supervision API (pause / resume / messages
 // / intents list), driven over HTTP against a scripted engine run. The role
 // routing keys off the engine's default prompts: the worker prompt embeds
-// "角色键 worker" (engine/loop planner.go defaultWorkerPrompt), which is what
+// "role key worker" (engine/loop planner.go defaultWorkerPrompt), which is what
 // the engine's own loop tests route on.
 
 // supervisionPackYAML declares roles WITHOUT prompt files, so the engine
@@ -60,7 +60,7 @@ type roleGatedProvider struct {
 }
 
 func (p *roleGatedProvider) isWorker(req llm.CompletionRequest) bool {
-	return strings.Contains(strings.Join(req.System, "\n"), "角色键 worker")
+	return strings.Contains(strings.Join(req.System, "\n"), "role key worker")
 }
 
 func (p *roleGatedProvider) park(ctx context.Context) error {

@@ -195,7 +195,7 @@ func TestSupervisionRefusedWithoutLiveRun(t *testing.T) {
 // --- role-routing provider (chat steer_work test) ----------------------------
 
 // roleRouterProvider routes model calls by the rendered system prompt: the
-// engine's default worker prompt embeds "角色键 worker", the chat main prompt
+// engine's default worker prompt embeds "role key worker", the chat main prompt
 // "main assistant"; everything else is the planner. Each role gets its own
 // script; mainc is swappable so the test can script the chat turn AFTER the
 // task (and its intent id) exist.
@@ -213,7 +213,7 @@ type roleRouterProvider struct {
 func (p *roleRouterProvider) route(req llm.CompletionRequest) *scriptProvider {
 	sys := strings.Join(req.System, "\n")
 	switch {
-	case strings.Contains(sys, "角色键 worker"):
+	case strings.Contains(sys, "role key worker"):
 		p.once.Do(func() { close(p.parked) })
 		return p.worker
 	case strings.Contains(sys, "main assistant"):

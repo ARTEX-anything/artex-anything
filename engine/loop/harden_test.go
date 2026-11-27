@@ -339,7 +339,7 @@ func TestStuckDetectorBlocksRepeatedFailingCall(t *testing.T) {
 	blocks := 0
 	for _, a := range st.Activity() {
 		if a.Kind == "tool_result" && strings.Contains(a.Summary, "Blocked by hook:") &&
-			strings.Contains(a.Summary, "循环检测") {
+			strings.Contains(a.Summary, "loop detected") {
 			blocks++
 		}
 	}
@@ -386,7 +386,7 @@ func TestStuckDetectorLeavesDistinctCallsAlone(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	for _, a := range st.Activity() {
-		if strings.Contains(a.Summary, "循环检测") {
+		if strings.Contains(a.Summary, "loop detected") {
 			t.Errorf("distinct-call session was loop-blocked: %q", a.Summary)
 		}
 	}

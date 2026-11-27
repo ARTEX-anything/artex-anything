@@ -62,13 +62,13 @@ const defaultEmptyTurnNudges = 2
 // turn: the model produced neither text nor a tool call, so the harness sees
 // a natural end. The input must CHANGE for the behavior to change — telling
 // the model to act on the thinking it already produced is the only lever.
-const emptyTurnNudge = "【空转提醒】你上一轮只输出了思考过程，既没有给出正文回复，也没有调用任何工具，" +
-	"这一轮等于没有产出。请直接执行你刚才想好的下一步：要么调用工具，要么给出结论文字。不要重复思考。"
+const emptyTurnNudge = "[empty-turn reminder] Your previous turn produced only thinking — no reply text and no tool call, so the round had no output. " +
+	"Act on the step you just reasoned out: either call a tool or write your conclusion. Do not re-think it."
 
 // steerPrefix frames a drained steering message handed back to the model
-// (ARTEX's 【规划者实时纠偏】, which matches this codebase's Chinese prompt
-// style).
-const steerPrefix = "【规划者实时纠偏】"
+// (ARTEX's planner-real-time-steer framing, translated to this engine's
+// English prompt house style).
+const steerPrefix = "[planner steer — real-time correction]"
 
 // isThinkingOnlyTurn reports whether the latest assistant turn produced
 // neither text nor a tool call — i.e. the model spent the whole round
@@ -87,7 +87,7 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if msg, ok := h.drain(); ok {
 		return true, steerPrefix + msg +
-			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+			"\n(This is the planner's immediate instruction for this intent; the pending tool call was NOT executed. Adjust your next step accordingly — where it conflicts with your current plan, this wins.)", nil
 	}
 	if h.loop != nil {
 		if msg, blocked := h.loop.check(name, input); blocked {
@@ -257,7 +257,7 @@ func (d *loopDetector) check(name string, input []byte) (string, bool) {
 	d.interventions.Add(1)
 	d.logf("loop detected for %s: tool %s produced the identical result %d times (intervention %d/%d)",
 		d.label, name, n, d.interventions.Load(), defaultLoopInterventions)
-	msg := fmt.Sprintf("【循环检测】工具 %s 已用完全相同的输入执行了 %d 次，且每次返回完全相同的结果（本次调用已被阻止）。重复不会产生新信息。请立刻改变方法：要么换一个不同的输入/工具/思路，要么把目前已掌握的内容用 record_fact 写回探索图，然后结束本意图。",
+	msg := fmt.Sprintf("[loop detected] Tool %s has now been called %d times with byte-identical input, returning the identical result each time (this call was blocked). Repetition yields no new information. Change approach immediately: use a different input/tool/idea, or write back what you already know via record_fact and end this intent.",
 		name, n)
 	return msg, true
 }

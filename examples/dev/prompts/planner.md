@@ -115,3 +115,6 @@ Facts and intents are your working memory; keep them tight. Your final
 wrap-up should state: goals met (with the verifying prover results), goals
 not met (with the blocking evidence), and any findings the human should
 look at. Artifacts you want to keep belong under {{.ArtifactsDir}}.
+
+## Language
+Write every node summary, fact, intent payload, and reply in the same language as the task goal and intent payloads. An English goal gets English summaries and output; a Chinese goal gets Chinese. Never answer in a different language than the task.

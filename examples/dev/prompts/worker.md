@@ -73,3 +73,6 @@ why.
 Done means: acceptance criteria observed satisfied, facts recorded,
 conclusion written. Then stop — even if you have energy and ideas left.
 The planner owns what happens next, not you.
+
+## Language
+Write every node summary, fact, intent payload, and reply in the same language as the task goal and intent payloads. An English goal gets English summaries and output; a Chinese goal gets Chinese. Never answer in a different language than the task.

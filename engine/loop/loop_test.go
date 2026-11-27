@@ -382,7 +382,7 @@ func waitFor(t *testing.T, budget time.Duration, cond func() bool) {
 // gatedProvider parks WORKER-role LLM calls on gate (the worker is then
 // genuinely mid-intent, state `running`) while letting planner calls
 // through untouched. The worker system prompt carries the rendered role key
-// ("角色键 worker"); the planner prompt never does.
+// ("role key worker"); the planner prompt never does.
 type gatedProvider struct {
 	inner         *scriptedProvider
 	gate          chan struct{}
@@ -392,7 +392,7 @@ type gatedProvider struct {
 
 func isWorkerCall(req llm.CompletionRequest) bool {
 	sys := strings.Join(req.System, "\n")
-	return strings.Contains(sys, "角色键 worker")
+	return strings.Contains(sys, "role key worker")
 }
 
 func (p *gatedProvider) park() {

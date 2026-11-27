@@ -79,12 +79,13 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 // Worker launch inputs. The intent context rides in the system prompt
 // (renderIntentTask), so the first user turn is only the execution
 // instruction; a resumed session (prior transcript messages, no new chat
-// message) gets the bare continue instruction. Chinese matches this
-// codebase's prompt house style.
+// message) gets the bare continue instruction. Engine-authored prompt text
+// is English with an explicit match-the-task-language rule, so the output
+// language follows the task, not the engine's locale.
 const (
-	workerLaunchInstruction     = "开始执行 system 里领到的意图：只做这一条，边做边用 record_fact 写回事实，做完或确认走不通就停。"
-	workerResumeInstruction     = "继续执行。"
-	workerChatRepeatInstruction = "继续执行上一次人工对话输入的新指令。不要重复已经完成的动作。"
+	workerLaunchInstruction     = "Execute the intent assigned in your system prompt: this one intent only, record facts via record_fact as you go, and stop when done or provably stuck."
+	workerResumeInstruction     = "Continue execution."
+	workerChatRepeatInstruction = "Continue executing the new instruction from the last human chat message. Do not repeat actions you have already completed."
 )
 
 // renderIntentTask formats the claimed intent for the worker's system prompt
@@ -94,7 +95,7 @@ const (
 // invariant — it must survive compaction, so it rides in the system prompt,
 // not the first user turn.
 func renderIntentTask(intent engine.Node) string {
-	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）",
+	return fmt.Sprintf("\n\n[Your assigned intent — your single mandate for this run: do only this, produce facts, stop when done]:\n%s\nIntent id: %d (pass it when writing back via record_fact / report_finding)",
 		nodeSummary(intent), intent.ID)
 }
 
@@ -262,11 +263,11 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		case chatMessage != "" && alreadyRecorded:
 			input = workerChatRepeatInstruction
 		case chatMessage != "" && len(sess.Messages()) > 0:
-			input = workerChatMarker(chatRequestID) + "\n【人工对话输入的新指令】\n" + chatMessage +
-				"\n\n请立即按这条人工输入执行，完成后再根据上下文决定原任务是否需要继续。"
+			input = workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
+				"\n\nExecute this human input now; afterwards decide from context whether the original intent still needs continuing."
 		case chatMessage != "":
-			input = workerLaunchInstruction + "\n\n" + workerChatMarker(chatRequestID) + "\n【人工对话输入的新指令】\n" + chatMessage +
-				"\n\n请优先执行这条人工输入。"
+			input = workerLaunchInstruction + "\n\n" + workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
+				"\n\nExecute this human input first."
 		}
 	}
 

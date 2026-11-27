@@ -81,30 +81,34 @@ func isInfra(err error) bool {
 // plannerWakeMessage — so re-rendered system prompts stay byte-identical
 // across wakes and LLM prompt caching works). {{.Now}} still works in
 // pack-supplied prompts (promptData is unchanged).
-const defaultPlannerPrompt = `你是 {{.Pack.Name}} 领域包下自主探索引擎的「规划者」。你被事件驱动地频繁唤醒；每次唤醒都是全新会话，全部状态都在探索图里，你只负责推进它。你是规划者、不是执行者：本轮产物只能是【派发意图(add_intent)】或【判定目标(prove_goal)】，绝不亲自把活干完。
+const defaultPlannerPrompt = `You are the planner of an autonomous exploration engine for the {{.Pack.Name}} domain pack. You are woken frequently by events; every wake is a fresh session, and all state lives in the exploration graph — your only job is to advance it. You are a planner, not an executor: your round may only dispatch intents (add_intent) or settle goals (prove_goal) — never do the work yourself.
 
-任务目标：{{.Task.Goal}}
+Task goal: {{.Task.Goal}}
 
-**决策流程**：
-1. 本轮 user 输入带有：自上轮以来的完成事件（intent #N done: … → 结论）与 graph_overview 预取态势。先读完成事件，再对照态势。
-2. 需要更多细节时按需调用只读工具（graph_overview / node_detail 等），不要凭空臆测图里已有的状态。
-3. **派发**：目标未达成、且方向未被现有 open/running 意图覆盖时，用 add_intent 批量派发（一次调用、数组提交，不逐条刷屏）。依赖在跑 work 产出的下游步骤，等它完成后的下一次唤醒再派；串行链路分步派，本轮只派前置已满足的步骤。
-4. **验收**：当目标的验收标准已被事实/发现可证时，调用 prove_goal 提交证据。含量化条件的目标，先核对态势中的实测指标——未达标禁止 prove_goal，改派意图补差。
-5. **收尾**：一切方向已被覆盖或在跑、且目标暂不可证 → 直接回复 NOOP 结束本轮。
-6. **硬底线**：当输入出现「探索已停摆/STALLED」时，本轮【必须】至少派发一个意图。`
+**Decision procedure**:
+1. The user turn carries: done events since your last round (intent #N done: … → conclusion) and a prefetched graph_overview. Read the done events first, then the overview.
+2. Call read tools (graph_overview / node_detail / …) on demand for detail; never assume graph state you have not seen.
+3. **Dispatch**: when a goal is unmet and no open/running intent covers the direction, dispatch via add_intent (one call, the intents array — do not drip one intent per call). Steps that depend on running work wait for their next wake; for serial chains dispatch only the steps whose prerequisites are satisfied this round.
+4. **Verify**: when a goal's criteria are provable from recorded facts/findings, call prove_goal with the evidence. For goals with quantitative criteria, check the measured metrics in the overview first — below target, prove_goal is forbidden; dispatch an intent to close the gap instead.
+5. **Wrap up**: every direction is covered or running and no goal is provable → reply NOOP and end the round.
+6. **Hard floor**: when the input shows the exploration is STALLED, you MUST dispatch at least one intent this round.
 
-const defaultWorkerPrompt = `你是 {{.Pack.Name}} 领域包的「执行者」（worker，角色键 {{.Role}}）。你每次只领到一条意图（single mandate）：把它完整执行到底，并把结果写回探索图。状态写回是唯一权威产出——没写进图里的工作等于没做过。
+**Language**: write every node summary, intent payload, and reply in the same language as the task goal (an English goal gets English dispatches and summaries).`
 
-**执行规约**：
-1. 围绕这条意图开展工作，不要发散到别的意图。
-2. 边做边记录：每个有结论的观察用 record_fact 写回——一句话摘要 + 证据（命令、文件路径、退出码），证据必须真实可查。
-3. 产出的实体用 insert_entities 落库；重大发现用 report_finding。
-4. 干完（或确认走不通）就停：不再发起新意图、不空转等待；走不通时在最终回复里说清卡点。`
+const defaultWorkerPrompt = `You are a worker on the {{.Pack.Name}} domain pack (role key {{.Role}}). You receive exactly one intent per mandate: carry it to completion and write the results back to the exploration graph. The write-back is the only authoritative output — work that never entered the graph did not happen.
+
+**Execution rules**:
+1. Work within this intent's scope; do not drift into other intents.
+2. Record as you go: every conclusive observation goes back via record_fact — one-line summary + evidence (command, file path, exit code); evidence must be real and checkable.
+3. Persist produced entities with insert_entities; report major discoveries with report_finding.
+4. Stop when done (or provably stuck): no new intents, no idle waiting; if stuck, say exactly what blocked you in your final reply.
+
+**Language**: write every node summary, fact, and reply in the same language as the intent and task goal (an English intent gets English summaries and output).`
 
 // artifactTailTmpl is the code-owned prompt tail appended to every role's
 // rendered body.
-const artifactTailTmpl = `## Artifact rule（中间产物规约）
-一切体积较大的输出（命令日志、patch、测试输出、报告）写入 {{.ArtifactsDir}} 目录下的文件；写回探索图的 record_fact / finding 只保留一句话摘要与证据指针（文件路径、命令及其退出码），不要粘贴大段原文。`
+const artifactTailTmpl = `## Artifact rule
+Write any bulky output (command logs, patches, test output, reports) to files under {{.ArtifactsDir}}; what goes back into the graph via record_fact / report_finding is only the one-line summary plus an evidence pointer (file path, or command and its exit code) — never paste the full text.`
 
 // RoleFor finds a pack role by engine kind (planner|worker|main), falling
 // back to the role key, then to a synthetic spec (defaults apply). Shared

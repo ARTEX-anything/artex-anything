@@ -28,7 +28,7 @@ import (
 // runs with a live Control handle (the tools exist exactly then).
 const supervisionPromptBlock = `
 
-【实时监督】本轮你持有运行中 work 的监督工具：steer_work 可在不打断执行的情况下给运行中的意图注入纠偏指令（worker 在下一步动作前收到并据此调整，已有进展不丢）；kill_work 可终止一条跑偏的意图（标记 stopped，不再自动重领）。意图内的纠偏用 steer_work；方向整个错了才 kill_work 后另派新意图。必要时可先用 get_worker_output 查看某意图已记录的输出再决定。`
+[Live supervision] You hold supervision tools over running work this round: steer_work injects a course correction into a running intent without interrupting it (the worker receives it before its next action and adjusts — existing progress is not lost); kill_work terminates an off-track intent (marked stopped, never auto-reclaimed). Use steer_work for within-intent corrections; kill_work only when the whole direction is wrong, then dispatch a new intent. Consult get_worker_output to read an intent's recorded output before deciding.`
 
 // intentIDArg parses the intent_id argument (integer; ARTEX also tolerated
 // numeric strings — the pid helper — so accept both).
