@@ -20,17 +20,7 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { api } from "@/lib/api";
 import type { Event } from "@/lib/types";
-
-// ---- per-worker lane color (planner | main | work-N | engine) -------------------
-const workerColors = ["bg-sky-600", "bg-violet-600", "bg-teal-600", "bg-pink-600", "bg-orange-600"];
-function workerColor(name: string): string {
-  if (name === "planner") return "bg-amber-600"; // the intent generator, distinct
-  if (name === "main") return "bg-primary"; // the HITL chat role
-  if (name === "engine") return "bg-slate-500"; // system-level (usage / errors / sweeps)
-  const m = /work-(\d+)/.exec(name);
-  const i = m ? (Number.parseInt(m[1], 10) - 1) % workerColors.length : 0;
-  return workerColors[Math.max(0, i)];
-}
+import { workerColor } from "@/lib/worker-color";
 
 const chip = (worker: string) =>
   `mt-0.5 shrink-0 rounded px-1 text-[9px] font-medium text-white ${workerColor(worker)}`;

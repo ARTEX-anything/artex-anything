@@ -1,7 +1,7 @@
 // Post-build step: Next.js static export always writes to `out/`; this repo's
 // contract is that the server-embeddable UI lives at `webui/dist/` (the Go
 // build embeds that directory). Copy the export there, preserving .gitkeep.
-import { cpSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 

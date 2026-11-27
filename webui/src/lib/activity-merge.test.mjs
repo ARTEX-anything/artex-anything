@@ -6,7 +6,7 @@ const event = (id, kind = "tool_use", extra = {}) => ({
   id,
   task_id: 1,
   kind,
-  worker: "work-1",
+  worker: "worker-1",
   ts: "2026-11-26T07:00:00Z",
   summary: String(id),
   ...extra,

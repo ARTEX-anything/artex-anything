@@ -269,7 +269,7 @@ const liveVerbs: Array<(id: number, tick: number) => StreamEvent> = [
   (id, tick) => ({
     id,
     task_id: 41,
-    worker: "work-2",
+    worker: "worker-2",
     kind: "tool_use",
     tool: "grep",
     summary: `grep("timeout", "ci") #${tick}`,
@@ -278,7 +278,7 @@ const liveVerbs: Array<(id: number, tick: number) => StreamEvent> = [
   (id, tick) => ({
     id,
     task_id: 41,
-    worker: "work-2",
+    worker: "worker-2",
     kind: "tool_result",
     tool: "grep",
     summary: `1 match in the test job #${tick}`,

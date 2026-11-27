@@ -1,6 +1,6 @@
-import { fileURLToPath } from "node:url";
-
 import createNextIntlPlugin from "next-intl/plugin";
+
+import { fileURLToPath } from "node:url";
 
 // Static export is the only production mode: `next build` writes a pure static
 // site to `out/`, and `npm run build` copies it to `webui/dist/` where the Go
