@@ -180,6 +180,21 @@ func TestValidateRoleToolNames(t *testing.T) {
 	expectProblems(t, dir, `tool "mystery_tool" is neither a reserved engine tool nor declared in tools[]`)
 }
 
+// Regression: a role binding that names a DECLARED cli tool used to validate
+// cleanly but was a silent runtime no-op (cli tools attach via tools[].roles
+// scoping — the engine warned "binding is a no-op" per session). Validation
+// now rejects it with the corrective guidance.
+func TestValidateRoleBindingOfCliToolRejected(t *testing.T) {
+	y := validPackYAML + `tools:
+  - {name: lint, kind: cli, command: [lint], roles: [worker]}
+`
+	y = strings.ReplaceAll(y,
+		"  - {key: planner, kind: planner, prompt: prompts/planner.md}",
+		"  - {key: planner, kind: planner, prompt: prompts/planner.md, tools: [graph_overview, lint]}")
+	dir := writePack(t, y, true)
+	expectProblems(t, dir, `tool "lint" is kind cli: cli/inprocess tools attach via their tools[].roles scoping, not role tool lists`)
+}
+
 func TestValidateJudgePolicyAndMetrics(t *testing.T) {
 	y := validPackYAML + `metrics:
   - {name: coverage, builtin: true}
@@ -227,17 +242,17 @@ func TestReservedEngineToolsIsSingleSource(t *testing.T) {
 		"prove_goal",
 		"graph_overview",
 		"node_detail",
+		"list_facts",
+		"get_worker_output",
 	}
 	// Reserved vocabulary the engine does not (yet) register, documented in
 	// the ReservedEngineTools comment (docs/design/00-domainpack.md §6) and
 	// referenced by examples/dev and wizard output.
 	reservedUnregistered := []string{
-		"get_worker_output",
 		"get_worker_trace",
 		"search_all_worker_traces",
 		"list_worker_traces",
 		"expand_digest",
-		"list_facts",
 	}
 
 	set := make(map[string]bool, len(ReservedEngineTools))

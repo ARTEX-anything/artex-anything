@@ -68,15 +68,16 @@ roles:
     kind: planner
     prompt: prompts/planner.md
     tools: [graph_overview, set_goals, add_intent, prove_goal, list_facts, node_detail,
-            get_worker_output, run_tests]
+            get_worker_output]
     maxTurns: 40
     phases:
-      - {name: triage, tools: [graph_overview, list_facts, node_detail, run_tests]}
+      - {name: triage, tools: [graph_overview, list_facts, node_detail]}
   - key: worker
     kind: worker
     prompt: prompts/worker.md
-    tools: [edit_file, run_build, run_tests, record_fact, insert_entities,
-            get_worker_output]
+    # Graph tools only here: run_build/run_tests are pack cli tools attached
+    # via their own roles: lists; file edits ride the norma built-ins.
+    tools: [record_fact, insert_entities, get_worker_output]
     maxTurns: 60
   - key: main
     kind: main

@@ -13,16 +13,17 @@ import (
 // ReservedEngineTools is the single source of truth for the graph-tool names
 // the engine itself provides (see engine/graphtools). Role tool lists may
 // reference these directly; anything else must be declared in the pack's
-// tools[]. Consumers outside this package (cmd/verify-pack, wizard) must use
-// this list instead of keeping their own copies — TestReservedEngineTools… in
-// validate_test.go pins it against the tools graphtools actually registers.
+// tools[] (and cli/inprocess tools must NOT appear in role tool lists —
+// they attach via tools[].roles scoping; see roleBindingErr). Consumers
+// outside this package (cmd/verify-pack, wizard) must use this list instead
+// of keeping their own copies — TestReservedEngineTools… in validate_test.go
+// pins it against the tools graphtools actually registers.
 //
 // NOTE: the list includes reserved vocabulary the engine does not (yet)
-// register — list_facts, get_worker_output, get_worker_trace,
-// search_all_worker_traces, expand_digest (docs/design/00-domainpack.md §6) —
-// so the reference dev pack and wizard output validate against their planned
-// toolsets. The test documents that split so drift is visible in both
-// directions.
+// register — get_worker_trace, search_all_worker_traces, list_worker_traces,
+// expand_digest (docs/design/00-domainpack.md §6) — so the reference dev
+// pack and wizard output validate against their planned toolsets. The test
+// documents that split so drift is visible in both directions.
 var ReservedEngineTools = []string{
 	"graph_overview",
 	"add_intent",
@@ -114,10 +115,9 @@ func (p *Pack) validateIn(dir string) error {
 type validator struct {
 	pack *Pack
 	dir  string
-	// packToolNames is populated by checkTools before checkRoles uses it.
-	packToolNames map[string]bool
-	proverNames   map[string]bool
-	problems      []string
+	// proverNames is populated by checkProvers before goal checks use it.
+	proverNames map[string]bool
+	problems    []string
 }
 
 func (v *validator) add(field, format string, args ...any) {
@@ -184,19 +184,15 @@ func (v *validator) checkRoles() {
 			v.checkFile(fmt.Sprintf("roles[%d].wrapup", i), r.Wrapup)
 		}
 		for _, t := range r.Tools {
-			if v.isToolName(t) {
-				continue
+			if msg := v.roleBindingErr(t); msg != "" {
+				v.add(fmt.Sprintf("roles[%d].tools", i), "%s", msg)
 			}
-			v.add(fmt.Sprintf("roles[%d].tools", i),
-				"tool %q is neither a reserved engine tool nor declared in tools[]", t)
 		}
 		for pi, ph := range r.Phases {
 			for _, t := range ph.Tools {
-				if v.isToolName(t) {
-					continue
+				if msg := v.roleBindingErr(t); msg != "" {
+					v.add(fmt.Sprintf("roles[%d].phases[%d].tools", i, pi), "%s", msg)
 				}
-				v.add(fmt.Sprintf("roles[%d].phases[%d].tools", i, pi),
-					"tool %q is neither a reserved engine tool nor declared in tools[]", t)
 			}
 		}
 	}
@@ -211,18 +207,35 @@ func (v *validator) checkRoles() {
 	}
 }
 
-func (v *validator) isToolName(name string) bool {
-	if contains(ReservedEngineTools, name) {
-		return true
-	}
-	if v.packToolNames == nil {
-		names := make(map[string]bool, len(v.pack.Tools))
-		for _, t := range v.pack.Tools {
-			names[t.Name] = true
+// packToolKind looks a pack-declared tool up by name ("" when undeclared).
+func (v *validator) packToolKind(name string) string {
+	for _, t := range v.pack.Tools {
+		if t.Name == name {
+			return t.Kind
 		}
-		v.packToolNames = names
 	}
-	return v.packToolNames[name]
+	return ""
+}
+
+// roleBindingErr validates one role.Tools / phase.Tools entry. role tool
+// lists bind GRAPH tools (engine-reserved names) or, for kind:mcp pack
+// tools, name the tool for direct session binding. cli/inprocess tools are
+// attached through their own tools[].roles scoping instead — listing them
+// here is a silent no-op at runtime (the engine warns per session), so it is
+// rejected at validation time.
+func (v *validator) roleBindingErr(name string) string {
+	if contains(ReservedEngineTools, name) {
+		return ""
+	}
+	kind := v.packToolKind(name)
+	switch kind {
+	case "":
+		return fmt.Sprintf("tool %q is neither a reserved engine tool nor declared in tools[]", name)
+	case "mcp":
+		return ""
+	default:
+		return fmt.Sprintf("tool %q is kind %s: cli/inprocess tools attach via their tools[].roles scoping, not role tool lists — remove this entry", name, kind)
+	}
 }
 
 // checkMCPServers re-applies the mcp.json invariants for in-memory packs
