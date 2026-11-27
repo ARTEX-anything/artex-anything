@@ -16,13 +16,25 @@ import type {
   AuthMe,
   AuthState,
   ChatAccepted,
+  ChatChannel,
   ChatSendInput,
+  Conversation,
+  ConversationActivityResponse,
+  ConversationCreateInput,
+  ConversationMessageAccepted,
+  ConversationPatch,
+  ConversationsResponse,
   EntitiesResponse,
   GlobalUsageResponse,
   GraphData,
   GraphNode,
   GraphOverview,
   Health,
+  Intent,
+  IntentControlResult,
+  IntentMessageInput,
+  IntentMessageResult,
+  IntentsResponse,
   Job,
   JobCreated,
   JobCreateInput,
@@ -35,6 +47,9 @@ import type {
   MCPUserServersResponse,
   PacksResponse,
   PasswordChange,
+  Settings,
+  SideQuestionCreated,
+  SideQuestionCreateInput,
   Task,
   TaskCreateInput,
   TaskUsageResponse,
@@ -113,8 +128,21 @@ export function sseUrl(path: string): string {
 const get = <T>(p: string) => http<T>(p);
 const post = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+const put = <T>(p: string, body?: unknown) =>
+  http<T>(p, { method: "PUT", body: body ? JSON.stringify(body) : undefined });
+const patchHttp = <T>(p: string, body?: unknown) =>
+  http<T>(p, { method: "PATCH", body: body ? JSON.stringify(body) : undefined });
 const del = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "DELETE", body: body ? JSON.stringify(body) : undefined });
+
+// streamQuery joins the SSE stream path's ?after= cursor with optional filter
+// params (chat channel, intent node_id) in a stable order.
+function streamQuery(after?: number, params?: Record<string, string>): string {
+  const p = new URLSearchParams(params);
+  if (after != null) p.set("after", String(after));
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
 
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
@@ -190,9 +218,10 @@ export const api = {
       activity: arr(r.activity).map((e) => (e.node_id == null ? e : { ...e, node_id: String(e.node_id) })),
     })),
   // SSE stream paths (open via sseUrl() — EventSource can't set headers).
-  taskActivityStreamPath: (id: number, after?: number) =>
-    `/api/tasks/${id}/activity/stream${after != null ? `?after=${after}` : ""}`,
-  taskChatStreamPath: (id: number) => `/api/tasks/${id}/chat/stream`,
+  taskActivityStreamPath: (id: number, after?: number, nodeID?: string) =>
+    `/api/tasks/${id}/activity/stream${streamQuery(after, nodeID ? { node_id: nodeID } : undefined)}`,
+  taskChatStreamPath: (id: number, channel: ChatChannel = "main", after?: number) =>
+    `/api/tasks/${id}/chat/stream${streamQuery(after, { channel })}`,
 
   // ---- usage ----
   taskUsage: (id: number) => get<TaskUsageResponse>(`/tasks/${id}/usage`),
@@ -214,6 +243,54 @@ export const api = {
 
   // ---- chat ----
   chatSend: (input: ChatSendInput) => post<ChatAccepted>("/chat", input),
+
+  // ---- settings ----
+  settingsGet: () => get<Settings>("/settings"),
+  settingsPut: (workers: number) => put<Settings>("/settings", { workers }),
+
+  // ---- intent supervision ----
+  // GET /tasks/:id/intents → intent ids are int64 on the wire; node ids are
+  // also int64 but arrive as decimal strings in activity rows — the sessions
+  // view bridges them with String(intent.id). Keep the numeric id here.
+  taskIntents: (id: number) => get<IntentsResponse>(`/tasks/${id}/intents`).then((r) => ({ intents: arr(r.intents) })),
+  intentPause: (id: number, intentID: number) => post<IntentControlResult>(`/tasks/${id}/intents/${intentID}/pause`),
+  intentResume: (id: number, intentID: number) => post<IntentControlResult>(`/tasks/${id}/intents/${intentID}/resume`),
+  intentMessage: (id: number, intentID: number, input: IntentMessageInput) =>
+    post<IntentMessageResult>(`/tasks/${id}/intents/${intentID}/messages`, input),
+
+  // ---- conversations (standalone chats with the builtin agent identities) ----
+  conversations: (agentKey?: string) =>
+    get<ConversationsResponse>(`/conversations${agentKey ? `?agent_key=${encodeURIComponent(agentKey)}` : ""}`).then(
+      (r) => ({ conversations: arr(r.conversations) }),
+    ),
+  conversation: (id: number) => get<Conversation>(`/conversations/${id}`),
+  conversationCreate: (input: ConversationCreateInput) => post<Conversation>("/conversations", input),
+  conversationPatch: (id: number, patch: ConversationPatch) => patchHttp<Conversation>(`/conversations/${id}`, patch),
+  conversationDelete: (id: number) => del<{ deleted: number }>(`/conversations/${id}`),
+  conversationMessage: (id: number, text: string) =>
+    post<ConversationMessageAccepted>(`/conversations/${id}/messages`, { text }),
+  conversationStop: (id: number) => post<{ stopped: boolean }>(`/conversations/${id}/stop`),
+  // Paged replay; detail blobs lazy via ?detail=1 (mirrors the task activity
+  // endpoint's lazy-detail pattern).
+  conversationActivity: (id: number, query?: { after?: number; before?: number; detail?: boolean }) => {
+    const p = new URLSearchParams();
+    if (query?.after != null) p.set("after", String(query.after));
+    if (query?.before != null) p.set("before", String(query.before));
+    if (query?.detail) p.set("detail", "1");
+    const s = p.toString();
+    return get<ConversationActivityResponse>(`/conversations/${id}/activity${s ? `?${s}` : ""}`).then((r) => ({
+      activity: arr(r.activity),
+      has_more: r.has_more ?? false,
+    }));
+  },
+  // SSE stream path (open via sseUrl()).
+  conversationStreamPath: (id: number) => `/api/conversations/${id}/stream`,
+
+  // ---- side questions ----
+  sideQuestionCreate: (input: SideQuestionCreateInput) => post<SideQuestionCreated>("/side-questions", input),
+  sideQuestionCancel: (id: number) => post<{ cancelled: boolean }>(`/side-questions/${id}/cancel`),
+  // SSE stream path (open via sseUrl()).
+  sideQuestionStreamPath: (id: number) => `/api/side-questions/${id}/stream`,
 
   // ---- llm config ----
   llmGet: () => get<LlmConfig>("/llm"),

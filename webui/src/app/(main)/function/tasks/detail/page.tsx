@@ -21,6 +21,7 @@ import { EntitiesTab } from "./_tabs/entities-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
+import { SessionsTab } from "./_tabs/sessions-tab";
 
 // Task detail — adapted from ARTEX's tabbed full-bleed detail page, cut to the
 // CP3 surface: Overview / Activity (live SSE transcript) / Graph / Findings /
@@ -30,7 +31,7 @@ import { OverviewTab } from "./_tabs/overview-tab";
 // shell — the sticky tab header still pins to the viewport top. Wiring an
 // isFullBleed-style flag into the shell is a follow-up for the layout owner.
 
-const TAB_KEYS = ["overview", "activity", "graph", "findings", "entities", "approvals"] as const;
+const TAB_KEYS = ["overview", "activity", "sessions", "graph", "findings", "entities", "approvals"] as const;
 type TabKey = (typeof TAB_KEYS)[number];
 
 function TaskDetailInner() {
@@ -159,6 +160,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="activity" className="mt-0">
           <ActivityTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="sessions" className="mt-0">
+          <SessionsTab taskId={id} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} running={task.running} />

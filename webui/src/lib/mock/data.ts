@@ -5,6 +5,7 @@
 
 import type {
   Approval,
+  ConversationEvent,
   Event,
   GraphData,
   Health,
@@ -1245,3 +1246,355 @@ export function logAppend(): MockLogEntry {
 
 // Seed a believable backlog so the first page load has a tail to render.
 for (let i = 0; i < 30; i++) logAppend();
+
+// ── Stage 6 mock story: settings, intent supervision, conversations, side ────
+// questions. Mirrors the landed Go routes (settings.go, intents.go) and the
+// landing conversation/side-question surface (db/conversation.go,
+// sideq/sideq.go) so every new api.ts path round-trips in ?mock=1.
+
+// Runtime settings (GET/PUT /api/settings): workers, 0 = follow pack tuning.
+export const settings = { workers: 3 };
+
+// ── Intent supervision ───────────────────────────────────────────────────────
+// GET /tasks/:id/intents derives from the task's graph intent nodes; the
+// pause/resume/messages endpoints mutate overlays here. Live = intent holds
+// registered work in the current run: only task 41 is running, and only i2
+// still has a live worker on it.
+
+export interface MockIntent {
+  id: string;
+  summary: string;
+  state: string;
+  owner?: string;
+  priority: number;
+  live: boolean;
+}
+
+// Per-task intent fixtures (id = the graph node id, as the engine's int64 node
+// ids — mock uses the same string forms as the graph fixtures).
+const intentSeeds: Record<number, MockIntent[]> = {
+  41: [
+    {
+      id: "i1",
+      summary: "Enumerate package.json scripts and CI config",
+      state: "done",
+      owner: "worker-1",
+      priority: 7,
+      live: false,
+    },
+    {
+      id: "i2",
+      summary: "Check test sharding config for race windows",
+      state: "running",
+      owner: "worker-2",
+      priority: 6,
+      live: true,
+    },
+  ],
+  43: [
+    {
+      id: "b-i1",
+      summary: "Read the shard runner and its retry logic",
+      state: "done",
+      owner: "worker-1",
+      priority: 8,
+      live: false,
+    },
+    {
+      id: "b-i2",
+      summary: "Reproduce: run the flaky shard 20x and record failures",
+      state: "done",
+      owner: "worker-2",
+      priority: 7,
+      live: false,
+    },
+    {
+      id: "b-i3",
+      summary: "Patch the runner: per-attempt timeout + bounded retries",
+      state: "done",
+      owner: "worker-1",
+      priority: 8,
+      live: false,
+    },
+    {
+      id: "b-i4",
+      summary: "Verify: 40 clean runs after the patch",
+      state: "done",
+      owner: "worker-2",
+      priority: 7,
+      live: false,
+    },
+  ],
+};
+
+// intentsFor: seeds (or graph-derived fallback) with the live-overlay applied.
+// Only a running task can have live work, so the fallback for unknown tasks
+// mirrors task 41's shapes.
+export function intentsFor(taskID: number): MockIntent[] {
+  const task = [...tasks, ...tasks2].find((t) => t.id === taskID);
+  const seeds = intentSeeds[taskID] ?? intentSeeds[41];
+  return seeds.map((i) => {
+    const ov = intentOverlay.get(`${taskID}:${i.id}`);
+    const live = (ov?.live ?? i.live) && (task?.running ?? false);
+    return { ...i, ...(ov?.state ? { state: ov.state } : {}), live };
+  });
+}
+
+// Overlay state written by pause/resume/messages. Keyed "taskID:intentID".
+const intentOverlay = new Map<string, { state?: string; live?: boolean }>();
+
+export function intentSetState(taskID: number, intentID: string, patch: { state?: string; live?: boolean }): void {
+  const key = `${taskID}:${intentID}`;
+  intentOverlay.set(key, { ...intentOverlay.get(key), ...patch });
+}
+
+// findIntent resolves one intent fixture or throws the contract's 404 text.
+export function findIntent(taskID: number, intentID: string): MockIntent {
+  const intent = intentsFor(taskID).find((i) => i.id === intentID);
+  if (!intent) throw new Error(`intent not found: ${intentID}`);
+  return intent;
+}
+
+// Intent messages (paused-only delivery): the engine's detached run journals
+// the human turn (worker "user", kind "user") on the intent's node before the
+// continuation runs — mock lands the same rows on the task's activity tail,
+// then a mocked continuation result ~1.5s later.
+export function intentJournal(taskID: number, intentID: string, message: string): void {
+  chatTails.push({
+    id: chatEventID(),
+    task_id: taskID,
+    node_id: intentID,
+    worker: "user",
+    kind: "user",
+    summary: message,
+    ts: new Date().toISOString(),
+  });
+  setTimeout(() => {
+    chatTails.push({
+      id: chatEventID(),
+      task_id: taskID,
+      node_id: intentID,
+      worker: "worker-2",
+      kind: "result",
+      summary: `Continued with your steering: "${message.slice(0, 60)}" — narrowed the check to the shard timeout budget and resumed.`,
+      ts: new Date().toISOString(),
+    });
+  }, 1500);
+}
+
+// ── Conversations ────────────────────────────────────────────────────────────
+// Standalone chats bound to one of the three builtin agent identities
+// (planner | mainagent | worker). Rows mirror db.Conversation /
+// db.ConvActivity; the human turn journals worker "user" kind "user", the
+// agent's answer lands as kind "result".
+
+export interface MockConversation {
+  id: number;
+  agent_key: string;
+  title: string;
+  pinned: boolean;
+  pinned_at?: string;
+  created_at: string;
+  updated_at: string;
+  running: boolean;
+}
+
+let convSeq = 0;
+function nextConvID(): number {
+  convSeq += 1;
+  return 500 + convSeq;
+}
+
+function convRow(
+  id: number,
+  worker: string,
+  kind: string,
+  summary: string,
+  detail?: string,
+  isError = false,
+): ConversationEvent {
+  return {
+    id,
+    worker,
+    kind,
+    ...(detail ? { detail } : {}),
+    is_error: isError,
+    summary,
+    created_at: new Date().toISOString(),
+  };
+}
+
+export const conversations: MockConversation[] = [
+  {
+    id: 501,
+    agent_key: "planner",
+    title: "Plan the CI flake follow-up",
+    pinned: true,
+    pinned_at: "2026-11-26T08:00:00Z",
+    created_at: "2026-11-26T07:30:00Z",
+    updated_at: "2026-11-26T08:05:00Z",
+    running: false,
+  },
+  {
+    id: 502,
+    agent_key: "mainagent",
+    title: "",
+    pinned: false,
+    created_at: "2026-11-26T09:00:00Z",
+    updated_at: "2026-11-26T09:02:00Z",
+    running: false,
+  },
+  {
+    id: 503,
+    agent_key: "worker",
+    title: "Worker consult: retry caps",
+    pinned: false,
+    created_at: "2026-11-26T10:00:00Z",
+    updated_at: "2026-11-26T10:01:00Z",
+    running: false,
+  },
+];
+
+export const convActivity = new Map<number, ConversationEvent[]>([
+  [
+    501,
+    [
+      convRow(1, "user", "user", "Should we re-shard the CI test job or just bump the per-shard timeout?"),
+      convRow(
+        2,
+        "planner",
+        "result",
+        "Re-sharding is the safer fix: the flake clusters in shard 3, and raising the timeout masks the shared budget problem. Split the job into 4 shards and keep 30s per attempt.",
+      ),
+    ],
+  ],
+  [
+    502,
+    [
+      convRow(3, "user", "user", "Summarize the audit result in one line."),
+      convRow(
+        4,
+        "mainagent",
+        "result",
+        "The flake is a per-shard timeout budget shared across retry attempts; fixed by moving the deadline inside the attempt loop (40/40 clean runs after).",
+      ),
+    ],
+  ],
+  [
+    503,
+    [
+      convRow(5, "user", "user", "Why cap retries at 3 instead of 5?"),
+      convRow(
+        6,
+        "worker",
+        "result",
+        "Three attempts cover the observed 15% failure rate with margin; five attempts risk compounding a systematic failure into a long stall.",
+      ),
+    ],
+  ],
+]);
+
+export function conversationCreate(agentKey: string, title: string): MockConversation {
+  const now = new Date().toISOString();
+  const conv: MockConversation = {
+    id: nextConvID(),
+    agent_key: agentKey,
+    title,
+    pinned: false,
+    created_at: now,
+    updated_at: now,
+    running: false,
+  };
+  conversations.unshift(conv);
+  convActivity.set(conv.id, []);
+  return conv;
+}
+
+// conversationReply journals the human turn immediately and lands a mocked
+// agent reply ~1.2s later (same shape as the task chat tail, conversation-
+// scoped so conversationStreamSubscribe fans it out).
+export function conversationReply(convID: number, text: string): void {
+  const conv = conversations.find((c) => c.id === convID);
+  if (!conv) throw new Error(`conversation not found: ${convID}`);
+  const rows = convActivity.get(convID) ?? [];
+  const base = rows.reduce((m, r) => Math.max(m, r.id), 0);
+  rows.push(convRow(base + 1, "user", "user", text));
+  conv.running = true;
+  // First-turn auto-title (mirrors ARTEX: an empty title takes the opener).
+  if (!conv.title) conv.title = text.slice(0, 40);
+  conv.updated_at = new Date().toISOString();
+  convActivity.set(convID, rows);
+  setTimeout(() => {
+    const list = convActivity.get(convID) ?? [];
+    const last = list.reduce((m, r) => Math.max(m, r.id), 0);
+    list.push(
+      convRow(
+        last + 1,
+        conv.agent_key,
+        "result",
+        `Mock reply from the ${conv.agent_key} agent. You asked: "${text.slice(0, 80)}"`,
+      ),
+    );
+    conv.running = false;
+    conv.updated_at = new Date().toISOString();
+    convActivity.set(convID, list);
+  }, 1200);
+}
+
+export function conversationStop(convID: number): void {
+  const conv = conversations.find((c) => c.id === convID);
+  if (!conv) throw new Error(`conversation not found: ${convID}`);
+  conv.running = false;
+}
+
+// ── Side questions ───────────────────────────────────────────────────────────
+// In-memory request store (the Go side is in-memory too); the stream replays
+// the lifecycle events that have fired so far, then flows the rest live.
+
+export type MockSideqStatus = "started" | "snapshot_taken" | "answered" | "failed" | "timed_out" | "cancelled";
+
+export interface MockSideQuestion {
+  id: number;
+  parentKey: string;
+  question: string;
+  status: MockSideqStatus;
+  answer: string;
+  error?: string;
+  createdAt: number;
+}
+
+export const sideQuestions = new Map<number, MockSideQuestion>();
+let sideqSeq = 0;
+
+export function sideQuestionCreate(parentKey: string, question: string): MockSideQuestion {
+  sideqSeq += 1;
+  const id = 900 + sideqSeq;
+  const req: MockSideQuestion = {
+    id,
+    parentKey,
+    question,
+    status: "started",
+    answer: "",
+    createdAt: Date.now(),
+  };
+  sideQuestions.set(id, req);
+  // Snapshot lands quickly; the answer ~1.6s later (bounded by the server's
+  // 120s budget in real life — the mock compresses so the UI is observable).
+  setTimeout(() => {
+    if (req.status !== "started") return;
+    req.status = "snapshot_taken";
+  }, 250);
+  setTimeout(() => {
+    if (req.status !== "snapshot_taken") return;
+    req.status = "answered";
+    req.answer = `Mock answer over the frozen snapshot — you asked: "${question.slice(0, 80)}". The snapshot was taken at admission, so later parent activity does not affect this answer.`;
+  }, 1600);
+  return req;
+}
+
+export function sideQuestionCancel(id: number): void {
+  const req = sideQuestions.get(id);
+  if (!req) throw new Error(`side question not found: ${id}`);
+  if (req.status === "answered" || req.status === "failed" || req.status === "timed_out") return;
+  req.status = "cancelled";
+}

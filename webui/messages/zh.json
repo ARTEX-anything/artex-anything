@@ -116,7 +116,14 @@
       "statusDown": "不可达",
       "notLoaded": "无法加载服务器信息",
       "linksSection": "相关页面",
-      "readOnlyNote": "运行时配置管理暂不在当前 API 契约内；本页仅展示服务器当前暴露的信息。"
+      "readOnlyNote": "Worker 数可在上方调整；本页其余运行时信息为只读报告，展示服务器当前暴露的内容。",
+      "workersTitle": "并发 Worker 数",
+      "workersSave": "保存",
+      "workersSaveFailed": "Worker 数保存失败",
+      "workersSaved": "Worker 数已设为 {count}",
+      "workersSavedFollowPack": "Worker 数已改为跟随能力包配置",
+      "workersCurrent": "当前：{count}",
+      "workersHint": "对此后启动的任务生效的并发 Worker 数。设为 0 表示跟随各能力包 tuning.workers 的设定。"
     },
     "agents": {
       "subtitle": "Agent、角色及其工具授权（注册表查看器）"
@@ -354,7 +361,8 @@
         "graph": "探索链路",
         "findings": "发现",
         "entities": "实体",
-        "approvals": "审批"
+        "approvals": "审批",
+        "sessions": "会话"
       },
       "overview": {
         "taskTitle": "任务",
@@ -387,16 +395,70 @@
         "live": "实时推送中",
         "idle": "连接空闲",
         "streamError": "推送错误"
+      },
+      "sessions": {
+        "channelList": "频道",
+        "channels": {
+          "main": "主 Agent",
+          "planner": "规划者"
+        },
+        "intentChannels": "意图频道",
+        "noIntents": "暂无意图",
+        "intentChannel": "意图 #{id}",
+        "live": "实时",
+        "loadFailed": "频道加载失败",
+        "sendFailed": "发送失败",
+        "controlFailed": "控制操作失败",
+        "pause": "暂停",
+        "resume": "恢复",
+        "pauseHint": "暂停该意图上的执行 Worker，以便介入引导",
+        "resumeHint": "不发送消息，直接恢复执行",
+        "working": "处理中…",
+        "gatePaused": "已暂停——在下方输入引导消息，Worker 将带着该消息继续执行。",
+        "gateRunning": "执行中——请先暂停才能引导该意图。",
+        "gateIdle": "该意图上没有存活的 Worker。",
+        "mainPlaceholder": "向主 Agent 发消息…",
+        "plannerPlaceholder": "向任务规划者发消息（将作为提示在其下次唤醒时送达）…",
+        "intentPlaceholder": "输入给已暂停 Worker 的引导消息…",
+        "intentPlaceholderOff": "仅已暂停的意图接受消息"
       }
     }
   },
   "chat": {
     "title": "对话",
     "live": "实时",
-    "placeholder": "向任务的主 Agent 发消息（图工具）…",
-    "placeholderNoTask": "请先选择任务…",
+    "placeholder": "输入消息…",
+    "placeholderRunning": "Agent 正在回复…",
     "sendFailed": "发送失败",
-    "listFailed": "任务加载失败"
+    "listFailed": "对话列表加载失败",
+    "loadFailed": "会话记录加载失败",
+    "stopFailed": "停止失败",
+    "stop": "停止本轮回复",
+    "untitled": "新对话",
+    "running": "运行中",
+    "pinned": "已置顶",
+    "renameHint": "双击重命名",
+    "rename": "重命名",
+    "renameFailed": "重命名失败",
+    "pin": "置顶",
+    "unpin": "取消置顶",
+    "pinFailed": "置顶操作失败",
+    "delete": "删除",
+    "deleteFailed": "删除失败",
+    "cancel": "取消",
+    "manage": "管理对话「{title}」",
+    "pickAgent": "选择要对话的 Agent",
+    "railHint": "在任务之外与规划者、主 Agent 或 Worker 角色单独对话。",
+    "empty": "还没有对话",
+    "emptyHint": "在左侧选择一个 Agent 并发出第一条消息——对话会在发送时自动创建。",
+    "startWith": "开始和「{agent}」对话",
+    "deleteConfirmTitle": "删除「{title}」？",
+    "deleteConfirmBody": "对话及其消息将被永久删除，此操作不可撤销。",
+    "agents": {
+      "planner": "规划者",
+      "mainagent": "主 Agent",
+      "worker": "Worker"
+    }
   },
   "findings": {
     "title": "发现",
@@ -591,5 +653,18 @@
       "failed": "失败",
       "skipped": "已跳过"
     }
+  },
+  "sideQuestion": {
+    "button": "旁路提问",
+    "hint": "基于该频道冻结快照的一次性问答——任务继续运行，回答不会影响执行。",
+    "placeholder": "就当前频道提问…",
+    "ask": "提问",
+    "thinking": "正在基于冻结快照思考…",
+    "cancel": "取消",
+    "answerTitle": "回答",
+    "dismiss": "关闭",
+    "failed": "旁路提问失败",
+    "timedOut": "旁路提问超时",
+    "cancelled": "已取消"
   }
 }

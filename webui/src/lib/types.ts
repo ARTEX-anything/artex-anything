@@ -264,16 +264,164 @@ export interface JobCreated {
   status: JobStatus;
 }
 
-// ── Chat (HITL main role) ─────────────────────────────────────────────────────
+// ── Chat (HITL channels) ──────────────────────────────────────────────────────
+
+// Channel picks which live channel a human turn goes to: "main" (default) is
+// the HITL main-role conversation; "planner" talks to the task planner
+// (journalled as worker="planner", delivered as a hint to the live run).
+export type ChatChannel = "main" | "planner";
 
 export interface ChatSendInput {
   taskID: number;
   text: string;
+  channel?: ChatChannel;
 }
 
 export interface ChatAccepted {
   accepted: boolean;
   taskID: number;
+  channel?: ChatChannel;
+}
+
+// ── Settings (GET/PUT /api/settings) ──────────────────────────────────────────
+
+// Workers is the concurrent worker count applied to tasks started after the
+// change. 0 = "follow the pack's tuning.workers" (the stored sentinel).
+export interface Settings {
+  workers: number;
+}
+
+// ── Intent supervision (GET /tasks/:id/intents, pause/resume/messages) ───────
+
+// One superviseable intent. `state` is the graph node state (open/running/
+// paused/done/…); `live` is the authoritative "a worker holds live registered
+// work on this right now" flag from the current run. id is int64 on the wire —
+// kept as a number like other activity ids; the node_id stream filter takes
+// its decimal string form.
+export interface Intent {
+  id: number;
+  summary: string;
+  state: string;
+  owner?: string;
+  priority: number;
+  live: boolean;
+}
+
+export interface IntentsResponse {
+  intents: Intent[];
+}
+
+export interface IntentControlResult {
+  id: number;
+  state: string;
+}
+
+// POST .../intents/:iid/messages — valid ONLY while the intent is paused; the
+// detached run resumes it with the message. request_id dedups retries (409 on
+// a duplicate).
+export interface IntentMessageInput {
+  message: string;
+  request_id: string;
+}
+
+export interface IntentMessageResult extends IntentControlResult {
+  accepted: boolean;
+  request_id: string;
+}
+
+// ── Conversations (standalone chats with the builtin agent identities) ───────
+
+// AgentKey is one of the three builtin identities a standalone conversation
+// may bind to — the conversation runs the generic chat agent with that role's
+// prompts, not the autonomous loop.
+export type AgentKey = "planner" | "mainagent" | "worker";
+
+export interface Conversation {
+  id: number;
+  agent_key: AgentKey | (string & {});
+  title: string;
+  pinned: boolean;
+  pinned_at?: string;
+  created_at: string;
+  updated_at: string;
+  // Present while a turn is in flight (best-effort; the UI also tracks its
+  // own optimistic in-flight state after POST messages).
+  running?: boolean;
+}
+
+export interface ConversationsResponse {
+  conversations: Conversation[];
+}
+
+export interface ConversationCreateInput {
+  agent_key: AgentKey;
+  title?: string;
+}
+
+export interface ConversationPatch {
+  title?: string;
+  pinned?: boolean;
+}
+
+// One recorded conversation step (human message or an agent execution step).
+// Same shape family as the task activity Event but conversation-scoped: no
+// task_id, and the timestamp column is created_at. Detail is omitted from
+// stream frames; requested with the activity endpoint (?detail=1).
+export interface ConversationEvent {
+  id: number;
+  worker?: Worker;
+  kind?: EventKind | (string & {});
+  tool?: string;
+  is_error?: boolean;
+  summary: string;
+  detail?: string;
+  created_at: string;
+}
+
+export interface ConversationActivityResponse {
+  activity: ConversationEvent[];
+  // Present when older pages remain above the requested window (paged replay
+  // with ?before=).
+  has_more?: boolean;
+}
+
+export interface ConversationMessageAccepted {
+  accepted: boolean;
+  id: number;
+}
+
+// ── Side questions (one-shot Q&A over a frozen parent snapshot) ──────────────
+
+export type SideQuestionParentType = "intent" | "task-chat" | "conversation";
+
+export interface SideQuestionParent {
+  type: SideQuestionParentType;
+  id: number;
+  task_id?: number;
+}
+
+export interface SideQuestionCreateInput {
+  parent: SideQuestionParent;
+  question: string;
+  request_id?: string;
+}
+
+export interface SideQuestionCreated {
+  id: number;
+}
+
+// Lifecycle of one side question, in stream order: started → snapshot_taken →
+// answer_done | failed | timed_out | cancelled (terminal). The answer text
+// rides the answer_done frame.
+export type SideQuestionStatus = "started" | "snapshot_taken" | "answered" | "failed" | "timed_out" | "cancelled";
+
+// One SSE lifecycle frame from GET /api/side-questions/:id/stream.
+export interface SideQuestionStreamEvent {
+  event: "started" | "snapshot_taken" | "answer_done" | "failed" | "timed_out" | "cancelled";
+  id: number;
+  status: SideQuestionStatus;
+  answer?: string;
+  error?: string;
 }
 
 // ── Meta ──────────────────────────────────────────────────────────────────────

@@ -116,7 +116,14 @@
       "statusDown": "Unreachable",
       "notLoaded": "Could not load server information",
       "linksSection": "Related pages",
-      "readOnlyNote": "Runtime settings management is not part of the current API contract; this page reports what the server exposes today."
+      "readOnlyNote": "Worker tuning is managed above; the other runtime surfaces here are read-only reports of what the server exposes today.",
+      "workersTitle": "Workers",
+      "workersSave": "Save",
+      "workersSaveFailed": "Failed to save the worker count",
+      "workersSaved": "Worker count set to {count}",
+      "workersSavedFollowPack": "Worker count set to follow the pack tuning",
+      "workersCurrent": "current: {count}",
+      "workersHint": "Concurrent workers for tasks started after this change. Set 0 to follow each pack's tuning.workers."
     },
     "agents": {
       "subtitle": "Agents, roles and their tool grants (registry viewer)"
@@ -354,7 +361,8 @@
         "graph": "Graph",
         "findings": "Findings",
         "entities": "Entities",
-        "approvals": "Approvals"
+        "approvals": "Approvals",
+        "sessions": "Sessions"
       },
       "overview": {
         "taskTitle": "Task",
@@ -387,16 +395,70 @@
         "live": "Streaming live",
         "idle": "Stream idle",
         "streamError": "Stream error"
+      },
+      "sessions": {
+        "channelList": "Channels",
+        "channels": {
+          "main": "Main agent",
+          "planner": "Planner"
+        },
+        "intentChannels": "Intent channels",
+        "noIntents": "No intents yet",
+        "intentChannel": "Intent #{id}",
+        "live": "Live",
+        "loadFailed": "Failed to load the channel",
+        "sendFailed": "Send failed",
+        "controlFailed": "Control failed",
+        "pause": "Pause",
+        "resume": "Resume",
+        "pauseHint": "Pause the live worker on this intent so you can steer it",
+        "resumeHint": "Resume without sending a message",
+        "working": "Working…",
+        "gatePaused": "Paused — type below to steer the worker; it resumes with your message.",
+        "gateRunning": "Running — pause it first to steer this intent.",
+        "gateIdle": "No live worker on this intent.",
+        "mainPlaceholder": "Message the main agent…",
+        "plannerPlaceholder": "Message the task planner (delivered as a hint on its next wake)…",
+        "intentPlaceholder": "Type a steering message for the paused worker…",
+        "intentPlaceholderOff": "Only a paused intent accepts messages"
       }
     }
   },
   "chat": {
-    "title": "Chat",
+    "title": "Conversations",
     "live": "Live",
-    "placeholder": "Message the task's main agent (graph tools)…",
-    "placeholderNoTask": "Select a task first…",
+    "placeholder": "Type a message…",
+    "placeholderRunning": "The agent is replying…",
     "sendFailed": "Send failed",
-    "listFailed": "Failed to load tasks"
+    "listFailed": "Failed to load conversations",
+    "loadFailed": "Failed to load transcript",
+    "stopFailed": "Stop failed",
+    "stop": "Stop this turn",
+    "untitled": "New conversation",
+    "running": "Running",
+    "pinned": "Pinned",
+    "renameHint": "Double-click to rename",
+    "rename": "Rename",
+    "renameFailed": "Rename failed",
+    "pin": "Pin",
+    "unpin": "Unpin",
+    "pinFailed": "Pin toggle failed",
+    "delete": "Delete",
+    "deleteFailed": "Delete failed",
+    "cancel": "Cancel",
+    "manage": "Manage conversation \"{title}\"",
+    "pickAgent": "Pick the agent to talk to",
+    "railHint": "Standalone chats with the planner, the main agent, or a worker role — outside any task.",
+    "empty": "No conversations yet",
+    "emptyHint": "Pick an agent in the left rail and send the first message — the conversation is created as you send.",
+    "startWith": "Start talking to the {agent}",
+    "deleteConfirmTitle": "Delete \"{title}\"?",
+    "deleteConfirmBody": "The conversation and its messages will be permanently removed. This cannot be undone.",
+    "agents": {
+      "planner": "Planner",
+      "mainagent": "Main agent",
+      "worker": "Worker"
+    }
   },
   "findings": {
     "title": "Findings",
@@ -591,5 +653,18 @@
       "failed": "Failed",
       "skipped": "Skipped"
     }
+  },
+  "sideQuestion": {
+    "button": "Side question",
+    "hint": "One-shot Q&A over a frozen snapshot of this channel — the run keeps going, the answer will not change it.",
+    "placeholder": "Ask about this channel…",
+    "ask": "Ask",
+    "thinking": "Thinking over the frozen snapshot…",
+    "cancel": "Cancel",
+    "answerTitle": "Answer",
+    "dismiss": "Dismiss",
+    "failed": "The side question failed",
+    "timedOut": "The side question timed out",
+    "cancelled": "Cancelled"
   }
 }

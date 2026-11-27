@@ -22,6 +22,20 @@ import { api } from "@/lib/api";
 import type { Event } from "@/lib/types";
 import { workerColor } from "@/lib/worker-color";
 
+// TranscriptEvent is the slice of an activity row the renderer reads. Task
+// activity rows (Event) satisfy it directly; conversation rows (which carry
+// created_at, an optional worker and no task_id) are normalized to it at the
+// api boundary. worker/kind/tool stay optional because conversation rows may
+// omit them; groupSteps defaults worker to "" for lane coloring.
+export type TranscriptEvent = Omit<Event, "task_id" | "worker" | "kind" | "tool" | "detail" | "is_error"> & {
+  task_id?: number;
+  worker?: string;
+  kind?: string;
+  tool?: string;
+  detail?: string;
+  is_error?: boolean;
+};
+
 const chip = (worker: string) =>
   `mt-0.5 shrink-0 rounded px-1 text-[9px] font-medium text-white ${workerColor(worker)}`;
 
@@ -85,14 +99,14 @@ export function createDetailProvider(taskId: number): DetailProvider {
 // with the same tool name (parallel calls of one tool resolve in order); a
 // run of consecutive conversational steps from the same worker is one message.
 type Group =
-  | { type: "user"; key: number; step: Event; intent?: boolean }
-  | { type: "answer"; key: number; step: Event }
+  | { type: "user"; key: number; step: TranscriptEvent; intent?: boolean }
+  | { type: "answer"; key: number; step: TranscriptEvent }
   | { type: "round"; key: number; label: string }
-  | { type: "approval"; key: number; step: Event }
-  | { type: "tool"; key: number; worker: string; use?: Event; result?: Event }
-  | { type: "msg"; key: number; worker: string; steps: Event[] };
+  | { type: "approval"; key: number; step: TranscriptEvent }
+  | { type: "tool"; key: number; worker: string; use?: TranscriptEvent; result?: TranscriptEvent }
+  | { type: "msg"; key: number; worker: string; steps: TranscriptEvent[] };
 
-function groupSteps(steps: Event[]): Group[] {
+function groupSteps(steps: TranscriptEvent[]): Group[] {
   const out: Group[] = [];
   const openTools = new Map<string, Extract<Group, { type: "tool" }>[]>();
   for (const s of steps) {
@@ -117,7 +131,7 @@ function groupSteps(steps: Event[]): Group[] {
       continue;
     }
     if (s.kind === "tool_use") {
-      const g: Extract<Group, { type: "tool" }> = { type: "tool", key: s.id, worker: s.worker, use: s };
+      const g: Extract<Group, { type: "tool" }> = { type: "tool", key: s.id, worker: s.worker ?? "", use: s };
       const key = s.tool ?? "";
       const open = openTools.get(key) ?? [];
       open.push(g);
@@ -131,14 +145,14 @@ function groupSteps(steps: Event[]): Group[] {
       if (g) {
         g.result = s;
       } else {
-        out.push({ type: "tool", key: s.id, worker: s.worker, result: s }); // orphan result
+        out.push({ type: "tool", key: s.id, worker: s.worker ?? "", result: s }); // orphan result
       }
       continue;
     }
     // hint / sweep / error (and any pack-extra kind) coalesce into messages.
     const last = out[out.length - 1];
     if (last && last.type === "msg" && last.worker === s.worker) last.steps.push(s);
-    else out.push({ type: "msg", key: s.id, worker: s.worker, steps: [s] });
+    else out.push({ type: "msg", key: s.id, worker: s.worker ?? "", steps: [s] });
   }
   return out;
 }
@@ -168,7 +182,7 @@ function ActivityTime({ ts }: { ts: string }) {
 // ApprovalCard renders an inline approval event. CP3 activity rows don't carry
 // the approval's id, so this is display-only (decisions live on the approvals
 // page via /api/approvals/pending + POST /api/approvals/:id/decide).
-function ApprovalCard({ step }: { step: Event }) {
+function ApprovalCard({ step }: { step: TranscriptEvent }) {
   const t = useTranslations("transcript.approval");
   return (
     <div className="my-2 rounded-lg border border-amber-400/50 bg-amber-50/40 p-3 text-amber-700 text-xs dark:bg-amber-950/15 dark:text-amber-400">
@@ -321,7 +335,7 @@ function MessageBlock({
 // "user") or the engine-generated intent that leads a worker session
 // (intent=true). summary is a truncated first line, so the full message is
 // pulled via the detail provider once the bubble nears the viewport.
-function UserRow({ step, intent, provider }: { step: Event; intent?: boolean; provider: DetailProvider }) {
+function UserRow({ step, intent, provider }: { step: TranscriptEvent; intent?: boolean; provider: DetailProvider }) {
   const Icon = intent ? Compass : UserIcon;
   const [ref, inView] = useInView();
   const inline = step.detail && step.detail.length > 0 ? step.detail : null;
@@ -358,7 +372,7 @@ function UserRow({ step, intent, provider }: { step: Event; intent?: boolean; pr
 
 // AnswerBlock renders the agent's summary (kind="result") in full — never
 // collapsed; the full body comes from the detail provider.
-function AnswerBlock({ step, provider }: { step: Event; provider: DetailProvider }) {
+function AnswerBlock({ step, provider }: { step: TranscriptEvent; provider: DetailProvider }) {
   const [ref, inView] = useInView();
   const [full, setFull] = React.useState<string | null>(null);
   React.useEffect(() => {
@@ -401,7 +415,7 @@ function ExecView({
   provider,
   roundFallback,
 }: {
-  activity: Event[];
+  activity: TranscriptEvent[];
   provider: DetailProvider;
   roundFallback: string;
 }) {
@@ -434,7 +448,15 @@ function ExecView({
 // Transcript renders a task's activity as a compact grouped execution replay:
 // human turns, intents, tool calls (use+result paired), approvals, hints,
 // sweeps and errors — live or historical.
-export function Transcript({ activity, live, taskId }: { activity: Event[]; live?: boolean; taskId?: number }) {
+export function Transcript({
+  activity,
+  live,
+  taskId,
+}: {
+  activity: TranscriptEvent[];
+  live?: boolean;
+  taskId?: number;
+}) {
   const t = useTranslations("transcript");
   const provider = React.useMemo(
     () =>

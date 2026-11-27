@@ -4,7 +4,14 @@
 // rendering empty states. Reached via api.ts's http() when ?mock=1 (or
 // NEXT_PUBLIC_MOCK=1); component tests import mockHandle directly.
 
-import type { Event, LogLine, MCPUserServer, StreamEvent } from "@/lib/types";
+import type {
+  ConversationEvent,
+  Event,
+  LogLine,
+  MCPUserServer,
+  SideQuestionStreamEvent,
+  StreamEvent,
+} from "@/lib/types";
 
 import * as D from "./data";
 
@@ -221,19 +228,23 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     return D.mcpHealthFor(decodeURIComponent(seg[1]), decodeURIComponent(seg[2])) as T;
   }
 
-  // ---- chat ----
+  // ---- chat (HITL channels: main | planner) ----
   if (method === "POST" && path === "/chat") {
-    const { taskID, text } = parseBody(body);
+    const { taskID, text, channel } = parseBody(body);
     if (!text) throw new Error("empty text");
     const id = Number(taskID);
     if (![...D.tasks, ...D.tasks2].some((t) => t.id === id)) throw new Error("unknown task");
-    // Journal the human turn immediately (worker "main"), then land a mocked
-    // assistant reply ~1.2s later — mockStreamSubscribe tails chatTails, so
-    // both reach the UI through the same merge path as real SSE frames.
+    const ch = channel === "planner" ? "planner" : "main";
+    if (ch === "planner" && !D.tasks.find((t) => t.id === id)?.running) {
+      throw new Error("planner channel requires a live run; start the task first");
+    }
+    // Journal the human turn immediately (worker "main" or "planner"), then
+    // land a mocked reply ~1.2s later — mockStreamSubscribe tails chatTails,
+    // so both reach the UI through the same merge path as real SSE frames.
     D.chatTails.push({
       id: D.chatEventID(),
       task_id: id,
-      worker: "main",
+      worker: ch,
       kind: "user",
       summary: String(text),
       ts: new Date().toISOString(),
@@ -243,13 +254,141 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
       D.chatTails.push({
         id: D.chatEventID(),
         task_id: id,
-        worker: "main",
+        worker: ch,
         kind: "result",
-        summary: `Mock reply: graph tools are wired for task #${id}. You asked: "${replyText.slice(0, 80)}"`,
+        summary: `Mock reply (${ch} channel) for task #${id}. You asked: "${replyText.slice(0, 80)}"`,
         ts: new Date().toISOString(),
       });
     }, 1200);
-    return { accepted: true, taskID: id } as T;
+    return { accepted: true, taskID: id, channel: ch } as T;
+  }
+
+  // ---- settings ----
+  if (method === "GET" && path === "/settings") return { ...D.settings } as T;
+  if (method === "PUT" && path === "/settings") {
+    const input = parseBody(body);
+    const workers = Number(input.workers);
+    if (!Number.isInteger(workers) || workers < 0) throw new Error("workers must be >= 0 (0 = follow pack tuning)");
+    D.settings.workers = workers;
+    return { ...D.settings } as T;
+  }
+
+  // ---- intent supervision ----
+  if (method === "GET" && seg[0] === "tasks" && seg[2] === "intents" && seg.length === 3) {
+    return { intents: D.intentsFor(Number(seg[1])) } as T;
+  }
+  if (method === "POST" && seg[0] === "tasks" && seg[2] === "intents" && seg.length === 5 && seg[4] === "pause") {
+    const taskID = Number(seg[1]);
+    const intent = D.findIntent(taskID, seg[3]);
+    if (!intent.live) throw new Error("intent holds no live work (pause refused)");
+    D.intentSetState(taskID, intent.id, { state: "paused", live: false });
+    return { id: seg[3], state: "paused" } as T;
+  }
+  if (method === "POST" && seg[0] === "tasks" && seg[2] === "intents" && seg.length === 5 && seg[4] === "resume") {
+    const taskID = Number(seg[1]);
+    const intent = D.findIntent(taskID, seg[3]);
+    if (intent.state !== "paused") throw new Error("intent is not paused (resume refused)");
+    D.intentSetState(taskID, intent.id, { state: "open", live: false });
+    return { id: seg[3], state: "open" } as T;
+  }
+  if (method === "POST" && seg[0] === "tasks" && seg[2] === "intents" && seg.length === 5 && seg[4] === "messages") {
+    const taskID = Number(seg[1]);
+    const intent = D.findIntent(taskID, seg[3]);
+    const input = parseBody(body);
+    const message = String(input.message ?? "").trim();
+    if (!message) throw new Error("message must not be empty");
+    if (!input.request_id) throw new Error("request_id is required");
+    // The contract: messages are valid ONLY while paused (409 otherwise).
+    if (intent.state !== "paused") throw new Error("only a paused intent accepts messages; pause it first");
+    D.intentSetState(taskID, intent.id, { state: "running", live: true });
+    D.intentJournal(taskID, intent.id, message);
+    return { id: seg[3], state: "running", accepted: true, request_id: String(input.request_id) } as T;
+  }
+
+  // ---- conversations (standalone chats with the builtin agent identities) ----
+  if (method === "GET" && path === "/conversations") {
+    const agentKey = query.get("agent_key");
+    const list = agentKey ? D.conversations.filter((c) => c.agent_key === agentKey) : D.conversations;
+    return { conversations: list } as T;
+  }
+  if (method === "POST" && path === "/conversations") {
+    const input = parseBody(body);
+    const agentKey = String(input.agent_key ?? "");
+    if (!["planner", "mainagent", "worker"].includes(agentKey)) throw new Error(`unknown agent_key ${agentKey}`);
+    return D.conversationCreate(agentKey, String(input.title ?? "")) as T;
+  }
+  if (method === "GET" && seg[0] === "conversations" && seg.length === 2) {
+    const conv = D.conversations.find((c) => c.id === Number(seg[1]));
+    if (!conv) notFound(path);
+    return conv as T;
+  }
+  if (method === "PATCH" && seg[0] === "conversations" && seg.length === 2) {
+    const conv = D.conversations.find((c) => c.id === Number(seg[1]));
+    if (!conv) notFound(path);
+    const input = parseBody(body);
+    if (typeof input.title === "string") {
+      if (!input.title.trim()) throw new Error("title must not be empty");
+      conv.title = input.title.trim();
+    }
+    if (typeof input.pinned === "boolean") {
+      conv.pinned = input.pinned;
+      if (conv.pinned) conv.pinned_at = new Date().toISOString();
+      else delete conv.pinned_at;
+    }
+    conv.updated_at = new Date().toISOString();
+    return conv as T;
+  }
+  if (method === "DELETE" && seg[0] === "conversations" && seg.length === 2) {
+    const conv = D.conversations.find((c) => c.id === Number(seg[1]));
+    if (!conv) notFound(path);
+    D.conversations.splice(D.conversations.indexOf(conv), 1);
+    D.convActivity.delete(conv.id);
+    return { deleted: conv.id } as T;
+  }
+  if (method === "POST" && seg[0] === "conversations" && seg[2] === "messages" && seg.length === 3) {
+    const conv = D.conversations.find((c) => c.id === Number(seg[1]));
+    if (!conv) notFound(path);
+    const input = parseBody(body);
+    const text = String(input.text ?? "").trim();
+    if (!text) throw new Error("text is required");
+    if (conv.running) throw new Error("a turn is already in flight for this conversation");
+    D.conversationReply(conv.id, text);
+    return { accepted: true, id: conv.id } as T;
+  }
+  if (method === "POST" && seg[0] === "conversations" && seg[2] === "stop" && seg.length === 3) {
+    const conv = D.conversations.find((c) => c.id === Number(seg[1]));
+    if (!conv) notFound(path);
+    D.conversationStop(conv.id);
+    return { stopped: true } as T;
+  }
+  if (method === "GET" && seg[0] === "conversations" && seg[2] === "activity" && seg.length === 3) {
+    const id = Number(seg[1]);
+    if (!D.conversations.some((c) => c.id === id) && !D.convActivity.has(id)) notFound(path);
+    const rows = D.convActivity.get(id) ?? [];
+    const after = Number(query.get("after") ?? 0);
+    const before = Number(query.get("before") ?? 0);
+    let page = rows.filter((e) => e.id > after);
+    if (before > 0) page = page.filter((e) => e.id < before);
+    const withDetail = query.get("detail") === "1";
+    const activity = page.map((e) => (withDetail ? e : { ...e, detail: undefined }));
+    return { activity, has_more: false } as T;
+  }
+
+  // ---- side questions ----
+  if (method === "POST" && path === "/side-questions") {
+    const input = parseBody(body);
+    const question = String(input.question ?? "").trim();
+    if (!question) throw new Error("question is required");
+    const parent = (input.parent ?? {}) as Record<string, unknown>;
+    const type = String(parent.type ?? "");
+    const id = Number(parent.id ?? 0);
+    const parentKey = `${type}:${parent.task_id ?? ""}:${id}`;
+    const req = D.sideQuestionCreate(parentKey, question);
+    return { id: req.id } as T;
+  }
+  if (method === "POST" && seg[0] === "side-questions" && seg[2] === "cancel" && seg.length === 3) {
+    D.sideQuestionCancel(Number(seg[1]));
+    return { cancelled: true } as T;
   }
 
   notFound(`${method} ${path}`);
@@ -265,46 +404,78 @@ export interface MockStreamHandle {
   close(): void;
 }
 
-const liveVerbs: Array<(id: number, tick: number) => StreamEvent> = [
-  (id, tick) => ({
-    id,
-    task_id: 41,
-    worker: "worker-2",
-    kind: "tool_use",
-    tool: "grep",
-    summary: `grep("timeout", "ci") #${tick}`,
-    ts: new Date().toISOString(),
-  }),
-  (id, tick) => ({
-    id,
-    task_id: 41,
-    worker: "worker-2",
-    kind: "tool_result",
-    tool: "grep",
-    summary: `1 match in the test job #${tick}`,
-    ts: new Date().toISOString(),
-  }),
-  (id, tick) => ({
-    id,
-    task_id: 41,
-    worker: "main",
-    kind: "result",
-    summary: `Interim summary #${tick}: the flakiness clusters in the shard runner.`,
-    ts: new Date().toISOString(),
-  }),
-];
+// StreamFilter mirrors the sessions view's per-channel narrowing (the server's
+// chat stream filter / ?node_id= filter).
+export interface MockStreamFilter {
+  channel?: "main" | "planner";
+  nodeID?: string;
+}
+
+// liveVerbsFor: the synthetic engine-loop verbs, shaped to survive the
+// subscriber's filter — a channel subscriber must receive rows on its own
+// worker, a node subscriber rows on its own node (the real server filters
+// server-side; the mock just emits matching rows).
+function liveVerbsFor(filter: MockStreamFilter | undefined): Array<(id: number, tick: number) => StreamEvent> {
+  const worker = filter?.channel ?? "worker-2";
+  const nodeID = filter?.nodeID;
+  const base = nodeID != null ? { node_id: nodeID } : {};
+  return [
+    (id, tick) => ({
+      id,
+      task_id: 41,
+      ...base,
+      worker,
+      kind: "tool_use",
+      tool: "grep",
+      summary: `grep("timeout", "ci") #${tick}`,
+      ts: new Date().toISOString(),
+    }),
+    (id, tick) => ({
+      id,
+      task_id: 41,
+      ...base,
+      worker,
+      kind: "tool_result",
+      tool: "grep",
+      summary: `1 match in the test job #${tick}`,
+      ts: new Date().toISOString(),
+    }),
+    (id, tick) => ({
+      id,
+      task_id: 41,
+      ...base,
+      worker,
+      kind: "result",
+      summary: `Interim summary #${tick}: the flakiness clusters in the shard runner.`,
+      ts: new Date().toISOString(),
+    }),
+  ];
+}
+
+// streamFilterMatches applies the subscriber's filter to one row (backlog and
+// chat-tail frames alike), mirroring the server-side WHERE clauses: a channel
+// is an exact worker match (server/chat.go), a node filter an exact node_id
+// match (server/activity.go).
+function streamFilterMatches(e: Event, filter: MockStreamFilter | undefined): boolean {
+  if (filter?.channel) return e.worker === filter.channel;
+  if (filter?.nodeID != null) return e.node_id === filter.nodeID;
+  return true;
+}
 
 export function mockStreamSubscribe(
   taskID: number,
   after: number,
   onEvent: (e: StreamEvent) => void,
   onLive?: () => void,
+  filter?: MockStreamFilter,
 ): MockStreamHandle {
   // Backlog = the task's scripted transcript PLUS any chat rows already in the
   // tail (activityFor is the same source the REST backlog serves, so the SSE
-  // replay and a late subscriber can never diverge).
-  const backlog = D.activityFor(taskID).filter((e) => e.id > after);
+  // replay and a late subscriber can never diverge), narrowed by the filter
+  // exactly like the server-side stream would.
+  const backlog = D.activityFor(taskID).filter((e) => e.id > after && streamFilterMatches(e, filter));
   let cursor = Math.max(after, ...backlog.map((e) => e.id));
+  const liveVerbs = liveVerbsFor(filter);
   let tick = 0;
   let closed = false;
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -351,11 +522,12 @@ export function mockStreamSubscribe(
     );
   }
 
-  // Chat tail poll: POST /chat appends rows to D.chatTails; emit anything the
-  // subscriber has not seen yet, mirroring the server's live fan-out.
+  // Chat tail poll: POST /chat and the intent-message flow append rows to
+  // D.chatTails; emit anything the subscriber has not seen yet (and the filter
+  // admits), mirroring the server's live fan-out.
   const poll = setInterval(() => {
     if (closed) return;
-    const fresh = D.chatTails.filter((e) => e.task_id === taskID && e.id > cursor);
+    const fresh = D.chatTails.filter((e) => e.task_id === taskID && e.id > cursor && streamFilterMatches(e, filter));
     for (const e of fresh) {
       cursor = Math.max(cursor, e.id);
       onLive?.();
@@ -368,6 +540,92 @@ export function mockStreamSubscribe(
     close() {
       closed = true;
       for (const t of [...timers, ...timers2]) clearTimeout(t);
+    },
+  };
+}
+
+// mockConversationSubscribe: the conversation stream's mock twin — replay the
+// conversation's rows after `after`, then poll convActivity for new rows (POST
+// .../messages appends through conversationReply) so the transcript updates
+// through the same merge path as real SSE frames.
+export function mockConversationSubscribe(
+  conversationID: number,
+  after: number,
+  onEvent: (e: ConversationEvent) => void,
+  onLive?: () => void,
+): MockStreamHandle {
+  let cursor = after;
+  let closed = false;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+
+  const replay = (D.convActivity.get(conversationID) ?? []).filter((e) => e.id > after);
+  replay.forEach((e, i) => {
+    timers.push(
+      setTimeout(
+        () => {
+          if (closed) return;
+          cursor = Math.max(cursor, e.id);
+          onLive?.();
+          onEvent({ ...e });
+        },
+        15 * (i + 1),
+      ),
+    );
+  });
+
+  const poll = setInterval(() => {
+    if (closed) return;
+    const fresh = (D.convActivity.get(conversationID) ?? []).filter((e) => e.id > cursor);
+    for (const e of fresh) {
+      cursor = Math.max(cursor, e.id);
+      onLive?.();
+      onEvent({ ...e });
+    }
+  }, 500);
+
+  return {
+    close() {
+      closed = true;
+      clearInterval(poll);
+      for (const t of timers) clearTimeout(t);
+    },
+  };
+}
+
+// mockSideQuestionSubscribe: replays the lifecycle events already recorded on
+// the request, then flows the remaining ones live (started → snapshot_taken →
+// answered, or a terminal cancel/timeout).
+export function mockSideQuestionSubscribe(id: number, onEvent: (e: SideQuestionStreamEvent) => void): MockStreamHandle {
+  let closed = false;
+  const timers: ReturnType<typeof setTimeout>[] = [];
+
+  const emit = (req: D.MockSideQuestion) => {
+    onEvent({
+      event: req.status === "answered" ? "answer_done" : req.status,
+      id: req.id,
+      status: req.status,
+      ...(req.status === "answered" ? { answer: req.answer } : {}),
+      ...(req.error ? { error: req.error } : {}),
+    });
+  };
+
+  let lastEmitted: D.MockSideQuestion["status"] | null = null;
+  const poll = setInterval(() => {
+    if (closed) return;
+    const req = D.sideQuestions.get(id);
+    if (!req) return;
+    if (req.status !== lastEmitted) {
+      lastEmitted = req.status;
+      emit(req);
+    }
+  }, 250);
+  timers.push(poll);
+
+  return {
+    close() {
+      closed = true;
+      clearInterval(poll);
+      for (const t of timers) clearTimeout(t);
     },
   };
 }

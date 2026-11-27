@@ -4,14 +4,18 @@ import { useEffect, useState } from "react";
 
 import Link from "next/link";
 
+import { Loader2 } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { toast } from "sonner";
 
 import { SystemPageHeader } from "@/components/system-page-header";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
-import type { Health, Version } from "@/lib/types";
+import type { Health, Settings, Version } from "@/lib/types";
 
 function InfoRow({ label, value, mono }: { readonly label: string; readonly value: string; readonly mono?: boolean }) {
   return (
@@ -50,6 +54,88 @@ function HealthBadge({
 // meta routes — so this page reports exactly what the server exposes today
 // (health + version) and links to the related system pages. Honest placeholder
 // over invented features.
+// WorkersSetting — the concurrent worker count (PUT /api/settings): an int ≥ 1
+// overrides the pack's tuning.workers with exactly this count; 0 = "follow the
+// pack's tuning". Applies to tasks started AFTER the change (the value is read
+// per task start server-side).
+function WorkersSetting() {
+  const t = useTranslations("system.settings");
+  const [workers, setWorkers] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    api
+      .settingsGet()
+      .then((s: Settings) => {
+        setWorkers(s.workers);
+        setDraft(String(s.workers));
+        setLoaded(true);
+      })
+      .catch((e) => {
+        toast.error(`${t("workersSaveFailed")}: ${(e as Error).message}`);
+        setLoaded(true);
+      });
+  }, [t]);
+
+  const parsed = Number(draft);
+  const valid = Number.isInteger(parsed) && parsed >= 0;
+  const dirty = workers !== null && draft !== String(workers);
+
+  async function save() {
+    if (!valid || saving) return;
+    setSaving(true);
+    try {
+      const s = await api.settingsPut(parsed);
+      setWorkers(s.workers);
+      setDraft(String(s.workers));
+      toast.success(s.workers === 0 ? t("workersSavedFollowPack") : t("workersSaved", { count: s.workers }));
+    } catch (e) {
+      toast.error(`${t("workersSaveFailed")}: ${(e as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">{t("workersTitle")}</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2">
+        {!loaded ? (
+          <Skeleton className="h-9 w-40" />
+        ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              type="number"
+              min={0}
+              step={1}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void save();
+              }}
+              aria-label={t("workersTitle")}
+              className="w-28"
+              disabled={saving}
+            />
+            <Button size="sm" onClick={() => void save()} disabled={!valid || !dirty || saving} className="gap-1">
+              {saving && <Loader2 className="size-3.5 animate-spin" />}
+              {t("workersSave")}
+            </Button>
+            {workers !== null && (
+              <span className="text-muted-foreground text-xs">{t("workersCurrent", { count: workers })}</span>
+            )}
+          </div>
+        )}
+        <p className="text-muted-foreground text-xs">{t("workersHint")}</p>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function SystemSettingsPage() {
   const t = useTranslations("system.settings");
   const tn = useTranslations("nav");
@@ -75,6 +161,8 @@ export default function SystemSettingsPage() {
           {t("notLoaded")} ({error})
         </p>
       )}
+
+      <WorkersSetting />
 
       <Card>
         <CardHeader>
