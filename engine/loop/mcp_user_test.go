@@ -178,7 +178,7 @@ func (m *sseMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // in-memory pool spec still carries the template.
 func TestMCPPoolUserZaiSSEInterpolation(t *testing.T) {
 	const token = "tok-abc123"
-	t.Setenv("ANTHROPIC_AUTH_TOKEN_TEST", token)
+	t.Setenv("SEARCH_API_KEY_TEST", token)
 	mock := &sseMock{}
 	srv := httptest.NewServer(mock)
 	defer srv.Close()
@@ -205,7 +205,7 @@ func TestMCPPoolUserZaiSSEInterpolation(t *testing.T) {
 	}
 	// Resolve returns the transport adapter's tool (the full dotted name);
 	// session assembly sanitizes the server part (scoping test below).
-	if tl.Name() != "mcp__acme_web-search-sse__web_search" {
+	if tl.Name() != "mcp__acme.web-search-sse__web_search" {
 		t.Errorf("tool name = %q", tl.Name())
 	}
 	q, h := mock.seen()
@@ -321,10 +321,10 @@ func TestMCPPoolUserRolesScoping(t *testing.T) {
 		t.Errorf("all-roles server missing: planner=%v worker=%v", plan, work)
 	}
 	// Dotted registry name → underscore-sanitized session tool name.
-	if !plan["mcp__z_ai-srv__ping"] {
+	if !plan["mcp__acme_srv__ping"] {
 		t.Errorf("dotted name not attached/sanitized: %v", plan)
 	}
-	if plan["mcp__acme_srv__ping"] {
+	if plan["mcp__acme.srv__ping"] {
 		t.Errorf("dotted name reached the session unsanitized: %v", plan)
 	}
 	if plan["mcp__workers__ping"] {
