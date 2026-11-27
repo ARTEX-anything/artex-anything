@@ -166,7 +166,16 @@ type Manager struct {
 	runs     map[int64]*Run
 	results  map[int64]settledResult
 	taskPack map[int64]string // task id → pack name (rebuilds on boot)
-	closed   bool
+	// workDirs remembers the agents' working directory each task launched
+	// with, so resumeTask revives the run in the same directory (StartTask's
+	// workDir argument is per-call and otherwise lost after settle).
+	workDirs map[int64]string
+	// runtimeWorkers is the last worker-count override the server passed to
+	// StartTask (its stored settings value). resumeTask re-reads it per
+	// resume, exactly like StartTask re-reads it per launch; 0 = follow the
+	// pack's tuning.workers.
+	runtimeWorkers int
+	closed         bool
 
 	subs *fanout
 
@@ -217,6 +226,7 @@ func New(opts Options) (*Manager, error) {
 		runs:     map[int64]*Run{},
 		results:  map[int64]settledResult{},
 		taskPack: map[int64]string{},
+		workDirs: map[int64]string{},
 		subs:     newFanout(),
 		convSubs: newFanout(),
 		convRuns: map[int64]*convRun{},
@@ -487,6 +497,9 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 		m.mu.Unlock()
 		return 0, ErrAtCapacity
 	}
+	// Remember the runtime workers override: resumeTask re-reads it per
+	// resume (the same per-launch read StartTask performs here).
+	m.runtimeWorkers = workers
 	m.mu.Unlock()
 
 	task, err := st.CreateTask(context.Background(), packName, goal, description)
@@ -503,11 +516,49 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 		workDir = m.opts.WorkDir
 	}
 
+	if err := m.launchRun(engineLaunch{
+		pack: p, packDir: dir, packName: packName, store: st, guard: g, provider: prov,
+		taskID: task.ID, workDir: workDir, workers: workers,
+		startedBy: "StartTask",
+	}); err != nil {
+		return 0, err
+	}
+
+	m.logf("task %d started (pack %s, goal %q)", task.ID, packName, goal)
+	return task.ID, nil
+}
+
+// engineLaunch carries everything one engine launch needs over an existing
+// task — the shared input of StartTask and resumeTask.
+type engineLaunch struct {
+	pack     *pack.Pack
+	packDir  string
+	packName string
+	store    store.GraphStore
+	guard    *guard.Evaluator
+	provider llm.Provider
+	taskID   int64
+	// workDir is the agents' working directory (StartTask's override or the
+	// manager default; resumeTask replays the remembered one).
+	workDir string
+	// workers is the runtime worker-count override; 0 = follow the pack's
+	// tuning.workers.
+	workers   int
+	startedBy string // log/observability note: who launched the run
+}
+
+// launchRun spawns one engine goroutine over an existing task — the shared
+// tail of StartTask and resumeTask. Worker-pool sizing from the pack tuning
+// plus the runtime override, a fresh Control handle + planner hint channel +
+// transcript store per launch, run-map bookkeeping under the manager lock
+// (re-checked: never two live runs for one task), and the settle goroutine
+// (canceled-status correction, settle journal row, result retention).
+func (m *Manager) launchRun(l engineLaunch) error {
 	// Worker pool: the runtime override wins; otherwise the pack's tuning
 	// (the loop falls back to its own default when the tuning value is zero).
-	tuning := p.Tuning
-	if workers > 0 {
-		tuning.Workers = workers
+	tuning := l.pack.Tuning
+	if l.workers > 0 {
+		tuning.Workers = l.workers
 	}
 	pool := tuning.Workers
 	if pool <= 0 {
@@ -519,23 +570,25 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 	// hint channel (the "planner" chat channel), and the per-pack JSONL
 	// transcript store keyed by the deterministic per-intent session id
 	// (paused intents resume their conversation; removed with the task).
+	// Fresh per launch: a resumed run must not inherit the settled run's
+	// half-drained hint channel or its unbound Control.
 	ctl := &loop.Control{}
 	hints := make(chan engine.HintEvent, hintChannelSize)
-	transcripts := transcript.NewStore(filepath.Join(m.opts.DataDir, "transcripts", packName))
+	transcripts := transcript.NewStore(filepath.Join(m.opts.DataDir, "transcripts", l.packName))
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	run := &Run{
-		TaskID: task.ID, Pack: packName, Cancel: cancel,
+		TaskID: l.taskID, Pack: l.packName, Cancel: cancel,
 		done: make(chan struct{}),
 		ctl:  ctl, hints: hints, workers: pool,
 	}
 	cfg := loop.Config{
-		Pack:     p,
-		PackDir:  dir,
-		Store:    st,
-		TaskID:   task.ID,
-		Provider: prov,
-		WorkDir:  workDir,
+		Pack:     l.pack,
+		PackDir:  l.packDir,
+		Store:    l.store,
+		TaskID:   l.taskID,
+		Provider: l.provider,
+		WorkDir:  l.workDir,
 		Model:    m.opts.Model,
 		// Pack engine constants (heartbeat, planner wake policy, worker
 		// count, …): the loop resolves zero/empty values to its defaults,
@@ -544,12 +597,14 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 		// SettleGrace 0 = the engine default; servers may shorten it later.
 		SettleGrace: 0,
 		// Free-text goals seed the origin goal so the run can settle as
-		// goal_met instead of a goalless stop that verifies nothing.
+		// goal_met instead of a goalless stop that verifies nothing. On a
+		// resumed task the graph already carries goals, so the seed is a
+		// no-op there (the loop seeds only when no goal node exists).
 		SeedOriginGoal: true,
 		Events:         m.emit,
-		Guard:          g,
+		Guard:          l.guard,
 		AskPolicy:      loop.AskQueue,
-		Approvals:      loop.StoreApprovalSink{Store: st},
+		Approvals:      loop.StoreApprovalSink{Store: l.store},
 		Logf:           m.logf,
 		// User-level MCP registry (fresh read per run): merged under the
 		// pack's mcp.json in the run's MCP pool (pack wins on conflicts).
@@ -563,8 +618,24 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 	}
 
 	m.mu.Lock()
-	m.runs[task.ID] = run
-	m.taskPack[task.ID] = packName
+	if m.closed {
+		m.mu.Unlock()
+		return ErrClosed
+	}
+	// Final guard under the lock: a resumed task must never end up with two
+	// live engine goroutines (the auto-resume path races user actions); the
+	// concurrency cap applies to resumes exactly like StartTask.
+	if _, live := m.runs[l.taskID]; live {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: task %d already has a live run", ErrTaskRunning, l.taskID)
+	}
+	if len(m.runs) >= m.opts.Concurrency {
+		m.mu.Unlock()
+		return ErrAtCapacity
+	}
+	m.runs[l.taskID] = run
+	m.taskPack[l.taskID] = l.packName
+	m.workDirs[l.taskID] = l.workDir
 	m.mu.Unlock()
 
 	go func() {
@@ -576,8 +647,8 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 		// manager corrects the persisted status to `stopped` so a canceled
 		// task never reads as successfully complete.
 		if run.canceled.Load() && rerr == nil {
-			if err := st.SetTaskStatus(qctx, task.ID, "stopped"); err != nil {
-				m.logf("task %d: correcting canceled status to stopped: %v", task.ID, err)
+			if err := l.store.SetTaskStatus(qctx, l.taskID, "stopped"); err != nil {
+				m.logf("task %d: correcting canceled status to stopped: %v", l.taskID, err)
 			}
 		}
 		// Journal the settle line: the engine logs it but writes no terminal
@@ -587,27 +658,27 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 			reason += " (" + rerr.Error() + ")"
 		}
 		summary := fmt.Sprintf("task settled: reason=%s in %s", reason, res.Duration.Truncate(time.Millisecond))
-		if id, err := st.AppendActivity(qctx, task.ID, 0, "engine", "result", "", summary, ""); err == nil {
+		if id, err := l.store.AppendActivity(qctx, l.taskID, 0, "engine", "result", "", summary, ""); err == nil {
 			m.emit(loop.Event{
-				ID: id, TaskID: task.ID, TS: time.Now(),
+				ID: id, TaskID: l.taskID, TS: time.Now(),
 				Kind: loop.EventResult, Worker: "engine", Summary: summary,
 			})
 		}
 
 		m.mu.Lock()
-		delete(m.runs, task.ID)
+		delete(m.runs, l.taskID)
 		// Retain the settled result past the run's lifetime: GET
 		// /api/tasks/:id must keep reporting it after the run entry is
 		// forgotten (survives until the task is deleted; a result settled by
 		// a PREVIOUS process is unrecoverable — see SettledResult).
-		m.results[task.ID] = settledResult{res: res, err: rerr}
+		m.results[l.taskID] = settledResult{res: res, err: rerr}
 		m.mu.Unlock()
 		run.result, run.err = res, rerr
 		close(run.done)
 	}()
 
-	m.logf("task %d started (pack %s, goal %q)", task.ID, packName, goal)
-	return task.ID, nil
+	m.logf("task %d started (%s; pack %s, %d workers)", l.taskID, l.startedBy, l.packName, pool)
+	return nil
 }
 
 // CancelTask cancels a live run with a named cause ("canceled by user") and
@@ -746,6 +817,7 @@ func (m *Manager) DeleteTask(taskID int64) error {
 	m.removeTranscripts(name, taskID)
 	m.mu.Lock()
 	delete(m.taskPack, taskID)
+	delete(m.workDirs, taskID)
 	delete(m.results, taskID)
 	m.mu.Unlock()
 	return nil

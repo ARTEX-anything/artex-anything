@@ -70,7 +70,20 @@ Working rules:
 - Answer the human's question directly and concisely.
 - Use the graph tools to record durable facts the run should know, to add goals
   or intents when the human steers the work, and to read the current state.
-- Be honest about what the graph actually contains; never invent findings.`
+- Be honest about what the graph actually contains; never invent findings.
+
+New work on a settled task:
+- When the human requests NEW work and the task has already settled (its run
+  finished), bring the work to the GRAPH: call set_goals for each new outcome
+  (with acceptance criteria the pack provers can verify) and add_intent for
+  the first concrete steps (batch independent steps in one call). After your
+  reply the engine resumes the run automatically and the planner takes over
+  from the graph — no further action needed.
+- Do NOT write instruction files to disk expecting the planner to read them:
+  the planner reads the graph, not the workspace.
+- While a run is live, steer it with steer_work / kill_work and the planner
+  hint channel instead; goals/intents written during a live run are steering,
+  not a restart.`
 
 // chatPromptData mirrors the engine loop's prompt template fields so pack
 // prompts written for the loop render identically here.
@@ -109,19 +122,25 @@ func (m *Manager) Chat(taskID int64, text string) error {
 	}
 
 	// Human turn first: persisted + emitted, so the chat stream shows the
-	// question while the assistant is still thinking.
-	if _, err := m.journalRow(taskID, 0, "main", "user", "", text, ""); err != nil {
+	// question while the assistant is still thinking. Its row id is the
+	// turn's start marker: the auto-resume check only considers tool_use
+	// rows journalled after it.
+	turnStart, err := m.journalRow(taskID, 0, "main", "user", "", text, "")
+	if err != nil {
 		return fmt.Errorf("manager: journalling chat turn: %w", err)
 	}
 
-	go m.runChatTurn(taskID, text)
+	go m.runChatTurn(taskID, turnStart, text)
 	return nil
 }
 
 // runChatTurn executes one fresh main session over the transcript history.
 // Runs in its own goroutine; every failure is journalled, never surfaced to
-// the HTTP caller.
-func (m *Manager) runChatTurn(taskID int64, text string) {
+// the HTTP caller. turnStartID is the activity id of this turn's user row
+// (the auto-resume detection window). When the turn settles, the settled-task
+// auto-resume check runs (resume.go): graph writes on a settled task restart
+// the engine.
+func (m *Manager) runChatTurn(taskID int64, turnStartID int64, text string) {
 	packName, _ := m.packOf(taskID)
 	p, dir, err := m.pack(packName)
 	if err != nil {
@@ -277,6 +296,9 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 	if _, err := m.journalRow(taskID, 0, "main", "result", "", out, ""); err != nil {
 		m.logf("chat task %d: journalling reply: %v", taskID, err)
 	}
+	// The turn settled: new work the main agent wrote to the graph on a
+	// settled task restarts the engine (a failed turn never reaches here).
+	m.maybeAutoResume(taskID, turnStartID)
 }
 
 // maxChatReplyRunes bounds one journalled assistant reply.
