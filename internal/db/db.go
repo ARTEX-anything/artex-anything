@@ -56,6 +56,33 @@ var migrations = []string{
 		key   TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	)`,
+
+	// Standalone conversations (chat threads) + their activity stream. Ported
+	// from ARTEX db/schema.sql §I; adapted: no llm_profile_id (one global LLM
+	// profile here), TIMESTAMPTZ→TEXT (RFC3339 UTC), BIGSERIAL→INTEGER
+	// (sqlite rowid AUTOINCREMENT), partial indexes dropped (no tool_use_id).
+	`CREATE TABLE IF NOT EXISTS conversations (
+		id         INTEGER PRIMARY KEY,
+		agent_key  TEXT NOT NULL,
+		title      TEXT NOT NULL DEFAULT '',
+		pinned_at  TEXT,
+		created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+		updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+	)`,
+	`CREATE TABLE IF NOT EXISTS conversation_activities (
+		id              INTEGER PRIMARY KEY,
+		conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+		worker          TEXT,
+		kind            TEXT,
+		tool            TEXT,
+		is_error        INTEGER NOT NULL DEFAULT 0,
+		summary         TEXT,
+		detail          TEXT,
+		created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC, id DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_conv_act ON conversation_activities(conversation_id, id)`,
 }
 
 // DB is a handle to the global application SQLite database.
