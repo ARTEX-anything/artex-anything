@@ -204,6 +204,29 @@ func (m *Manager) runChatTurn(taskID int64, text string) {
 	}
 	assembled.Apply(&opts)
 	opts.Tools = append(opts.Tools, policy.WrapDefaults(tool.DefaultTools())...)
+	// ARTEX mainagent parity (S3): while a run is live, the human's
+	// main-chat agent holds the supervision tools (steer_work) over the
+	// run's running workers via the run's Control handle — the human's
+	// proxy can course-correct a worker mid-intent. Skipped when the run is
+	// settled (the Control handle is closed and every call would error) or
+	// when a name collides with an already-assembled tool (warn-and-skip,
+	// the engine's supervision collision rule).
+	if run := m.RunOf(taskID); run != nil && run.ctl != nil && run.ctl.Live() {
+		for _, sup := range loop.NewSupervisionTools(run.ctl, st, taskID) {
+			taken := false
+			for _, t := range opts.Tools {
+				if t.Name() == sup.Name() {
+					taken = true
+					break
+				}
+			}
+			if taken {
+				m.logf("chat task %d: supervision tool %q collides with an assembled tool; skipped", taskID, sup.Name())
+				continue
+			}
+			opts.Tools = append(opts.Tools, sup)
+		}
+	}
 	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 

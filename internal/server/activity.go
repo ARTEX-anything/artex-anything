@@ -104,21 +104,52 @@ func (s *Server) handleTaskActivity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"activity": out})
 }
 
-// handleActivityStream serves GET /api/tasks/:id/activity/stream (SSE).
+// handleActivityStream serves GET /api/tasks/:id/activity/stream (SSE),
+// optionally narrowed with ?kind=, ?worker=, ?node_id= (exact match on the
+// event's node id).
 func (s *Server) handleActivityStream(w http.ResponseWriter, r *http.Request) {
-	s.serveStream(w, r, streamFilter{})
+	var filter streamFilter
+	if v := r.URL.Query().Get("node_id"); v != "" {
+		n, err := parseI64(v)
+		if err != nil || n < 0 {
+			writeErr(w, http.StatusBadRequest, "bad node_id (decimal >= 0)")
+			return
+		}
+		filter.nodeID, filter.nodeIDSet = n, true
+	}
+	s.serveStream(w, r, filter)
 }
 
 // handleChatStream serves GET /api/tasks/:id/chat/stream — the same activity
-// stream, filtered to the HITL main role.
+// stream narrowed to one chat channel: ?channel=main (default; the HITL main
+// role) or ?channel=planner (the hint ledger: planner round rows + the
+// planner-channel user rows).
 func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
-	s.serveStream(w, r, streamFilter{worker: "main"})
+	channel := r.URL.Query().Get("channel")
+	if channel == "" {
+		channel = "main"
+	}
+	var filter streamFilter
+	switch channel {
+	case "main":
+		filter.worker = "main"
+	case "planner":
+		filter.worker = "planner"
+	default:
+		writeErr(w, http.StatusBadRequest, "channel must be \"main\" or \"planner\"")
+		return
+	}
+	s.serveStream(w, r, filter)
 }
 
 // streamFilter narrows which activity rows a stream carries.
 type streamFilter struct {
 	kind   string
 	worker string
+	// nodeID (with nodeIDSet) filters on the exact event node id — a node_id
+	// of 0 is a legal filter (task-level rows), hence the set flag.
+	nodeID    int64
+	nodeIDSet bool
 }
 
 // flushableResponseWriter guards against a handler writer that lost its
@@ -228,6 +259,9 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, filter stre
 			if filter.worker != "" && row.Worker != filter.worker {
 				continue
 			}
+			if filter.nodeIDSet && ev.NodeID != filter.nodeID {
+				continue
+			}
 			since = ev.ID
 			send(row)
 		case <-ping.C:
@@ -244,6 +278,9 @@ func (f streamFilter) matches(row store.ActivityRow) bool {
 		return false
 	}
 	if f.worker != "" && row.Worker != f.worker {
+		return false
+	}
+	if f.nodeIDSet && row.NodeID != f.nodeID {
 		return false
 	}
 	return true

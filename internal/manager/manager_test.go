@@ -250,12 +250,12 @@ func TestConcurrencyCap(t *testing.T) {
 	}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	id1, err := m.StartTask("p", "goal one", "", "")
+	id1, err := m.StartTask("p", "goal one", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool { return m.RunOf(id1) != nil })
-	if _, err := m.StartTask("p", "goal two", "", ""); !errors.Is(err, ErrAtCapacity) {
+	if _, err := m.StartTask("p", "goal two", "", "", 0); !errors.Is(err, ErrAtCapacity) {
 		t.Errorf("second StartTask err = %v, want ErrAtCapacity", err)
 	}
 	// The seeded origin goal keeps a run alive on the heartbeat, so exit the
@@ -281,7 +281,7 @@ func TestCancelTask(t *testing.T) {
 	}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	id, err := m.StartTask("p", "cancel me", "", "")
+	id, err := m.StartTask("p", "cancel me", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestDeleteTaskRefusesWhileRunning(t *testing.T) {
 	}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	id, err := m.StartTask("p", "delete me", "", "")
+	id, err := m.StartTask("p", "delete me", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +345,7 @@ func TestEventFanout(t *testing.T) {
 	}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	id, err := m.StartTask("p", "emit events", "", "")
+	id, err := m.StartTask("p", "emit events", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -427,7 +427,7 @@ func TestShutdownCancelsRuns(t *testing.T) {
 	}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	if _, err := m.StartTask("p", "shutdown me", "", ""); err != nil {
+	if _, err := m.StartTask("p", "shutdown me", "", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := m.TaskStatus(1); err != nil {
@@ -513,7 +513,7 @@ func TestPackIdentityResolution(t *testing.T) {
 	defer done()
 
 	// Canonical: the manifest name (what the UI sends).
-	id, err := m.StartTask("software-dev", "goal by name", "", "")
+	id, err := m.StartTask("software-dev", "goal by name", "", "", 0)
 	if err != nil {
 		t.Fatalf("StartTask by yaml name: %v", err)
 	}
@@ -522,7 +522,7 @@ func TestPackIdentityResolution(t *testing.T) {
 	}
 
 	// Back-compat: the bundle directory name (`artex run -pack dev`).
-	id2, err := m.StartTask("dev", "goal by dir", "", "")
+	id2, err := m.StartTask("dev", "goal by dir", "", "", 0)
 	if err != nil {
 		t.Fatalf("StartTask by dir name: %v", err)
 	}
@@ -531,7 +531,7 @@ func TestPackIdentityResolution(t *testing.T) {
 	}
 
 	// Unknown ref: ErrUnknownPack whose message lists name AND dir.
-	_, err = m.StartTask("nope", "goal", "", "")
+	_, err = m.StartTask("nope", "goal", "", "", 0)
 	if !errors.Is(err, ErrUnknownPack) {
 		t.Fatalf("unknown ref err = %v, want ErrUnknownPack", err)
 	}
@@ -550,7 +550,7 @@ func TestSettledResultRetainedAfterRunForgotten(t *testing.T) {
 	m, done := newTestManager(t, Options{}, map[string]store.GraphStore{"p": st})
 	defer done()
 
-	id, err := m.StartTask("p", "settle and remember", "", "")
+	id, err := m.StartTask("p", "settle and remember", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

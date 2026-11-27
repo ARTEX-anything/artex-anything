@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 
 	"github.com/artex-anything/artex-anything/engine"
 	"github.com/artex-anything/artex-anything/engine/guard"
@@ -105,9 +106,19 @@ type Options struct {
 
 // Run is one live (or just-finished) engine run tracked by the manager.
 type Run struct {
-	TaskID   int64
-	Pack     string
-	Cancel   context.CancelCauseFunc
+	TaskID int64
+	Pack   string
+	Cancel context.CancelCauseFunc
+	// ctl is the run's supervision handle: loop.Run binds it for the run's
+	// lifetime (pause/resume/steer/kill intents, detached chat messages) and
+	// every method errors once the run has returned (Control.Live).
+	ctl *loop.Control
+	// hints carries human hints to the planner (the "planner" chat channel;
+	// buffered, overflow is refused by SendHint).
+	hints chan engine.HintEvent
+	// workers is the effective worker-pool size the run started with (the
+	// pack's tuning.workers, or the runtime override passed to StartTask).
+	workers  int
 	done     chan struct{}
 	result   engine.EngineResult
 	err      error
@@ -123,6 +134,13 @@ func (r *Run) Done() bool {
 		return false
 	}
 }
+
+// Control returns the run's supervision handle (non-nil, but its methods
+// error once the run has returned — check Control.Live first).
+func (r *Run) Control() *loop.Control { return r.ctl }
+
+// Workers returns the effective worker-pool size the run started with.
+func (r *Run) Workers() int { return r.workers }
 
 // Result returns the engine result and error of a finished run (zero values
 // while still running).
@@ -417,7 +435,13 @@ func (m *Manager) reconcile() {
 // for a bad pack. packRef may be the pack.yaml `name` (canonical, what the
 // UI sends) or a bundle directory name (back-compat); the task is recorded
 // under the canonical name either way.
-func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, error) {
+//
+// workers is the runtime worker-count override (the server passes the stored
+// settings value on every call, so a change applies to tasks started
+// afterwards): 0 = follow the pack's tuning.workers (zero → the engine
+// default), >0 overrides it. The effective pool size is kept on the Run
+// (Run.Workers) for observability.
+func (m *Manager) StartTask(packRef, goal, description, workDir string, workers int) (int64, error) {
 	p, dir, err := m.pack(packRef)
 	if err != nil {
 		return 0, err
@@ -455,8 +479,32 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, 
 		workDir = m.opts.WorkDir
 	}
 
+	// Worker pool: the runtime override wins; otherwise the pack's tuning
+	// (the loop falls back to its own default when the tuning value is zero).
+	tuning := p.Tuning
+	if workers > 0 {
+		tuning.Workers = workers
+	}
+	pool := tuning.Workers
+	if pool <= 0 {
+		pool = loop.DefaultWorkers
+	}
+
+	// Supervision + transcripts (S3): a Control handle bound by loop.Run for
+	// the run's lifetime (intents API, main-chat steer_work), the planner
+	// hint channel (the "planner" chat channel), and the per-pack JSONL
+	// transcript store keyed by the deterministic per-intent session id
+	// (paused intents resume their conversation; removed with the task).
+	ctl := &loop.Control{}
+	hints := make(chan engine.HintEvent, hintChannelSize)
+	transcripts := transcript.NewStore(filepath.Join(m.opts.DataDir, "transcripts", packName))
+
 	ctx, cancel := context.WithCancelCause(context.Background())
-	run := &Run{TaskID: task.ID, Pack: packName, Cancel: cancel, done: make(chan struct{})}
+	run := &Run{
+		TaskID: task.ID, Pack: packName, Cancel: cancel,
+		done: make(chan struct{}),
+		ctl:  ctl, hints: hints, workers: pool,
+	}
 	cfg := loop.Config{
 		Pack:     p,
 		PackDir:  dir,
@@ -468,7 +516,7 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, 
 		// Pack engine constants (heartbeat, planner wake policy, worker
 		// count, …): the loop resolves zero/empty values to its defaults,
 		// so this only ever tightens what the pack declares.
-		Tuning: p.Tuning,
+		Tuning: tuning,
 		// SettleGrace 0 = the engine default; servers may shorten it later.
 		SettleGrace: 0,
 		// Free-text goals seed the origin goal so the run can settle as
@@ -482,6 +530,12 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string) (int64, 
 		// User-level MCP registry (fresh read per run): merged under the
 		// pack's mcp.json in the run's MCP pool (pack wins on conflicts).
 		UserMCPServers: m.userMCPServers(),
+		// Worker supervision (S3): per-intent pause/resume/steer/kill and
+		// detached chat-message runs; the planner's hint channel; per-intent
+		// transcripts for pause→resume/chat continuation.
+		Control:     ctl,
+		Hints:       hints,
+		Transcripts: transcripts,
 	}
 
 	m.mu.Lock()
@@ -665,11 +719,31 @@ func (m *Manager) DeleteTask(taskID int64) error {
 	if err := st.DeleteTask(context.Background(), taskID); err != nil {
 		return err
 	}
+	m.removeTranscripts(name, taskID)
 	m.mu.Lock()
 	delete(m.taskPack, taskID)
 	delete(m.results, taskID)
 	m.mu.Unlock()
 	return nil
+}
+
+// removeTranscripts deletes the task's per-intent transcript files
+// (<DataDir>/transcripts/<pack>/exp<taskID>-*). File-by-file os.Remove (no
+// recursive delete): sidechain DIRECTORIES that still hold files fail the
+// remove and are logged, never fatal — deleting a task must succeed even if
+// a transcript file is locked or a directory lingers.
+func (m *Manager) removeTranscripts(packName string, taskID int64) {
+	dir := filepath.Join(m.opts.DataDir, "transcripts", packName)
+	matches, err := filepath.Glob(filepath.Join(dir, fmt.Sprintf("exp%d-*", taskID)))
+	if err != nil {
+		m.logf("task %d: globbing transcripts in %s: %v", taskID, dir, err)
+		return
+	}
+	for _, path := range matches {
+		if err := os.Remove(path); err != nil {
+			m.logf("task %d: removing transcript %s: %v", taskID, path, err)
+		}
+	}
 }
 
 // Running returns the ids of tasks with live engine goroutines.

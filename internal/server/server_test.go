@@ -167,6 +167,9 @@ func newTestServer(t *testing.T, opts fixtureOpts) *serverFixture {
 	if herr != nil {
 		t.Fatal(herr)
 	}
+	// Handler opens the app database (<DataDir>/app.db); release the handle
+	// before t.TempDir cleanup (Windows: an open sqlite file blocks RemoveAll).
+	t.Cleanup(func() { _ = srv.appdb.Close() })
 	f := &serverFixture{
 		t: t, handler: h, srv: srv,
 		packsDir: packsDir, dataDir: dataDir, stores: stores,

@@ -31,7 +31,14 @@ func (s *Server) handleTaskCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "goal or description is required")
 		return
 	}
-	id, err := s.mgr.StartTask(body.Pack, body.Goal, body.Description, body.WorkDir)
+	// The stored workers setting is read PER TASK START (see settings.go):
+	// 0 = follow the pack's tuning.workers, >0 overrides it.
+	workers, err := s.runtimeWorkers()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	id, err := s.mgr.StartTask(body.Pack, body.Goal, body.Description, body.WorkDir, workers)
 	if err != nil {
 		switch {
 		case errors.Is(err, manager.ErrAtCapacity):
@@ -154,6 +161,7 @@ func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.forgetTaskRequests(id)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
 

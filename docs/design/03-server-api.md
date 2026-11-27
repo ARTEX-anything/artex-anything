@@ -93,8 +93,8 @@ Kinds: `round|intent|tool_use|tool_result|usage|result|sweep|hint|error|approval
 | Method | Path | Response | Errors |
 |---|---|---|---|
 | GET | `/api/tasks/:id/activity?after=&kind=&limit=&worker=&detail=1` | `{"activity":[row…]}` — rows with `id > after` ascending (TailActivity replay; `after=0` = from the start) | 404 |
-| GET | `/api/tasks/:id/activity/stream` | **SSE** (see below) | 401/404 |
-| GET | `/api/tasks/:id/chat/stream` | Same SSE, filtered `worker=main` | 401/404 |
+| GET | `/api/tasks/:id/activity/stream?kind=&worker=&node_id=` | **SSE** (see below); optional `node_id=` narrows to exact `node_id` matches (task-level rows are `node_id=0`) | 401/400/404 |
+| GET | `/api/tasks/:id/chat/stream?channel=` | Same SSE filtered to one chat channel: `channel=main` (default) → `worker=main`; `channel=planner` → `worker=planner` (planner round rows + the planner-channel user rows) | 400 bad channel; 401/404 |
 
 ### SSE frame format
 
@@ -117,6 +117,36 @@ data: <activity row JSON>\n
 - A slow consumer is dropped with a sentinel event (kind `__overflow__`)
   and a closed stream: reconnect with `Last-Event-ID` and the store replays
   the gap (the DB, not the broadcast, is the source of truth).
+
+## Intents (worker supervision)
+
+Per-intent supervision over a **live** run (the engine's per-intent worker
+supervision handle). Intent DTO:
+`{"id","summary","state","owner"?,"priority","live"}` — `live` is the
+authoritative "a worker holds this intent right now" signal from the current
+run (the persisted `state` can lag it). All routes require auth.
+
+The intended UI flow mirrors ARTEX: **pause first, then send**. Pause
+cancels the worker's in-flight run under a named cause and settles the
+intent `paused` (recoverable); resume CASes `paused→open` so the pool
+re-claims it (with transcripts configured the worker continues its prior
+conversation); a message to a paused intent CASes `paused→running`,
+re-attributes the intent to owner `"chat"`, journals the user turn as an
+activity row (`worker:"user"`, `kind:"user"`) **before** the run starts, and
+runs the intent OUTSIDE the worker pool in a dedicated goroutine (the
+message is picked up immediately even when every pool slot is busy).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/tasks/:id/intents` | — | `{"intents":[intent…]}` | 404 |
+| POST | `/api/tasks/:id/intents/:intentID/pause` | — | `{"id","state":"paused"}` (returns once the paused state is durable, bounded by the engine's settle grace) | 400 bad id; 404 unknown task/intent; 409 not an intent / no live run / intent holds no live work / another control action in flight |
+| POST | `/api/tasks/:id/intents/:intentID/resume` | — | `{"id","state":"open"}` | 400/404 as above; 409 intent not paused / no live run |
+| POST | `/api/tasks/:id/intents/:intentID/messages` | `{"message","request_id"}` (body capped at **64 KiB**; `X-Request-ID` header accepted as a fallback) | **202** `{"id","state":"running","accepted":true,"request_id"}` — the user row lands before the detached run starts | 400 empty message / **>4000 runes** / bad `request_id` (1-128 chars of `[A-Za-z0-9\-_.:]`); **413** body over 64 KiB; 404 unknown task/intent; 409 not an intent / no live run / **intent not paused** / **duplicate `request_id`** |
+
+`request_id` dedup is **in-memory per intent**: a duplicate id returns 409
+`duplicate request_id` (honest replay refusal — ARTEX returns the original
+result; this server deliberately does not fake a replay). A server restart
+forgets the seen set. Refused deliveries do not consume the id.
 
 ## Usage
 
@@ -309,29 +339,65 @@ precedence).
 | GET | `/api/llm` | — | `{"model","base_url"}` | 401 |
 | PUT | `/api/llm` | `{"model","base_url"?}` (model required; empty `base_url` clears the override) | 200 `{"model","base_url"}` (the updated values; subsequent GETs reflect them) | 400 empty model; 500 persistence failure |
 
-## Chat (HITL main role)
+## Settings (runtime)
+
+Persisted in the app database (`<DataDir>/app.db`, opened once per server
+process, closed on shutdown). Requires auth.
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
-| POST | `/api/chat` | `{"taskID":id,"text":"…"}` | 202 `{"accepted":true,"taskID":id}` | 400 empty/missing; 404 unknown task |
+| GET | `/api/settings` | — | `{"workers":n}` | 500 persistence failure |
+| PUT | `/api/settings` | `{"workers":n}` | 200 `{"workers":n}` (the stored value) | 400 `workers` missing or **negative**; 500 persistence failure |
 
-One turn = a fresh main-role session assembled by the **same** engine
-assembly pass the planner and worker sessions use: graph tools, pack
-cli/mcp tools over a per-turn MCP pool, deferred disclosure + skills
-(a skill invoked on a prior turn re-unlocks its MCP tools via transcript
-replay), the norma built-ins wrapped in the pack's guard policy (ask rules
-queue on the shared approval ledger), and token-usage tracking into the
-same usage ledger engine runs write (`by_worker` attribution
-`worker:"main"`). The human turn lands as an activity row
-(`worker:"main"`, `kind:"user"`) immediately; the assistant reply lands as
-`kind:"result"` when the session settles; session failures land as
-`kind:"error"`. Tool traffic is journalled as `tool_use`/`tool_result`
-rows too — the transcript has full parity with engine sessions.
+**`workers` semantics** — the concurrent work-agent count:
 
-Conversation continuity rides the persisted transcript: the next turn's
-input carries the last **20** main-transcript turns; durable context lives
-in the reasoning graph, which the main tools read. Watch the conversation
-live on `/api/tasks/:id/chat/stream`.
+- `n > 0`: override every pack's `tuning.workers` with exactly `n`.
+- `n = 0`: **accepted and stored** — "follow the pack's `tuning.workers`"
+  (each pack runs with whatever it declares; the engine default applies
+  when the pack declares none).
+- `n < 0`: rejected (400).
+
+A fresh app.db has no row: the effective setting **starts at 3**
+(`DefaultWorkers`). The value is read **per task start** (`POST /api/tasks`
+→ `manager.StartTask`), so a change applies to tasks started afterwards;
+running tasks keep the count they started with.
+
+## Chat (HITL channels)
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/chat` | `{"taskID":id,"text":"…","channel"?:"main"\|"planner"}` (`channel` optional, default `"main"`) | 202 `{"accepted":true,"taskID":id,"channel"}` | 400 empty/missing text, unknown channel; 404 unknown task; **409 `channel:"planner"` with no live run** |
+
+Two channels:
+
+- **`main`** (default) — the HITL main role. One turn = a fresh main-role
+  session assembled by the **same** engine assembly pass the planner and
+  worker sessions use: graph tools, pack cli/mcp tools over a per-turn MCP
+  pool, deferred disclosure + skills (a skill invoked on a prior turn
+  re-unlocks its MCP tools via transcript replay), the norma built-ins
+  wrapped in the pack's guard policy (ask rules queue on the shared
+  approval ledger), and token-usage tracking into the same usage ledger
+  engine runs write (`by_worker` attribution `worker:"main"`). The human
+  turn lands as an activity row (`worker:"main"`, `kind:"user"`)
+  immediately; the assistant reply lands as `kind:"result"` when the
+  session settles; session failures land as `kind:"error"`. Tool traffic is
+  journalled as `tool_use`/`tool_result` rows too — the transcript has full
+  parity with engine sessions. While a run is **live**, the session also
+  holds the supervision tools (`steer_work`/`kill_work` over the run's
+  running intents — the human's proxy can course-correct a worker
+  mid-intent); without a live run they are absent.
+- **`planner`** — a human hint to the live run's planner: the turn is
+  journalled on the planner transcript (`worker:"planner"`, `kind:"user"`,
+  `node_id:0` — the hint ledger mirrors the main channel's) and delivered
+  as a hint; a hint is itself a planner wake trigger and the texts are
+  injected into the next planner wake as `HUMAN HINT: …` lines. Requires a
+  live run (409 otherwise) — a hint with no planner to wake is refused,
+  never queued forever. Watch the ledger on
+  `/api/tasks/:id/chat/stream?channel=planner`.
+
+Conversation continuity rides the persisted transcript: the next main
+turn's input carries the last **20** main-transcript turns; durable context
+lives in the reasoning graph, which the main tools read.
 
 ## Meta
 

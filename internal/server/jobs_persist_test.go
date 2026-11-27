@@ -116,6 +116,9 @@ func TestJobPersistenceRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Handler opens its own app.db on the shared data dir; release the handle
+	// before TempDir cleanup (Windows file lock).
+	t.Cleanup(func() { _ = s2.appdb.Close() })
 	if j := s2.jobs.get(id); j == nil {
 		t.Errorf("replayed job table lost %s", id)
 	} else if rec := j.record(); rec.Status != jobDone {
@@ -164,6 +167,8 @@ func TestJobBootInterruptedMarking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Release the second server's app.db handle before TempDir cleanup.
+	t.Cleanup(func() { _ = s2.appdb.Close() })
 	j := s2.jobs.get(orphan.ID)
 	if j == nil {
 		t.Fatalf("orphan not replayed")
@@ -198,6 +203,7 @@ func TestJobBootInterruptedMarking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s3.appdb.Close() })
 	if j := s3.jobs.get(done.ID); j == nil || j.record().Status != jobDone || j.record().Error != "" {
 		t.Errorf("done record replayed as %+v", j)
 	}

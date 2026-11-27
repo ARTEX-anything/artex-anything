@@ -18,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 
+	"github.com/artex-anything/artex-anything/internal/db"
 	"github.com/artex-anything/artex-anything/internal/manager"
 )
 
@@ -67,10 +68,17 @@ type Server struct {
 	cfgMu     sync.Mutex // guards deps.Model/BaseURL (PUT /api/llm vs GET)
 	userMCPMu sync.Mutex // serializes user-registry read-modify-write (PUT/DELETE)
 	mgr       *manager.Manager
+	appdb     *db.DB // the global app database (<DataDir>/app.db); closed on Shutdown
 	auth      *authStore
 	jobs      *jobTable
 	logf      func(string, ...any)
 	ring      *logRing // every logf line, for GET /api/logs/stream
+
+	// reqMu guards seenReqIDs — the in-memory per-intent request_id dedup of
+	// POST /api/tasks/:id/intents/:intentID/messages (ARTEX semantics:
+	// in-memory only; a restart forgets).
+	reqMu      sync.Mutex
+	seenReqIDs map[int64]map[int64]map[string]bool // task → intent → request ids
 }
 
 // Handler builds the server's HTTP handler (and the Server handle, for
@@ -117,25 +125,36 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 			return nil, nil, fmt.Errorf("server: building manager: %w", err)
 		}
 	}
+	// The global app database (<DataDir>/app.db): runtime settings today,
+	// conversation/session tables in later stages. One handle per process,
+	// owned by the server and closed on Shutdown.
+	appdb, err := db.Open(context.Background(), filepath.Join(deps.DataDir, "app.db"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("server: opening app db: %w", err)
+	}
 	s := &Server{
-		deps: deps,
-		mgr:  mgr,
-		auth: loadAuth(deps.DataDir),
-		jobs: newJobTable(deps.DataDir),
-		logf: logf,
-		ring: ring,
+		deps:       deps,
+		mgr:        mgr,
+		appdb:      appdb,
+		auth:       loadAuth(deps.DataDir),
+		jobs:       newJobTable(deps.DataDir),
+		logf:       logf,
+		ring:       ring,
+		seenReqIDs: map[int64]map[int64]map[string]bool{},
 	}
 	return s.routes(), s, nil
 }
 
 // Run builds the handler and serves on deps.Addr until the process exits
 // (or ListenAndServe fails). Shutdown belongs to the caller's signal
-// handling: context-cancel it, then manager.Shutdown for the stores.
+// handling: context-cancel it, then manager.Shutdown for the stores. The
+// app database is closed when Run returns.
 func Run(deps Deps) error {
-	h, _, err := Handler(deps)
+	h, s, err := Handler(deps)
 	if err != nil {
 		return err
 	}
+	defer s.appdb.Close()
 	srv := &http.Server{
 		Addr:              deps.Addr,
 		Handler:           h,
@@ -144,8 +163,15 @@ func Run(deps Deps) error {
 	return srv.ListenAndServe()
 }
 
-// Shutdown stops the manager (cancel live runs, bounded wait, close stores).
-func (s *Server) Shutdown(ctx context.Context) error { return s.mgr.Shutdown(ctx) }
+// Shutdown stops the manager (cancel live runs, bounded wait, close stores)
+// and closes the app database.
+func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.mgr.Shutdown(ctx)
+	if cerr := s.appdb.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
 
 // routes wires the mux. Registration order is documentation (the Go 1.22
 // mux resolves by pattern specificity, so /api/... always beats "/"), but
@@ -178,6 +204,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/activity", s.requireAuth(s.handleTaskActivity))
 	mux.HandleFunc("GET /api/tasks/{id}/activity/stream", s.requireAuth(s.handleActivityStream))
 	mux.HandleFunc("GET /api/tasks/{id}/chat/stream", s.requireAuth(s.handleChatStream))
+	mux.HandleFunc("GET /api/tasks/{id}/intents", s.requireAuth(s.handleIntents))
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{intentID}/pause", s.requireAuth(s.handleIntentPause))
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{intentID}/resume", s.requireAuth(s.handleIntentResume))
+	mux.HandleFunc("POST /api/tasks/{id}/intents/{intentID}/messages", s.requireAuth(s.handleIntentMessage))
 	mux.HandleFunc("GET /api/tasks/{id}/usage", s.requireAuth(s.handleTaskUsage))
 
 	// --- cross-task reads ---
@@ -194,6 +224,10 @@ func (s *Server) routes() http.Handler {
 	// --- LLM config ---
 	mux.HandleFunc("GET /api/llm", s.requireAuth(s.handleLLMGet))
 	mux.HandleFunc("PUT /api/llm", s.requireAuth(s.handleLLMPut))
+
+	// --- runtime settings ---
+	mux.HandleFunc("GET /api/settings", s.requireAuth(s.handleSettingsGet))
+	mux.HandleFunc("PUT /api/settings", s.requireAuth(s.handleSettingsPut))
 
 	// --- MCP registry & server logs ---
 	mux.HandleFunc("GET /api/mcp", s.requireAuth(s.handleMCPRegistry))
