@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.0.0 — campaign orchestration, worker supervision, multi-channel chat
+
+The open-source release: the engine hardened around its four structural
+claims (O(1) planner context in breadth, verification-gated termination,
+process-death survivability, evidence-graph deliverables) — see
+`docs/positioning.md` for the analysis and `docs/fit-guide.md` for when to
+use it versus a direct agent.
+
+### Worker supervision + steering (ARTEX parity)
+
+- `paused` intent state with a full pause/resume lifecycle; **steer_work /
+  kill_work** planner tools; steering injects via a PreToolUse hook that
+  blocks the worker's next tool call (empty-turn nudge capped at 2/intent);
+  human→worker messaging with pause-then-send semantics and detached runs
+  outside the pool; deterministic per-intent sessions
+  (`exp<task>-worker-i<intent>`) with transcript resume.
+- Per-intent working directories; intent block moved into the system prompt
+  (compaction-proof).
+
+### Multi-channel chat
+
+- Task channels: **main agent** and **planner** (chat wakes the planner via
+  hints); per-intent worker channels with a paused-gated composer.
+- **Settled-task auto-resume**: new work requested through main chat writes
+  goals/intents to the graph and the engine restarts itself (ARTEX
+  `resumeTask` parity), with the main agent carrying an engine-baseline
+  graph toolset and an engine-owned resume-contract prompt block.
+- Standalone conversations bound to the planner/main/worker identities;
+  read-only side questions over frozen channel snapshots; runtime
+  worker-count setting (default 3) read fresh per launch.
+
+### Reliability hardening
+
+- Budget/`MaxDuration` settlement wrap-up: exhausted intents checkpoint
+  their work instead of losing it.
+- Provider-failure retry with terminal-outcome classification; stuck-loop
+  detector blocking repeated identical calls.
+- Worker→planner authority demotion (injection defense); verdict-fact
+  dedup; finding→planner mid-flight wakes; effort-scaled dispatch doctrine;
+  worker-pool/claim events in the ledger.
+
+### Also in this cycle
+
+- User-level MCP server registry (CRUD API + UI, `${VAR}` connect-time
+  interpolation); MCP registry page and live logs stream.
+- Bilingual en/zh UI; worker lane colors fixed (stable hash).
+- Effort-scaled dispatch doctrine (dev pack + wizard templates); pack
+  validation hardened against phantom role bindings.
+- Positioning docs: `docs/positioning.md`, `docs/fit-guide.md`, rewritten
+  README with an honest decision table versus direct agents.
+
 ## Phase 6 — cleanup, MCP/agent tooling, bug register cleared
 
 ### Codebase cleanup

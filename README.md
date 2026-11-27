@@ -1,21 +1,96 @@
 # ARTEX-anything
 
-> A generalizable autonomous multi-agent engine: you give it a goal, a planner decomposes it into
-> intents, ephemeral workers execute and record facts on a persistent graph, and completion is
-> *proven* against evidence — not self-reported.
-
-<!-- Badges: replace the slug with the real repository once published. -->
+A Go multi-agent **campaign orchestration engine**: a planner decomposes a goal
+into intents on a durable SQLite evidence graph, a pool of stateless worker
+sessions claims them off a CAS frontier, and the run cannot settle as
+successfully complete until provers (`command` / `test-parser` / `judge`)
+verify every goal. Domains are declarable as **packs** with an acceptance
+gate. Generalized from [ARTEX](https://github.com/Autumn-27/ARTEX), the Baidu
+"Agent+" champion for autonomous LLM pentesting.
 
 [![CI](https://github.com/artex-anything/artex-anything/actions/workflows/ci.yml/badge.svg)](https://github.com/artex-anything/artex-anything/actions/workflows/ci.yml)
 
-<!-- Screenshots: TBD — landing with the web UI (webui/), see Status. -->
+## Who this is for
 
-ARTEX-anything generalizes the architecture of [ARTEX](https://github.com/Autumn-27/ARTEX) — the
-Baidu "Agent+" attack-defense challenge champion for LLM multi-agent autonomous pentesting — into a
-domain-independent engine. ARTEX demonstrated that agent *architecture*, not model size, drives
-capability; this project extracts that architecture from pentesting and makes every
-domain-specific piece pluggable via a **declarative domain-pack system**. The first pack is
-**software development** (`examples/dev`), where the test suite provides a hard success oracle.
+- **Security automation engineers** — standing campaigns (recon → findings →
+  verified fixes, posture sweeps across a fleet) where state must survive
+  restarts and findings must carry evidence, not assertions.
+- **Platform / infra team leads** — bulk multi-target work with a hard
+  verifier (migrations, ports, test backfill, dependency/license sweeps):
+  one intent per unit, CI as the oracle, a queryable graph as the deliverable.
+- **Research / analysis leads** — deep-research grids and due-diligence files
+  where each conclusion must be anchored to sourced facts and a judge rubric,
+  across more units than one context window can hold.
+
+**Who this is not for:** anyone whose work is interactive, small, or cheap.
+A measured "simple" 5-page microsite build consumed ~515k output tokens
+across 713 model calls (input unmeasured, plausibly 3–5M). The engine has a
+high fixed cost floor — a fresh planner session per round, a fresh worker
+session per intent, judge calls on every verification. For that job, Claude
+Code or Codex is the better tool: simpler, cheaper, more mature. The analysis:
+[docs/positioning.md](docs/positioning.md).
+
+## Fit formula
+
+Run work here when its units are **independent**, **meaty** (~10+ tool calls
+each), **verifiable** (a command exit code, a test parse, or a judge rubric —
+no verifier, no trustworthy completion), and at least one of: **numerous**
+(50+ units — planner context stays bounded by construction), **long**
+(multi-day, restart-surviving), or **high-value-per-unit** (worth ≫10× a
+single-agent session). Crossover heuristic: task value must exceed ~10× the
+single-agent cost, or the work must be structurally impossible for one
+context window.
+
+| Task shape | Use |
+|---|---|
+| Quick edits, one-shot questions, debugging, scripts, anything interactive | **Claude Code / Codex** |
+| One repo, one thread of work, even if long | **Claude Code / Codex** |
+| Units too small to cost ~10+ tool calls, or with no verifier | batch them up, or **don't automate here at all** |
+| Broad parallel audits/sweeps (security, compliance, dependency/license) | **this engine** |
+| Bulk creation with a hard verifier (migrations, ports, test backfill; one intent per unit, CI as oracle) | **this engine** |
+| Deep research with source verification (MCP search tools + judge rubric) | **this engine** |
+| Long-horizon stateful programs (incremental hardening, standing monitoring) | **this engine** |
+| HITL-steered campaigns (chat/planner channels, pause-message-resume, steer/kill) | **this engine** |
+
+The full decision aid, anti-patterns, and a worked checklist:
+[docs/fit-guide.md](docs/fit-guide.md).
+
+## Architecture in brief
+
+**Agents are ephemeral; the persistent graph is eternal.**
+
+```
+                 goal
+                  │ planner (fresh session per wake)
+                  │  reads: done-event one-liners + windowed overview
+                  ▼
+        ┌─────────────────────┐        ┌──────────────────────┐
+        │  SQLite graph       │◀──CAS──│ worker pool          │
+        │  goals/intents      │ claim  │ (stateless slots,    │
+        │  facts/findings     │        │  fresh session per   │
+        │  verdict facts      │───────▶│  intent, event-      │
+        │  activity+usage     │  done  │  driven wakes)       │
+        └─────────┬───────────┘ events└──────────────────────┘
+                  │ all goals met?            ▲
+                  ▼                           │ guard gate (deny/ask→
+        provers: command │ test-parser │ judge│   human approval queue)
+        (verdict written back as a fact)     │
+                  │                          │
+        goal_met ──┴──▶ done    chat channels: main (steer/kill) +
+                                planner hints; pause/message/resume
+```
+
+| Layer | What it is | Domain-specific? |
+|---|---|---|
+| **norma SDK** | Agent harness: loop, tools, permissions, hooks, compaction, transcripts, MCP (`github.com/Autumn-27/norma`, Apache-2.0) | No — used as-is |
+| **Engine** (`engine/`, `internal/`) | Event-driven planner/worker loop, CAS intent frontier, SQLite store (CGO-free), provers + judge memo, guard/approval gate, usage ledger, chat supervision, MCP clients | No |
+| **Domain pack** (`examples/dev`, `pack/`) | Entity vocabulary, node semantics, tools, prompts, judge doctrine, **provers** (acceptance), guard rules, tuning | **Yes — this is the pack** |
+
+A run: **goal → planner intents → workers execute tools and record facts →
+provers verify against the evidence → every goal `met` → done.** Domain
+behavior is a versioned pack bundle validated by `artex verify`
+(L0 structure → L1 provers → L2 a real golden run) — see
+[docs/positioning.md](docs/positioning.md) §2.4.
 
 ## Quickstart
 
@@ -24,8 +99,8 @@ Prerequisites:
 - **Go 1.26+** (the only hard requirement; everything below works with no Node, no cgo, no Docker).
 - Optional: **Node.js** — only needed to rebuild the embedded web UI (`webui/`; the server
   binary ships without it unless built with `-tags embedui`).
-- An LLM provider credential (see configuration emitted by `artex init`; secrets stay in
-  environment variables, never in the config file).
+- An LLM provider credential (`ARTEX_MODEL` / `ARTEX_BASE_URL`, or the config emitted by
+  `artex init`; secrets stay in environment variables, never in the config file).
 
 ```bash
 # 1. Install (binaries will also land in GitHub Releases once published)
@@ -34,111 +109,144 @@ go install github.com/artex-anything/artex-anything/cmd/artex@latest
 # 2. Seed ~/.artex with the bundled dev pack and a starter config
 artex init
 
-# 3. Run the golden example: the engine autonomously fixes the bundled
-#    tinyrepo fixture (goal → planner intents → workers → proven completion)
+# 3. Golden run, headless: the engine autonomously fixes the bundled tinyrepo
+#    fixture (goal → intents → workers → provers → goal_met). Exits non-zero
+#    unless every goal verified.
 artex run --goal "Make 'go test ./...' pass in the target repository."
+#    -pack / -workdir / -sqlite / -timeout / -json available; -json emits one
+#    result document on stdout for scripts.
 
-# 4. Or drive it from a browser
-artex serve   # first visit walks you through a setup password
+# 4. Or drive campaigns from a browser (task creation and chat are server-side;
+#    there is no `artex chat` subcommand):
+artex serve   # first visit walks you through a setup password, then:
+#    Tasks → create (pack + goal) → the dashboard streams live activity over SSE
+#    Chat tab → talk to the run: channel "main" holds steer_work/kill_work on a
+#      live run and auto-resumes a settled task when you write new goals/intents;
+#      channel "planner" injects HUMAN HINT lines into the next planner wake
+#    guard ask-rules queue human approvals (System → Approvals)
+#    System → LLM / MCP / Logs / Settings (worker-pool size) / usage per task
 ```
 
 The bundled `examples/dev/testdata/tinyrepo` is a tiny broken Go repository with failing tests;
 the golden run terminates with `reason=goal_met` after the engine's edits make the suite pass.
-On a real repository, point the pack's workspace at your checkout — see
-`docs/guides/wizard.md` for pack authoring.
+On a real repository, point the pack's workspace at your checkout.
 
-## Architecture
+**Cost and survivability knobs** (no code, config/env only):
 
-Three layers, one boundary: **agents are ephemeral, the persistent graph is eternal.**
+- `roles[].model` in `pack.yaml` (or `ARTEX_WORKER_MODEL`) routes worker-role
+  calls to a cheaper model — planner/main keep the host model; a broken
+  override falls back to the host.
+- `tuning.budgetTokens` in `pack.yaml` caps a run's cumulative token spend:
+  intent claims gate at the boundary, the planner gets one prove-or-wrap-up
+  round, then the run settles `budget_exhausted` (or `goal_met`, if that
+  round proves the goals).
+- `ARTEX_MAX_ROUNDS` caps planner rounds for server-launched campaigns —
+  default **200** (the engine's CLI default stays 25; campaigns need headroom
+  past wake #26, the token budget is the spend cap).
+- `ARTEX_RESUME_ON_BOOT=0` turns boot auto-resume into an inspect-first sweep
+  (default ON: interrupted campaigns resume, mid-flight intents re-claim and
+  their transcripts continue).
 
-| Layer | What it is | Domain-specific? |
-|---|---|---|
-| **norma SDK** | Agent harness: loop, tools, permissions, hooks, compaction, transcripts, MCP (`github.com/Autumn-27/norma`, Apache-2.0) | No — used as-is |
-| **Engine** (`engine/`) | Event-driven planner/worker loop, intent frontier, persistent todolist, cold-graph digests, trace memory, evidence store, guard/approval gate, LLM pool, SQLite store (CGO-free) | No — clean-room generalization of ARTEX's documented semantics |
-| **Domain pack** (`examples/dev`, `pack/`) | Entity graph vocabulary, node semantics, tools, prompts, judge policy, **prover** (evidence-based completion), enrichment, tuning | **Yes — this is the pack** |
+**Making a pack for your domain:**
 
-A run proceeds in one loop: **goal → planner intents → workers execute tools and record facts →
-autoProve runs the pack's prover against the evidence → all goals met → done.** Termination is
-evidence-based (`prove_goal` links a fact to a goal), never a bare LLM assertion.
+```bash
+artex wizard    # deterministic questionnaire → draft pack (or -answers file.yaml)
+artex interview -description "triage bug reports"   # agentic onboarding, same schema
+artex verify -pack my-pack -level 2 -workdir /srv/target   # acceptance gate:
+#   L0 structure → L1 provers build → L2 golden run (PASS iff goal_met) + exemplar diff
+```
 
-### The four-phase build, compressed
-
-1. **DomainPack interface** — engine/pack boundary with reserved vocabularies
-   ([design + decision record](docs/design/00-domainpack.md)).
-2. **Generic engine + dev pack** — the full loop validated end-to-end on the tinyrepo golden task,
-   zero pentest vocabulary anywhere ([port map](docs/design/02-architecture.md)).
-3. **Setup wizard** — questionnaire → draft pack → validation → human review
-   ([author's guide](docs/design/01-pack-spec.md), [wizard guide](docs/guides/wizard.md)).
-4. **Agentic onboarding** — describe the domain in one sentence; an LLM surveyor fills the same
-   frozen answers schema, a rubric-driven judge prover grades candidate packs, and `verify` runs
-   L0 structural → L1 prover-build → L2 a real engine golden run ("review the diff, not the artifact").
-
-| Documentation | Contents |
-|---|---|
-| [00-domainpack.md](docs/design/00-domainpack.md) | DomainPack interface, decision record, reserved vocabularies |
-| [01-pack-spec.md](docs/design/01-pack-spec.md) | Pack directory layout, `pack.yaml` reference, `mcp.json` format, deferred tools & skills, variables & secrets, validation |
-| [02-architecture.md](docs/design/02-architecture.md) | ARTEX module → engine module mapping, DB schema strategy |
-| [03-server-api.md](docs/design/03-server-api.md) | HTTP/SSE API contract (implemented; a route-list test pins every route) |
-| [docs/guides/wizard.md](docs/guides/wizard.md) | Building a pack with the wizard or the interview agent |
-
-## Domain packs
-
-A pack is a declarative bundle that turns the generic engine into a domain expert:
-
-- **Entity graph** — pack-declared node kinds and entity types become SQL schema; the engine
-  derives graph tools from the kind vocabulary automatically.
-- **Provers** — evidence-based completion checks (built-in YAML templates or a Go `Prover`;
-  the dev pack's judge prover grades weighted per-criterion verdicts).
-- **Tools** — `mcp`, `cli`, `inprocess`, or `override` of an engine tool; one special slot, the
-  *verified mutation tool*, pairs edits with a post-condition check.
-- **Prompts, policies & tuning** — planner/worker prose, judge doctrine, and every engine
-  constant as pack config (ARTEX's hardcoded values are the defaults).
-
-Start from [`examples/dev`](examples/dev) (software development), the survey exemplars in
-[`examples/surveys`](examples/surveys), or generate a new pack by interview — see
+Pack authoring: [docs/design/01-pack-spec.md](docs/design/01-pack-spec.md),
 [docs/guides/wizard.md](docs/guides/wizard.md).
+
+## The four structural claims — and what proves them
+
+Every claim here is pinned by a test in the repo; run `scripts/verify.sh` to see them pass.
+
+1. **O(1) planner context in breadth.** The planner never reads the whole
+   graph: each wake gets done-event one-liners (conclusions capped and
+   demoted as untrusted) plus a `graph_overview` where every list is a capped
+   window with an honest total (open intents 30, done 12, facts 20, findings
+   10 — pack-overridable). Scheduling is a store query + CAS claim
+   (`store.Frontier`/`ClaimIntent`), not a model decision.
+   *Proof:* `TestOverviewWindowsTotalsAndCoverage`,
+   `TestPoisonedConclusionDemotedInWakeMessage`,
+   `TestPlannerWakeShowsWorkerPool` (`engine/graphtools`, `engine/loop`) —
+   and, with numbers, `TestSoakHundredIntents`: a 100-intent campaign
+   (4 workers) settles `goal_met` in 26 planner wakes with wake size
+   3549 B → 4908 B; the test fails CI if the last wake exceeds the first by
+   more than a constant, so an O(N) leak cannot land.
+
+2. **Verification-gated termination.** With the pack's `autoProve` declared
+   (the dev pack does), a goal closes only on a passing prover verdict — a
+   rejected verdict leaves it open — and `goal_met` is unreachable while any
+   goal is unmet. Honest edges: a pack without `autoProve` falls back to
+   planner assertion (kept as a tested path), and bounded exits
+   (`max_rounds`, `budget_exhausted`, cancel) settle without `goal_met` —
+   the gate guards success, not every exit. *Proof:*
+   `TestProveGoalAutoProveFailStaysOpen`,
+   `TestProveGoalAutoProvePass`, `TestProveGoalLLMAssertPath`,
+   `TestGoalMetCompletes`, `TestJudgePackAutoProvesGoal` (`engine/graphtools`,
+   `engine/loop`).
+
+3. **Process-death survivability.** Goals, intents, claims, coverage,
+   approvals, and the usage ledger live in SQLite (pure-Go driver, CGO-free).
+   Workers are anonymous pool slots; identity lives in the intent. Boot
+   recovery auto-resumes interrupted campaigns (`Options.ResumeOnBoot`,
+   default ON; `ARTEX_RESUME_ON_BOOT=0` = inspect-first sweep instead):
+   mid-flight intents are CASed back to open and their transcripts resume.
+   With resume off, orphans are swept to `stopped` with a journalled row and
+   resumption is explicit — a second `Run` over the task, or a main-chat turn
+   that writes new goals/intents; paused intents survive and resume
+   mid-conversation either way.
+   *Proof:* `TestRestartMidCampaign` (process killed at intent #40 of 100; a
+   new manager boots and all 100 complete with exactly one result row per
+   intent), `TestBootRecoversInterruptedCampaign` (`internal/manager`),
+   `TestBootReconciliation`, `TestRunResumesSettledTask` (`engine/loop`),
+   `TestAutoResumeAfterChatGraphWrites`, `TestPauseResumeRoundTrip`.
+
+4. **Evidence-graph deliverables + deployable packs.** Facts require evidence
+   and confidence and link `intent --yields--> fact`; findings anchor to
+   intents and entities; prover verdicts are deduplicated fact nodes linked
+   `--proves--> goal`; entities dedup via pack `dedupKey` unique indexes.
+   Everything is queryable over graph tools and HTTP without a model. A pack
+   is a versioned bundle (schema, tools, provers, doctrine, guard rules)
+   gated by `artex verify` L0/L1/L2.
+   *Proof:* `TestEntityDedupByDedupKey`,
+   `TestVerdictFactDedupSameVerdictDifferentGoals`,
+   `TestLevel0GeneratedPackPasses`, `TestLevel1JudgePack`,
+   `TestVerifyLevel0OnSeededPack`, `pack/conformance_test.go`.
+
+**Cost governance is part of the same structure, and measured.** Usage rows
+carry per-role input/output/cache splits, and input tokens the provider proxy
+never reports are **marked** (`input_tokens_reported:false`, surfaced as
+`input_unreported`) — unknown is never counted as free. Worker calls route by
+precedence (pack `roles[].model` → `ARTEX_WORKER_MODEL` → host; a broken
+override falls back to the host), and `tuning.budgetTokens` caps spend:
+claims are gated at the boundary, the planner gets one prove-or-wrap-up
+round, and the run settles `budget_exhausted` — unless that wrap-up round
+proves the goals, in which case it still settles `goal_met`.
+*Proof:* `TestWorkerModelPrecedence`, `TestRoleRouterDispatchesByRole`,
+`TestBudgetExhaustedSettlesGracefully`, `TestBudgetExhaustedStillProvesGoal`,
+`TestWorkerRetrySucceedsOnSecondAttempt`/`TestRetryDoesNotRunAfterKill`
+(retry: transient provider failures retried to a cap of 3 total attempts per
+claim — first run plus up to two retries, 1s/3s backoff; terminal classes
+never retried; kill/pause/cancel win over retry).
+
+Mechanisms, file-level pointers, the ceiling analysis, and the roadmap
+(metering landed — with the input-unreported caveat; model routing, token
+budgets, retry, and boot auto-resume landed; cold-graph digesting still
+planned): [docs/positioning.md](docs/positioning.md).
 
 ## MCP & agent tooling
 
-Packs declare external agent tooling in a sibling **`mcp.json`**
-(Claude Code `.mcp.json`-compatible), next to `pack.yaml`:
-
-```json
-{
-  "mcpServers": {
-    "repo-index": {"command": "./bin/indexer", "args": ["--port", "9"], "env": {"IDX_TOKEN": "t"}},
-    "web-search": {"url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer ${KEY}"}},
-    "legacy-sse": {"url": "https://old.example.com/sse", "type": "sse", "insecure": false}
-  }
-}
-```
-
-Transports are `stdio` | `http` | `sse`, inferred from shape (`command` ⇒
-stdio, `url` ⇒ http) and overridable with an explicit `type`. For remote
-servers, `env` doubles as headers — one spec shape serves both.
-
-- **Per-role binding** — a `kind: mcp` pack tool surfaces for a role only
-  when its `roles:` list (or a `role.Tools` entry) scopes it **and** the
-  server is attached: bound by a role tool list, or named by a visible
-  skill's `mcps:` frontmatter. Skills are the lazy-load gate: a skill-gated
-  server's tools are advertised by name but locked until the skill is
-  invoked.
-- **Deferred disclosure** — `deferred: true` on a cli/mcp tool advertises
-  the name with the schema withheld; the session's `UnlockSet` gates what is
-  callable, and skill invocation unlocks its tools mid-session.
-- **Registry & health API** — `GET /api/mcp` merges every pack's
-  declarations with the on-disk cache mirror (a page load never spawns a
-  stdio subprocess); `POST /api/mcp/{pack}/{server}/refresh` connects and
-  lists tools (45s bound, mirror written); `GET /api/mcp/{pack}/{server}/health`
-  reports failures as data, never a 5xx. See
-  [docs/design/03-server-api.md](docs/design/03-server-api.md).
-- **UI** — the web UI's System → MCP page renders the registry with
-  per-server refresh, health probes, and cached tool lists; System → Logs
-  tails the server's log ring live over SSE.
-
-Broken servers never fail a run: connect failures journal a warning row and
-the role assembles without them. Format reference and attachment semantics:
-[docs/design/01-pack-spec.md](docs/design/01-pack-spec.md).
+Packs declare external agent tooling in a sibling `mcp.json`
+(Claude Code `.mcp.json`-compatible): `stdio`/`http`/`sse` transports,
+per-role binding, deferred disclosure (schemas withheld until a skill
+unlocks them), a read-only registry API with health probes, and a live log
+tail. Broken servers never fail a run. Format reference:
+[docs/design/01-pack-spec.md](docs/design/01-pack-spec.md); API:
+[docs/design/03-server-api.md](docs/design/03-server-api.md).
 
 ## Development
 
@@ -150,36 +258,33 @@ scripts/build.sh    # CGO_ENABLED=0 release matrix (windows/amd64, linux/amd64+a
 CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs the same checks on Linux plus
 `staticcheck` and `go test -race`. The design machine has no C toolchain, so `-race` is CI-only.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
+See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR — contributions
+that strengthen the four claims above (code + pinning tests), packs with real
+acceptance gates, and reproducible cost measurements are the ones that matter.
 
-## Status
+## Documentation
 
-- [x] DomainPack interface + pack spec + engine port map (design docs)
-- [x] Generic engine validated end-to-end on the dev-pack golden task
-- [x] Setup wizard + agentic interview onboarding + judge prover + pack verification
-- [x] Hardening sweep (goroutine-leak and event-drop fixes, guard evaluator, store hardening,
-      bounded diffs, judge JSON extraction)
-- [x] Consolidated `artex` CLI (`init` / `run` / `wizard` / `interview` / `verify` / `serve`),
-      config layer, HTTP/SSE server with JWT auth + approval queue, release automation
-- [x] Phase 6 cleanup — legacy CLIs removed (−2.7k lines), shared helpers deduped, noise
-      comments pruned, bug register cleared (judge dedup, per-goal rubric, phantom bindings,
-      chat parity/usage, status surfacing, CI webui job)
-- [x] MCP / agent tooling — `mcp.json` pack config, stdio + Streamable HTTP/SSE clients,
-      deferred tools + skill-gated unlocking, chat parity, registry + logs API and UI
-- [x] Web UI (`webui/`, Next.js) — bilingual en/zh mirror of ARTEX's frontend over the
-      generalized API (dashboard, tasks, chat, findings, entities, approvals, packs, LLM
-      config & records, MCP registry, logs, settings)
+| Document | Contents |
+|---|---|
+| [docs/positioning.md](docs/positioning.md) | The ceiling analysis: measured floor, the four structural properties with file-level evidence, the O(breadth) argument, comparison vs single-agent harnesses, roadmap |
+| [docs/fit-guide.md](docs/fit-guide.md) | The practical decision aid: fit formula, work categories, anti-patterns, "is my task a fit?" checklist |
+| [docs/design/00-domainpack.md](docs/design/00-domainpack.md) | DomainPack interface, decision record, reserved vocabularies |
+| [docs/design/01-pack-spec.md](docs/design/01-pack-spec.md) | Pack directory layout, `pack.yaml` reference, `mcp.json` format, deferred tools & skills, variables & secrets, validation |
+| [docs/design/02-architecture.md](docs/design/02-architecture.md) | ARTEX module → engine module mapping, DB schema strategy |
+| [docs/design/03-server-api.md](docs/design/03-server-api.md) | HTTP/SSE API contract (implemented; a route-list test pins every route) |
+| [docs/guides/wizard.md](docs/guides/wizard.md) | Building a pack with the wizard or the interview agent |
 
 ## License
 
 The whole repository is licensed under the **GNU Affero General Public License v3.0**
 ([LICENSE](LICENSE)).
 
-- **Provenance:** the engine (`engine/`, `pack/`, `wizard/`) is written **clean-room against
-  ARTEX's documented semantics** — its behavior derives from ARTEX's documented design, not from
-  copied Go code. The web UI (`webui/`) is different: its files **are** adapted from ARTEX's
-  frontend, and every copied file is listed with its source path in
-  [webui/PROVENANCE.md](webui/PROVENANCE.md) (AGPL-compliant, since this repo is AGPL-3.0 too).
+- **Provenance:** the engine (`engine/`, `internal/`, `pack/`, `wizard/`) is written
+  **clean-room against ARTEX's documented semantics** — its behavior derives from ARTEX's
+  documented design, not from copied Go code; any Go file with ARTEX-derived code is listed
+  in [PROVENANCE_GO.md](PROVENANCE_GO.md). The web UI (`webui/`) is different: its files
+  **are** adapted from ARTEX's frontend, and every copied file is listed with its source path
+  in [webui/PROVENANCE.md](webui/PROVENANCE.md) (AGPL-compliant, since this repo is AGPL-3.0 too).
 - **Credits:** [ARTEX](https://github.com/Autumn-27/ARTEX) (Autumn-27) for the architecture this
   project generalizes, and the [norma SDK](https://github.com/Autumn-27/norma) (Apache-2.0) for
   the agent harness.

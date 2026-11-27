@@ -1,6 +1,26 @@
 # Contributing
 
-Thanks for looking at ARTEX-anything. Short rules, no bureaucracy:
+Thanks for looking at ARTEX-anything. This is a multi-agent **campaign
+orchestration engine**, not a general-purpose agent harness — its value is a
+small set of structural claims (bounded planner context at breadth,
+verification-gated termination, restart survivability, evidence-graph
+deliverables; see [docs/positioning.md](docs/positioning.md) for the full
+analysis and [docs/fit-guide.md](docs/fit-guide.md) for what this engine is
+and is not for). Contributions that strengthen those claims matter most:
+
+- **Engine claims + tests** — a change to the planner context budget, the
+  prover gate, or boot reconciliation should keep (or add) the test that pins
+  the claim. If a claim in `docs/positioning.md` is code-backed, the pointer
+  names the test; keep both honest.
+- **Domain packs with acceptance gates** — a new pack should pass
+  `artex verify` (L0/L1 at minimum, L2 with a real workdir when the pack
+  claims a runnable oracle). A pack whose prover can be satisfied vacuously
+  makes `goal_met` meaningless; write provers that fail loudly.
+- **Benchmarks** — measured cost/latency numbers per task shape (the engine
+  journals token usage per run; see `GET /api/tasks/:id/usage`). Claims about
+  cost profile should come with a reproducible measurement, not an estimate.
+
+Short rules, no bureaucracy:
 
 - **No DCO or sign-off required.**
 - **Every bug fix carries a regression test** that fails without the fix and passes with it.

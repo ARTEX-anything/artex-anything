@@ -34,7 +34,7 @@ comes from its structure — the same structure that makes it good at breadth:
 
 | Call site | Frequency | Why it exists |
 |---|---|---|
-| Planner session | one fresh session per planning round (up to `MaxRounds`, default 25) | agents are ephemeral; every wake rebuilds context from the graph (`engine/loop/planner.go`, `runPlannerRound`) |
+| Planner session | one fresh session per planning round (up to `MaxRounds` — engine/CLI default 25, `ARTEX_MAX_ROUNDS` default 200 for server-launched campaigns) | agents are ephemeral; every wake rebuilds context from the graph (`engine/loop/planner.go`, `runPlannerRound`) |
 | Worker session | one fresh session per claimed intent (plus re-runs on pause/resume/chat messages) | per-intent isolation is what makes workers stateless (`engine/loop/worker.go`, `runIntent`) |
 | Judge prover calls | per goal verification, until a pass (memoized: identical evidence re-uses the verdict at zero cost) | verification culture (`engine/provers/judge.go`, `engine/provers/memo.go`) |
 | Main-chat turns | per human turn | HITL sessions are full engine assemblies (`internal/manager/chat.go`) |
@@ -97,7 +97,11 @@ a hard event-count cap.
 **Pinned by:** `TestOverviewWindowsTotalsAndCoverage` (window caps with
 honest totals), `TestPoisonedConclusionDemotedInWakeMessage`,
 `TestTimestampLivesInUserTurnNotSystemPrompt` (byte-stable system prompts →
-prompt-cache stability across wakes).
+prompt-cache stability across wakes) — and now **with numbers**:
+`TestSoakHundredIntents` runs a 100-intent campaign (4 workers, scripted
+provider) to `goal_met` in 26 planner wakes in ~25s, and fails if the last
+wake's prompt size exceeds the first by more than a constant (measured:
+3549 B → 4908 B). The O(1)-in-breadth claim is a CI assertion, not prose.
 
 ### 2.2 Verification-gated termination
 
@@ -132,11 +136,12 @@ declares it.
   a property of packs that opt in (the shipped dev pack does; `artex verify`
   L2 exercises exactly that path).
 - The gate guards **success**, not every exit. A run that exhausts
-  `max_rounds`, is cancelled, or errors settles `stopped`/`failed` with goals
-  still open — that is correct behavior (a bounded run must be able to give
-  up), but it means "the run cannot settle while a goal is unproven" is false
-  as a universal statement. What is true: it cannot settle *successfully*
-  while one is unproven.
+  `max_rounds` or its token budget, is cancelled, or errors settles
+  `stopped`/`failed`/`budget_exhausted` with goals still open — that is
+  correct behavior (a bounded run must be able to give up), but it means "the
+  run cannot settle while a goal is unproven" is false as a universal
+  statement. What is true: it cannot settle *successfully* while one is
+  unproven.
 
 **Pinned by:** `TestProveGoalAutoProveFailStaysOpen` (rejected verdict → goal
 stays open), `TestProveGoalAutoProvePass`, `TestProveGoalLLMAssertPath` (the
@@ -148,22 +153,24 @@ ungated path, kept honest), `TestGoalMetCompletes`, `TestJudgePackAutoProvesGoal
 **Claim:** orchestration state — goals, intents, claims, facts, findings,
 coverage, approvals, the usage ledger — lives in SQLite (pure-Go
 `modernc.org/sqlite`, CGO-free), so a multi-day campaign survives process
-death. Worker sessions are disposable pool slots; identity lives in the
-intent, not the worker.
+death — including the kill itself, now that boot auto-resume has landed.
+Worker sessions are disposable pool slots; identity lives in the intent, not
+the worker.
 
-**Mechanism — and one precision the headline glosses:**
+**Mechanism:**
 
-- On boot, `internal/manager/manager.go` `reconcile()` sweeps every task
-  persisted `running` to `stopped` with a journalled sweep row. Boot
-  reconciliation **sweeps; it does not silently resume.** Resumption is an
-  explicit act, which is the honest version of the claim:
-  - a second engine `Run` over the same task continues from the graph
-    (`engine/loop/resume_test.go` `TestRunResumesSettledTask`);
-  - `manager.resumeTask` revives a settled task with a fresh planner loop and
-    worker pool (`internal/manager/resume.go`);
-  - sending new work through the **main chat channel auto-resumes** a settled
-    task — a turn that writes `set_goals`/`add_intent` restarts the engine;
-    a turn that only chats never does (`maybeAutoResume`, same file).
+- On boot, `internal/manager/manager.go` reconciles interrupted campaigns:
+  with `Options.ResumeOnBoot` (default ON; `ARTEX_RESUME_ON_BOOT=0` selects
+  an inspect-first sweep instead), a task persisted `running` has its
+  mid-flight intents CASed back to `open` — re-claimable, transcripts resume —
+  and the engine relaunches. With resume off, orphans are swept to `stopped`
+  with a journalled sweep row.
+- Explicit resumption remains: a second engine `Run` over the same task
+  continues from the graph (`TestRunResumesSettledTask`);
+  `manager.resumeTask` revives a settled task; sending new work through the
+  **main chat channel auto-resumes** a settled task — a turn that writes
+  `set_goals`/`add_intent` restarts the engine; a turn that only chats never
+  does (`internal/manager/resume.go` `maybeAutoResume`).
 - Individual intents survive mid-flight: pause CASes the intent to a durable
   `paused` state; resume or a chat message CASes it back and a fresh session
   continues the prior transcript (`engine/loop/control.go`,
@@ -171,11 +178,22 @@ intent, not the worker.
 - The SSE/activity layer rides the same durability: replay comes from the
   store (`Last-Event-ID`), never from an in-memory broadcast
   (`docs/design/03-server-api.md` §SSE).
+- Related and adjacent: provider failures retry with terminal-outcome
+  classification — transient classes retried to a cap of 3 total attempts
+  per claim (first run + up to two retries, 1s/3s backoff), terminal classes
+  never, and kill/pause/cancel always win over retry — so a flaky provider no
+  longer ends a campaign prematurely (`engine/loop/worker.go`
+  `maxIntentAttempts`, `engine/loop/retry_test.go`).
 
-**Pinned by:** `TestBootReconciliation` (orphan running → stopped + sweep
-row), `TestRunResumesSettledTask`, `TestAutoResumeAfterChatGraphWrites`,
+**Pinned by:** `TestRestartMidCampaign` — the process is killed at intent
+#40 of 100, a new manager boots, all 100 intents complete, with exactly one
+result row per intent (exactly-once across process death) — plus
+`TestBootRecoversInterruptedCampaign`, `TestBootReconciliation`,
+`TestRunResumesSettledTask`, `TestAutoResumeAfterChatGraphWrites`,
 `TestChatWithoutGraphWritesDoesNotResume`, `TestPauseResumeRoundTrip`,
-`TestCompleteSweepsPausedIntent`.
+`TestCompleteSweepsPausedIntent`, and the retry tests
+(`TestWorkerRetrySucceedsOnSecondAttempt`, `TestRetryDoesNotRunAfterKill`,
+`TestRetryDoesNotRunAfterPause`).
 
 ### 2.4 Evidence-graph deliverables + deployable packs
 
@@ -266,14 +284,17 @@ Status per the actual code (Nov 2026), not ambition:
 
 | Item | Status | Evidence |
 |---|---|---|
-| **Usage metering** | **DONE** | every provider call journals a usage row with role/model attribution; `GET /api/tasks/{id}/usage`, `GET /api/usage` (`engine/loop/usage.go`, `internal/server/usage.go`) |
-| **Model routing** | **PARTIAL** (in flight) | per-prover judge model binding exists (`ProverSpec.Model` → `provers.WithProviderForModel`, `engine/loop/loop.go`); worker-role routing to a cheaper model (pack `roles[].model` / `ARTEX_WORKER_MODEL`) is **work-in-progress in the tree at writing time** (`engine/loop/routing.go`, uncommitted) — treat as planned until it lands with its tests; planner/main still share the host provider |
-| **Cold-graph digesting** | **PLANNED** | `digest` is a reserved node kind and `expand_digest` a reserved-but-unregistered tool with no backing store (`engine/graphtools/tools.go`); ARTEX's `agent/coldgraph.go` maps to a not-yet-built `engine/digest` (`docs/design/02-architecture.md` port map). Would compress long graphs for planner wakes beyond the current fixed windows |
-| **Budgets / cost caps** | **PLANNED** (in flight) | only duration/turn budgets exist in committed code (`MaxRounds`, `MaxIntentDuration`, role `MaxTurns`, judge `max_tokens`); a token-budget cap (`TuningSpec.BudgetTokens`, terminal reason `budget_exhausted`) is **work-in-progress in the tree at writing time** (uncommitted) — treat as planned until it lands with its tests. The usage ledger (done, above) is the prerequisite |
+| **Usage metering** | **LANDED (partial — honestly)** | every provider call journals a usage row with role attribution; per-role input/output/cache-read splits in `UsageTotals`; `GET /api/tasks/{id}/usage` and `GET /api/usage` (`by_worker_split`, `input_unreported`) (`engine/loop/usage.go`, `internal/server/usage.go`). The honest caveat: the provider proxy never reports input tokens — root cause verified in code; rows carry `input_tokens_reported:false` and the aggregate counts them in `input_unreported`. Unknown is marked, never invented and never counted as free |
+| **Model routing** | **LANDED** | precedence pack `roles[].model` → `ARTEX_WORKER_MODEL` → host; per-model provider instances dispatched by the same role context usage attribution reads (`engine/loop/routing.go`); a broken override falls back to the host provider; planner/main/judge keep the host model (judge also keeps its per-prover binding, `ProverSpec.Model`) |
+| **Budgets / cost caps** | **LANDED** | `tuning.budgetTokens` caps cumulative spend (output + reported input; cache-read is a subset of input, not double-counted): worker claims gate at the boundary, the planner gets one prove-or-wrap-up round (stall floor suspended), then the run settles the distinct `budget_exhausted` terminal with a journal row carrying spent/limit — unless the wrap-up round proves the goals, which still settles `goal_met`. `ARTEX_MAX_ROUNDS` (server default 200; the engine CLI default stays 25) bounds planner rounds for campaigns |
+| **Provider-failure retry** | **LANDED** | transient classes (model_error, transport death, empty-completed-no-work) retried to a cap of 3 total attempts per claim (first run + up to two retries; 1s/3s backoff); terminal classes never retried; control causes (kill/pause/cancel) win over retry; retry warning rows in the ledger (`engine/loop/worker.go` `maxIntentAttempts`, `engine/loop/retry_test.go`) |
+| **Cold-graph digesting** | **PLANNED (wave-2)** | `digest` is a reserved node kind and `expand_digest` a reserved-but-unregistered tool with no backing store (`engine/graphtools/tools.go`); ARTEX's `agent/coldgraph.go` maps to a not-yet-built `engine/digest` (`docs/design/02-architecture.md` port map). Would compress long graphs for planner wakes beyond the current fixed windows |
 
-Sequencing logic: metering (done) → budgets (gates spend) → routing (cuts
-per-call cost) → digesting (raises the breadth ceiling further). The first
-two turn the fixed floor from a measured risk into a bounded one.
+Sequencing logic, now mostly executed: metering (landed, with the
+input-unreported caveat marked) → budgets (landed: the fixed floor is a
+bounded risk, not an unbounded one) → routing (landed: cuts per-call cost on
+the bulk of spend, the worker sessions) → digesting (planned, wave-2: raises
+the breadth ceiling further).
 
 ---
 
