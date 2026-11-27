@@ -104,11 +104,12 @@ func (p *roleUsageProvider) Complete(ctx context.Context, req llm.CompletionRequ
 
 // usageRow is one usage ledger row with its parsed detail counts.
 type usageRow struct {
-	row   store.ActivityRow
-	model string
-	in    int64
-	out   int64
-	cache int64
+	row      store.ActivityRow
+	model    string
+	in       int64
+	out      int64
+	cache    int64
+	reported bool // input_tokens_reported in the detail JSON
 }
 
 // usageRowsOf parses every usage row of a task's activity log.
@@ -124,15 +125,16 @@ func usageRowsOf(t *testing.T, ctx context.Context, st *storetest.Store, taskID 
 			continue
 		}
 		var d struct {
-			Model string `json:"model"`
-			In    int64  `json:"input_tokens"`
-			Out   int64  `json:"output_tokens"`
-			Cache int64  `json:"cache_read_tokens"`
+			Model    string `json:"model"`
+			In       int64  `json:"input_tokens"`
+			Out      int64  `json:"output_tokens"`
+			Cache    int64  `json:"cache_read_tokens"`
+			Reported bool   `json:"input_tokens_reported"`
 		}
 		if err := json.Unmarshal([]byte(r.Detail), &d); err != nil {
 			t.Fatalf("usage row %d detail: %v", r.ID, err)
 		}
-		out = append(out, usageRow{row: r, model: d.Model, in: d.In, out: d.Out, cache: d.Cache})
+		out = append(out, usageRow{row: r, model: d.Model, in: d.In, out: d.Out, cache: d.Cache, reported: d.Reported})
 	}
 	return out
 }
@@ -185,6 +187,9 @@ func TestUsageRowsAndEventsTotals(t *testing.T) {
 		if u.row.Worker == "" {
 			t.Errorf("usage row %d has empty role attribution", u.row.ID)
 		}
+		if !u.reported {
+			t.Errorf("usage row %d marked input unreported; the stamped provider reports input", u.row.ID)
+		}
 		switch {
 		case u.row.Worker == "planner":
 			if u.in != 100 || u.out != 10 || u.cache != 3 {
@@ -234,6 +239,19 @@ func TestUsageRowsAndEventsTotals(t *testing.T) {
 	if totals.InputTokens != sumIn || totals.OutputTokens != sumOut || totals.CacheReadTokens != sumCache {
 		t.Errorf("UsageTotals = in=%d out=%d cache=%d, want in=%d out=%d cache=%d",
 			totals.InputTokens, totals.OutputTokens, totals.CacheReadTokens, sumIn, sumOut, sumCache)
+	}
+	if totals.InputUnreported != 0 {
+		t.Errorf("InputUnreported = %d, want 0 (every row reported input)", totals.InputUnreported)
+	}
+	// Per-role splits must reconcile with the per-role sums above.
+	splitSum := store.TokenSplit{}
+	for _, sp := range totals.ByWorkerSplit {
+		splitSum.Input += sp.Input
+		splitSum.Output += sp.Output
+		splitSum.CacheRead += sp.CacheRead
+	}
+	if splitSum.Input != sumIn || splitSum.Output != sumOut || splitSum.CacheRead != sumCache {
+		t.Errorf("ByWorkerSplit sums = %+v, want in=%d out=%d cache=%d", splitSum, sumIn, sumOut, sumCache)
 	}
 }
 
@@ -374,4 +392,81 @@ func (f streamFuncProvider) Stream(ctx context.Context, req llm.CompletionReques
 
 func (f streamFuncProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	return llm.Message{}, "end_turn", llm.Usage{}, nil
+}
+
+// proxyStyleProvider reproduces the LIVE proxy shape behind the reported
+// in=0: a usage frame that carries output only — prompt_tokens absent/zero
+// (the OpenAI delta-final position, but with the input side missing). norma
+// folds all three formats it speaks, so a zero input here is genuinely
+// unreported input, not a fold bug.
+type proxyStyleProvider struct{ out int }
+
+func (p *proxyStyleProvider) Stream(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "hi"}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn",
+			Usage: llm.Usage{OutputTokens: p.out}}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (p *proxyStyleProvider) Complete(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("hi")}},
+		"end_turn", llm.Usage{OutputTokens: p.out}, nil
+}
+
+// Honest metering: a streamed call whose provider reports NO input count is
+// journalled with input 0 AND input_tokens_reported:false — cost accounting
+// must distinguish UNKNOWN input from free input (the live proxy reported
+// 515k output tokens with in=0; without the flag that spend reads as
+// input-free).
+func TestStreamUsageUnreportedInputMarked(t *testing.T) {
+	var got []UsageDetail
+	p := WithUsageTracking(&proxyStyleProvider{out: 56}, "proxy-model",
+		func(_ context.Context, d UsageDetail) { got = append(got, d) })
+	for _, err := range p.Stream(context.Background(), llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("usage reports = %d, want 1 (%+v)", len(got), got)
+	}
+	d := got[0]
+	if d.InputTokens != 0 || d.OutputTokens != 56 || d.InputReported {
+		t.Errorf("usage detail = in=%d out=%d reported=%t, want in=0 out=56 reported=false (input UNKNOWN, not free)",
+			d.InputTokens, d.OutputTokens, d.InputReported)
+	}
+	// The persisted detail JSON carries the flag (the UsageTotals contract).
+	b, err := usageDetailJSON(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b, `"input_tokens_reported":false`) {
+		t.Errorf("detail JSON %s lacks the false input_tokens_reported flag", b)
+	}
+}
+
+// Same honesty on the non-streaming path.
+func TestCompleteUsageUnreportedInputMarked(t *testing.T) {
+	var got []UsageDetail
+	p := WithUsageTracking(&proxyStyleProvider{out: 9}, "proxy-model",
+		func(_ context.Context, d UsageDetail) { got = append(got, d) })
+	_, _, _, _ = p.Complete(context.Background(), llm.CompletionRequest{})
+	if len(got) != 1 || got[0].InputReported || got[0].OutputTokens != 9 {
+		t.Errorf("usage detail = %+v, want out=9 reported=false", got)
+	}
+}
+
+// And a reported input stays marked reported on the streaming path (the
+// delta-final fold must not lose the flag it gained).
+func TestStreamUsageReportedInputFlagTrue(t *testing.T) {
+	var got []UsageDetail
+	p := WithUsageTracking(&openAIStyleProvider{in: 1234, out: 56, cache: 7}, "m",
+		func(_ context.Context, d UsageDetail) { got = append(got, d) })
+	for range p.Stream(context.Background(), llm.CompletionRequest{}) {
+	}
+	if len(got) != 1 || !got[0].InputReported || got[0].InputTokens != 1234 {
+		t.Errorf("usage detail = %+v, want in=1234 reported=true", got)
+	}
 }

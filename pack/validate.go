@@ -175,6 +175,12 @@ func (v *validator) checkRoles() {
 		if r.MaxTurns < 0 {
 			v.add(fmt.Sprintf("roles[%d].maxTurns", i), "%d below the schema minimum 1 (0 = engine default)", r.MaxTurns)
 		}
+		// roles[].model: optional model-id override; when declared it must be
+		// a non-empty (non-whitespace) string — an empty string would route
+		// nowhere silently.
+		if strings.TrimSpace(r.Model) == "" && r.Model != "" {
+			v.add(fmt.Sprintf("roles[%d].model", i), "model must be a non-empty string (empty = no override; omit the field)")
+		}
 		if r.Prompt == "" {
 			v.add(fmt.Sprintf("roles[%d].prompt", i), "prompt path is required")
 		} else {
@@ -617,6 +623,10 @@ func (v *validator) checkTuning() {
 		if m.got != 0 && m.got < m.min {
 			v.add(m.field, "%d below the schema minimum %d (0 = engine default)", m.got, m.min)
 		}
+	}
+	// budgetTokens: 0 = unlimited; anything else must be positive.
+	if t.BudgetTokens < 0 {
+		v.add("tuning.budgetTokens", "%d must be >= 0 (0 = unlimited)", t.BudgetTokens)
 	}
 	if p := t.PlannerWakePolicy; p != "" && !contains(knownPlannerWakePolicies, p) {
 		v.add("tuning.plannerWakePolicy", "unknown policy %q (want %s; empty = engine default)",

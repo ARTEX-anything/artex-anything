@@ -77,7 +77,7 @@ domain:
 type roleRouter struct {
 	main    *scriptProvider
 	planner llm.Provider
-	worker  *scriptProvider
+	worker  llm.Provider
 }
 
 func (r roleRouter) pick(ctx context.Context) llm.Provider {

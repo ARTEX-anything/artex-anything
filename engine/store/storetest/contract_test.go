@@ -309,7 +309,8 @@ func TestContractTailActivity(t *testing.T) {
 
 // TestContractUsageLedger: AppendUsage writes kind="usage" activity rows
 // (one ledger, one replay path) and UsageTotals aggregates tokens,
-// per-worker and per-model.
+// per-worker and per-model, the per-role input/output splits, and the count
+// of rows whose provider reported no input count.
 func TestContractUsageLedger(t *testing.T) {
 	ctx := context.Background()
 	for name, s := range newContractStores(t) {
@@ -339,6 +340,19 @@ func TestContractUsageLedger(t *testing.T) {
 			if totals.ByModel["model-a"] != 400 || totals.ByModel["model-b"] != 70 {
 				t.Fatalf("ByModel = %+v, want model-a=400 model-b=70", totals.ByModel)
 			}
+			// Per-role splits: input/output/cache-read per worker.
+			w0, w1 := totals.ByWorkerSplit["worker-0"], totals.ByWorkerSplit["worker-1"]
+			if w0.Input != 300 || w0.Output != 100 || w0.CacheRead != 10 {
+				t.Fatalf("ByWorkerSplit[worker-0] = %+v, want in=300 out=100 cache=10", w0)
+			}
+			if w1.Input != 50 || w1.Output != 20 || w1.CacheRead != 5 {
+				t.Fatalf("ByWorkerSplit[worker-1] = %+v, want in=50 out=20 cache=5", w1)
+			}
+			// AppendUsage rows carry no input-reported attestation, so every
+			// legacy row counts as input-unreported (honest: unknown, not free).
+			if totals.InputUnreported != 3 {
+				t.Fatalf("InputUnreported = %d, want 3 (AppendUsage rows attest nothing)", totals.InputUnreported)
+			}
 
 			// The ledger is the activity log: usage rows replay through
 			// TailActivity with kind "usage".
@@ -360,7 +374,8 @@ func TestContractUsageLedger(t *testing.T) {
 				t.Fatalf("UsageTotals(other): %v", err)
 			}
 			if zero.InputTokens != 0 || zero.OutputTokens != 0 || zero.CacheReadTokens != 0 ||
-				len(zero.ByWorker) != 0 || len(zero.ByModel) != 0 {
+				len(zero.ByWorker) != 0 || len(zero.ByModel) != 0 ||
+				len(zero.ByWorkerSplit) != 0 || zero.InputUnreported != 0 {
 				t.Fatalf("zero task totals = %+v, want all zero", zero)
 			}
 		})

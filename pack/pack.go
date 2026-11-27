@@ -127,6 +127,13 @@ type RoleSpec struct {
 	RunSeconds int            `yaml:"runSeconds,omitempty" json:"runSeconds,omitempty"`
 	LLMProfile string         `yaml:"llmProfile,omitempty" json:"llmProfile,omitempty"`
 	Wrapup     string         `yaml:"wrapup,omitempty" json:"wrapup,omitempty"`
+	// Model is the LLM model id this role's calls are routed to. The engine
+	// honors it for the worker role today (workers are the bulk of campaign
+	// spend — route them to a cheaper model); planner/main/judge calls keep
+	// the host model. Precedence (see loop.WorkerModel): this pack value
+	// wins when set; otherwise the ARTEX_WORKER_MODEL environment variable;
+	// otherwise the host default model. Empty = no override.
+	Model string `yaml:"model,omitempty" json:"model,omitempty"`
 }
 
 // PhaseBinding restricts a role's toolset while in a named phase
@@ -236,8 +243,17 @@ type TuningSpec struct {
 	// holds a claimed intent — done events and hints always wake, and the
 	// heartbeat stays the stall safety net whenever nothing is running).
 	// Empty = engine default = fixed (behavior-preserving; packs opt in).
-	PlannerWakePolicy string      `yaml:"plannerWakePolicy,omitempty" json:"plannerWakePolicy,omitempty"`
-	OverviewCaps      OverviewCap `yaml:"overviewCaps,omitempty" json:"overviewCaps,omitempty"`
+	PlannerWakePolicy string `yaml:"plannerWakePolicy,omitempty" json:"plannerWakePolicy,omitempty"`
+	// BudgetTokens caps the run's cumulative token spend: summed over every
+	// journalled usage row's reported output + reported input (cache-read is
+	// a subset of input on every provider format, so it is NOT added again;
+	// calls whose provider reports no input count contribute their output
+	// only). 0 = unlimited. On exhaustion the run degrades gracefully: no
+	// new intent claims, the planner is told to prove-or-wrap-up instead of
+	// dispatching, and the task settles with terminal reason
+	// budget_exhausted once nothing is running.
+	BudgetTokens int         `yaml:"budgetTokens,omitempty" json:"budgetTokens,omitempty"`
+	OverviewCaps OverviewCap `yaml:"overviewCaps,omitempty" json:"overviewCaps,omitempty"`
 }
 
 type OverviewCap struct {

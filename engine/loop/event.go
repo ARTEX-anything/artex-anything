@@ -45,6 +45,13 @@ type UsageDetail struct {
 	InputTokens     int64
 	OutputTokens    int64
 	CacheReadTokens int64
+	// InputReported is false when the provider served the call without
+	// reporting any input count (some proxies emit usage frames with
+	// prompt_tokens=0). Honest cost accounting must distinguish
+	// "0 input tokens" (free) from "input unknown" — a false InputReported
+	// means the input side is UNKNOWN, and budget accounting counts the
+	// call's output only.
+	InputReported bool
 }
 
 // Event is one engine event. ID equals the appended activity row's id; TS

@@ -666,12 +666,14 @@ func (s *Store) AppendUsage(_ context.Context, taskID, nodeID int64, worker, mod
 }
 
 // UsageTotals sums the task's usage rows; ByWorker/ByModel count
-// input+output tokens per worker and per model (from the detail JSON).
+// input+output tokens per worker and per model (from the detail JSON);
+// ByWorkerSplit carries the per-role input/output/cache-read breakdown and
+// InputUnreported counts rows whose provider reported no input count.
 // Rows with unparsable detail are tolerated (counted as zero).
 func (s *Store) UsageTotals(_ context.Context, taskID int64) (store.UsageTotals, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	totals := store.UsageTotals{ByWorker: map[string]int64{}, ByModel: map[string]int64{}}
+	totals := store.UsageTotals{ByWorker: map[string]int64{}, ByModel: map[string]int64{}, ByWorkerSplit: map[string]store.TokenSplit{}}
 	for _, a := range s.activity {
 		if a.TaskID != taskID || a.Kind != "usage" {
 			continue
@@ -681,6 +683,7 @@ func (s *Store) UsageTotals(_ context.Context, taskID int64) (store.UsageTotals,
 			InputTokens     int64  `json:"input_tokens"`
 			OutputTokens    int64  `json:"output_tokens"`
 			CacheReadTokens int64  `json:"cache_read_tokens"`
+			InputReported   bool   `json:"input_tokens_reported"`
 		}
 		if err := json.Unmarshal([]byte(a.Detail), &d); err != nil {
 			continue // corrupt detail row: counted as zero, never fatal
@@ -690,6 +693,14 @@ func (s *Store) UsageTotals(_ context.Context, taskID int64) (store.UsageTotals,
 		totals.CacheReadTokens += d.CacheReadTokens
 		totals.ByWorker[a.Worker] += d.InputTokens + d.OutputTokens
 		totals.ByModel[d.Model] += d.InputTokens + d.OutputTokens
+		split := totals.ByWorkerSplit[a.Worker]
+		split.Input += d.InputTokens
+		split.Output += d.OutputTokens
+		split.CacheRead += d.CacheReadTokens
+		totals.ByWorkerSplit[a.Worker] = split
+		if !d.InputReported {
+			totals.InputUnreported++
+		}
 	}
 	return totals, nil
 }

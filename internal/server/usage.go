@@ -3,16 +3,25 @@
 // store.
 package server
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/artex-anything/artex-anything/engine/store"
+)
 
 // usageDTO is the UsageTotals wire shape (snake_case, matching the usage
-// ledger's detail JSON keys).
+// ledger's detail JSON keys). by_worker_split carries the per-role
+// input/output/cache-read breakdown; input_unreported counts usage rows
+// whose provider reported no input count (their input_tokens:0 means
+// UNKNOWN, not free).
 type usageDTO struct {
-	InputTokens     int64            `json:"input_tokens"`
-	OutputTokens    int64            `json:"output_tokens"`
-	CacheReadTokens int64            `json:"cache_read_tokens"`
-	ByWorker        map[string]int64 `json:"by_worker"`
-	ByModel         map[string]int64 `json:"by_model"`
+	InputTokens     int64                       `json:"input_tokens"`
+	OutputTokens    int64                       `json:"output_tokens"`
+	CacheReadTokens int64                       `json:"cache_read_tokens"`
+	ByWorker        map[string]int64            `json:"by_worker"`
+	ByModel         map[string]int64            `json:"by_model"`
+	ByWorkerSplit   map[string]store.TokenSplit `json:"by_worker_split"`
+	InputUnreported int64                       `json:"input_unreported"`
 }
 
 func usageDTOOf(t storeUsageTotals) usageDTO {
@@ -21,6 +30,9 @@ func usageDTOOf(t storeUsageTotals) usageDTO {
 	}
 	if t.ByModel == nil {
 		t.ByModel = map[string]int64{}
+	}
+	if t.ByWorkerSplit == nil {
+		t.ByWorkerSplit = map[string]store.TokenSplit{}
 	}
 	return usageDTO(t)
 }
@@ -33,6 +45,8 @@ type storeUsageTotals = struct {
 	CacheReadTokens int64
 	ByWorker        map[string]int64
 	ByModel         map[string]int64
+	ByWorkerSplit   map[string]store.TokenSplit
+	InputUnreported int64
 }
 
 func (s *Server) handleTaskUsage(w http.ResponseWriter, r *http.Request) {
@@ -58,7 +72,11 @@ func (s *Server) handleUsageAll(w http.ResponseWriter, r *http.Request) {
 	// Normalize the total's maps too: a zero-value DTO would serialize
 	// "by_worker":null / "by_model":null — the CP3 shape promises objects
 	// (per-task entries get this via usageDTOOf; the total must as well).
-	total := usageDTO{ByWorker: map[string]int64{}, ByModel: map[string]int64{}}
+	total := usageDTO{
+		ByWorker:      map[string]int64{},
+		ByModel:       map[string]int64{},
+		ByWorkerSplit: map[string]store.TokenSplit{},
+	}
 	for _, t := range tasks {
 		st, err := s.mgr.StoreForTask(t.ID)
 		if err != nil {
@@ -73,11 +91,19 @@ func (s *Server) handleUsageAll(w http.ResponseWriter, r *http.Request) {
 		total.InputTokens += d.InputTokens
 		total.OutputTokens += d.OutputTokens
 		total.CacheReadTokens += d.CacheReadTokens
+		total.InputUnreported += d.InputUnreported
 		for w2, n := range d.ByWorker {
 			total.ByWorker[w2] += n
 		}
 		for m2, n := range d.ByModel {
 			total.ByModel[m2] += n
+		}
+		for w2, sp := range d.ByWorkerSplit {
+			agg := total.ByWorkerSplit[w2]
+			agg.Input += sp.Input
+			agg.Output += sp.Output
+			agg.CacheRead += sp.CacheRead
+			total.ByWorkerSplit[w2] = agg
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tasks": perTask, "total": total})

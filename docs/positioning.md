@@ -1,0 +1,287 @@
+# Positioning: where this engine wins, where it doesn't, and why
+
+This document is the project's positioning analysis. It is written for
+engineers evaluating the engine, and it is deliberately honest: the first
+section is about why this engine is usually the *wrong* tool.
+
+**What ARTEX-anything is:** a Go multi-agent **campaign orchestration
+engine**. A planner decomposes a goal into intents in a SQLite evidence
+graph; a pool of stateless worker sessions claims intents off a CAS frontier;
+completion is gated by provers (`command` / `test-parser` / `judge`); humans
+steer through chat channels. Domains are declarative packs with an acceptance
+gate (`artex verify`). It is a clean-room generalization of ARTEX's
+architecture (see the README provenance note).
+
+**What it is not:** a better ChatGPT or a better Claude Code. Skip to
+[fit-guide.md](fit-guide.md) if you just want the decision rule.
+
+---
+
+## 1. The measured floor: why small work doesn't pay for this engine
+
+An operator-measured campaign — build a "simple" 5-page HTML microsite —
+consumed:
+
+| Measurement | Value | Caveat |
+|---|---|---|
+| Model calls | 713 | counted by the usage ledger |
+| Output tokens | ~515,000 | metered |
+| Input tokens | not measured; plausibly 3–5M | estimate, not metered |
+| Derived mean | ~720 output tokens per call | arithmetic, not a claim |
+
+This was *not* a runaway: it is the engine's **fixed cost floor**, which
+comes from its structure — the same structure that makes it good at breadth:
+
+| Call site | Frequency | Why it exists |
+|---|---|---|
+| Planner session | one fresh session per planning round (up to `MaxRounds`, default 25) | agents are ephemeral; every wake rebuilds context from the graph (`engine/loop/planner.go`, `runPlannerRound`) |
+| Worker session | one fresh session per claimed intent (plus re-runs on pause/resume/chat messages) | per-intent isolation is what makes workers stateless (`engine/loop/worker.go`, `runIntent`) |
+| Judge prover calls | per goal verification, until a pass (memoized: identical evidence re-uses the verdict at zero cost) | verification culture (`engine/provers/judge.go`, `engine/provers/memo.go`) |
+| Main-chat turns | per human turn | HITL sessions are full engine assemblies (`internal/manager/chat.go`) |
+
+Nothing shares a context window across these sites — that is the design, not
+an accident. So a 5-page microsite that Claude Code would build in one session
+for a tiny fraction of the cost gets decomposed into intents, planned in
+rounds, and proven, and pays the floor on every unit.
+
+**The corollary is the positioning.** The floor is roughly constant per unit
+of work. It is amortized only when units are numerous, long-running, or
+valuable enough to dominate the floor. The engine is worth its cost *above*
+the single-agent ceiling — work that one context window cannot hold, schedule,
+or survive.
+
+The usage ledger that produced the first two rows is a built-in, reproducible
+measurement: every provider call journals an activity row (`kind:"usage"`,
+`{"model","input_tokens","output_tokens","cache_read_tokens"}`) with role
+attribution (`engine/loop/usage.go`), aggregated at
+`GET /api/tasks/{id}/usage` and `GET /api/usage` (`internal/server/usage.go`).
+Any cost claim you see about this engine can be re-measured with it.
+
+---
+
+## 2. The four structural properties
+
+These are the mechanisms that beat a direct agent at breadth. Each is stated
+with its mechanism and its code-level evidence; nothing here is aspirational
+without being marked as such.
+
+### 2.1 O(1) planner context in breadth
+
+**Claim:** the planner's per-round context stays bounded as the number of
+intents grows. At 100+ intents, a lead-agent design (one model orchestrating
+subagents) drowns in subagent summaries and compaction eats the plan. Here the
+scheduler is the database, not a context window.
+
+**Mechanism:**
+
+- The planner never sees the whole graph. Its per-round input is:
+  drained `DoneEvent`s — one line each, conclusion truncated to 800 runes,
+  worker-authored text demoted into labeled untrusted blocks
+  (`engine/loop/planner.go` `plannerWakeMessage`; `graphtools.DemoteWorkerOutput`)
+  — plus a prefetched `graph_overview` whose every list is a **capped window
+  paired with an honest total**: open intents 30, recent done 12, facts 20,
+  findings 10 (pack-overridable via `Tuning.OverviewCaps`;
+  `engine/graphtools/overview.go` `overviewCaps`).
+- Scheduling is a store query, not a prompt: workers dequeue from
+  `store.Frontier` (priority-ordered open intents over a covering index) and
+  claim via `store.ClaimIntent` CAS — first writer wins, no coordinator model
+  involved (`engine/store/store.go` `Frontier`/`ClaimIntent`;
+  `engine/store/sqlite/store.go` `idx_nodes_frontier`;
+  `engine/loop/worker.go` `claimAndRun`).
+
+**One nuance, stated plainly:** the done-event batch is bounded by the
+debounce drain window, not by a fixed constant. Breadth-independence comes
+from the per-event cap (a one-line summary) and the overview windows, not from
+a hard event-count cap.
+
+**Pinned by:** `TestOverviewWindowsTotalsAndCoverage` (window caps with
+honest totals), `TestPoisonedConclusionDemotedInWakeMessage`,
+`TestTimestampLivesInUserTurnNotSystemPrompt` (byte-stable system prompts →
+prompt-cache stability across wakes).
+
+### 2.2 Verification-gated termination
+
+**Claim:** a run cannot settle as **`done` with reason `goal_met`** unless
+every goal node is `met`, and — when the pack declares `autoProve` — a goal
+cannot become `met` without a passing prover verdict. The dev pack always
+declares it.
+
+**Mechanism:**
+
+- `prove_goal(goal_id, evidence_id)` links a fact/finding to a goal; with
+  `autoProve` the engine runs the goal's prover over the linked evidence set
+  and writes the verdict back as a fact **before** flipping the goal to
+  `met`. A rejected verdict leaves the goal open with an explicit
+  "strengthen the evidence" message (`engine/graphtools/tools.go`
+  `proveGoalTool`, `writeVerdictFact`).
+- Provers are builtins: `command` (exit-code oracle), `test-parser`
+  (go-test-json / JUnit, fail-to-pass baselines), `judge` (rubric-driven LLM
+  verdict with a 24k-rune prompt budget; memoized so identical evidence
+  re-proves at zero model calls). `manual` / `scheduled` / `custom` kinds
+  have no builtin; goals bound to them are filtered with persistent warnings,
+  because they can never auto-prove (`engine/provers/`, `engine/loop/loop.go`
+  registry build).
+- The settle check is structural: `wake()` step 1 queries the graph — all
+  goals `met` → `complete(goal_met)`; otherwise the run continues or exits
+  via `max_rounds`/cancel/error (`engine/loop/loop.go` `wake`).
+
+**Honest inverse, in the same breath:**
+
+- Gating is **per-pack**. A pack that does not declare `autoProve` gets the
+  ARTEX-era behavior: the planner's bare assertion closes a goal. The gate is
+  a property of packs that opt in (the shipped dev pack does; `artex verify`
+  L2 exercises exactly that path).
+- The gate guards **success**, not every exit. A run that exhausts
+  `max_rounds`, is cancelled, or errors settles `stopped`/`failed` with goals
+  still open — that is correct behavior (a bounded run must be able to give
+  up), but it means "the run cannot settle while a goal is unproven" is false
+  as a universal statement. What is true: it cannot settle *successfully*
+  while one is unproven.
+
+**Pinned by:** `TestProveGoalAutoProveFailStaysOpen` (rejected verdict → goal
+stays open), `TestProveGoalAutoProvePass`, `TestProveGoalLLMAssertPath` (the
+ungated path, kept honest), `TestGoalMetCompletes`, `TestJudgePackAutoProvesGoal`,
+`TestVerdictFactDedupSameVerdictDifferentGoals`.
+
+### 2.3 Process-death survivability
+
+**Claim:** orchestration state — goals, intents, claims, facts, findings,
+coverage, approvals, the usage ledger — lives in SQLite (pure-Go
+`modernc.org/sqlite`, CGO-free), so a multi-day campaign survives process
+death. Worker sessions are disposable pool slots; identity lives in the
+intent, not the worker.
+
+**Mechanism — and one precision the headline glosses:**
+
+- On boot, `internal/manager/manager.go` `reconcile()` sweeps every task
+  persisted `running` to `stopped` with a journalled sweep row. Boot
+  reconciliation **sweeps; it does not silently resume.** Resumption is an
+  explicit act, which is the honest version of the claim:
+  - a second engine `Run` over the same task continues from the graph
+    (`engine/loop/resume_test.go` `TestRunResumesSettledTask`);
+  - `manager.resumeTask` revives a settled task with a fresh planner loop and
+    worker pool (`internal/manager/resume.go`);
+  - sending new work through the **main chat channel auto-resumes** a settled
+    task — a turn that writes `set_goals`/`add_intent` restarts the engine;
+    a turn that only chats never does (`maybeAutoResume`, same file).
+- Individual intents survive mid-flight: pause CASes the intent to a durable
+  `paused` state; resume or a chat message CASes it back and a fresh session
+  continues the prior transcript (`engine/loop/control.go`,
+  `engine/loop/worker.go` `runIntent` + `sess.Resume`).
+- The SSE/activity layer rides the same durability: replay comes from the
+  store (`Last-Event-ID`), never from an in-memory broadcast
+  (`docs/design/03-server-api.md` §SSE).
+
+**Pinned by:** `TestBootReconciliation` (orphan running → stopped + sweep
+row), `TestRunResumesSettledTask`, `TestAutoResumeAfterChatGraphWrites`,
+`TestChatWithoutGraphWritesDoesNotResume`, `TestPauseResumeRoundTrip`,
+`TestCompleteSweepsPausedIntent`.
+
+### 2.4 Evidence-graph deliverables + deployable packs
+
+**Claim:** the deliverable of a campaign is a queryable evidence graph, and
+the engine's domain behavior is a versioned, gated, deployable bundle.
+
+**Mechanism:**
+
+- Facts require an evidence line and an explicit confidence
+  (`observed|inferred`) and link `intent --yields--> fact`; findings link
+  `intent --yields--> finding` and anchor to entities. Prover verdicts are
+  themselves facts linked `--proves--> goal`, deduplicated so N goals proven
+  by one suite don't produce N identical fact nodes
+  (`engine/graphtools/tools.go` `recordOneFact` / `reportOneFinding` /
+  `writeVerdictFact`).
+  Precision: findings anchor to **intents and entities**; facts carry the
+  evidence strings; verdict facts and entities are deduplicated (entities via
+  pack `dedupKey` → generated partial unique indexes), findings themselves
+  are not.
+- Everything is queryable without a model: graph tools
+  (`graph_overview`/`list_facts`/`node_detail`/`get_worker_output`) and HTTP
+  (`/api/tasks/{id}/graph|nodes|entities|overview|activity`,
+  `SearchActivity`).
+- A domain pack is a versioned directory bundle — schema vocabulary, tools,
+  provers, prompts/doctrine, guard rules, tuning (`pack/pack.yaml`,
+  `apiVersion artex-anything.dev/v1alpha1`, SemVer, engine constraint) —
+  validated at load (`pack.ValidatePack`) and gated by `artex verify`:
+  **L0** structural (load + validate + tool resolution), **L1** provers
+  build (strict registry with the provider injected), **L2** a real golden
+  run against a real workdir, PASS iff `goal_met` with ≥1 goal verified, plus
+  an exemplar diff for human review (`cmd/artex/verify_levels.go`,
+  `cmd/artex/verify_diff.go`).
+
+**Pinned by:** `TestEntityDedupByDedupKey`, `TestSoftIdentityAdvisoryDedup`,
+`TestVerdictFactDedupSameVerdictDifferentGoals`,
+`TestLevel0GeneratedPackPasses`, `TestLevel1JudgePack`,
+`TestVerifyLevel0OnSeededPack`, pack conformance tests (`pack/conformance_test.go`).
+
+---
+
+## 3. The O(breadth) argument against lead-agent designs
+
+A single-context orchestrator (Claude Code with subagents, Codex, OpenHands'
+planner patterns) pays for breadth in its own context: every finished
+subagent returns a summary, summaries accumulate, and the harness compacts —
+losing plan fidelity precisely when the plan is largest. Cost per unit also
+grows: the lead re-reads an ever-longer history between dispatches.
+
+This engine moves that state into SQLite:
+
+| Concern | Lead-agent design | ARTEX-anything |
+|---|---|---|
+| Where the plan lives | lead model's context (compacted under pressure) | `nodes`/`edges` rows; the frontier is a query |
+| Scheduling | the lead model decides, in context, per dispatch | `store.Frontier` + CAS claim; the planner only *writes* intents |
+| What a finished unit costs the coordinator | a summary appended to context forever (until compaction) | one bounded DoneEvent line for the *next* wake only |
+| Wake context size | grows with completed units | bounded: windows (30/12/20/10) + per-event one-liners |
+| N units later | compaction pressure, degraded planning | identical per-round context shape |
+
+The claim is not that this engine is smarter per call. Per call it is usually
+dumber — smaller windows, fresh sessions. The claim is that its per-round
+context is **independent of how many units have completed**, which is the
+property you need at 100+ intents and cannot retrofit onto a context window.
+
+---
+
+## 4. Honest comparison with single-agent harnesses
+
+| Dimension | Claude Code / Codex | OpenHands-class frameworks | ARTEX-anything |
+|---|---|---|---|
+| Coordination substrate | the model's context window (+harness compaction) | framework state + planner context | SQLite graph + CAS frontier |
+| Termination criterion | the model stops when it believes it's done; checks are advisory hooks | task-complete assertion, verifier optional | `goal_met` requires every goal `met`; with `autoProve`, met requires a passing prover verdict |
+| Survivability | session files; resumable conversation, no orchestration state machine | partial (runtime-dependent) | claims/intents/coverage/approvals durable; boot sweep + explicit/chat-triggered resume |
+| Deliverable class | diff + transcript | diff + logs | evidence graph: facts→findings with evidence links, verdict facts, queryable over HTTP |
+| Cost profile | one context; cheapest per unit | moderate | high fixed floor (planner rounds + per-intent sessions + judge calls) |
+| Interactivity | excellent (native chat) | variable | campaigns + two chat channels (`main` with steering, `planner` hints), pause/message/resume per intent; worse for ad-hoc chat |
+| Maturity | years of production polish | active research | early (v1alpha packs); smaller tool ecosystem |
+| Sweet spot | interactive work of any size below the ceiling | benchmark-driven SWE research | breadth/longevity/verifiability above the ceiling |
+
+Read the last row with [fit-guide.md](fit-guide.md): most real work sits below
+the ceiling, and the direct tool is the right answer there. This project's own
+docs say so.
+
+---
+
+## 5. Roadmap: what would raise the ceiling
+
+Status per the actual code (Nov 2026), not ambition:
+
+| Item | Status | Evidence |
+|---|---|---|
+| **Usage metering** | **DONE** | every provider call journals a usage row with role/model attribution; `GET /api/tasks/{id}/usage`, `GET /api/usage` (`engine/loop/usage.go`, `internal/server/usage.go`) |
+| **Model routing** | **PARTIAL** (in flight) | per-prover judge model binding exists (`ProverSpec.Model` → `provers.WithProviderForModel`, `engine/loop/loop.go`); worker-role routing to a cheaper model (pack `roles[].model` / `ARTEX_WORKER_MODEL`) is **work-in-progress in the tree at writing time** (`engine/loop/routing.go`, uncommitted) — treat as planned until it lands with its tests; planner/main still share the host provider |
+| **Cold-graph digesting** | **PLANNED** | `digest` is a reserved node kind and `expand_digest` a reserved-but-unregistered tool with no backing store (`engine/graphtools/tools.go`); ARTEX's `agent/coldgraph.go` maps to a not-yet-built `engine/digest` (`docs/design/02-architecture.md` port map). Would compress long graphs for planner wakes beyond the current fixed windows |
+| **Budgets / cost caps** | **PLANNED** (in flight) | only duration/turn budgets exist in committed code (`MaxRounds`, `MaxIntentDuration`, role `MaxTurns`, judge `max_tokens`); a token-budget cap (`TuningSpec.BudgetTokens`, terminal reason `budget_exhausted`) is **work-in-progress in the tree at writing time** (uncommitted) — treat as planned until it lands with its tests. The usage ledger (done, above) is the prerequisite |
+
+Sequencing logic: metering (done) → budgets (gates spend) → routing (cuts
+per-call cost) → digesting (raises the breadth ceiling further). The first
+two turn the fixed floor from a measured risk into a bounded one.
+
+---
+
+## 6. Heritage
+
+The architecture is a clean-room generalization of
+[ARTEX](https://github.com/Autumn-27/ARTEX) (Baidu "Agent+" autonomous
+pentesting champion): the claim ARTEX demonstrated — agent *architecture*, not
+model size, drives capability — is the thesis this project carries into
+non-pentest domains. Provenance rules and copied-file ledgers live in
+[PROVENANCE_GO.md](../PROVENANCE_GO.md) and [webui/PROVENANCE.md](../webui/PROVENANCE.md).

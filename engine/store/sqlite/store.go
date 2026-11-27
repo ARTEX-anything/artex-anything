@@ -1245,18 +1245,23 @@ func (s *Store) AppendUsage(ctx context.Context, taskID, nodeID int64, worker, m
 	return nil
 }
 
-// usageDetail is the AppendUsage detail-JSON shape.
+// usageDetail is the AppendUsage detail-JSON shape (input_tokens_reported
+// is absent on pre-honest-metering rows; a missing field unmarshals as
+// false, which matches those rows' semantics: input unknown).
 type usageDetail struct {
 	Model           string `json:"model"`
 	InputTokens     int64  `json:"input_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
 	CacheReadTokens int64  `json:"cache_read_tokens"`
+	InputReported   bool   `json:"input_tokens_reported"`
 }
 
 // UsageTotals sums a task's usage rows. ByWorker/ByModel count input+output
-// tokens per worker (activity column) and per model (detail JSON). Rows with
-// unparsable detail are tolerated (counted as zero) — totals must survive a
-// corrupt row, not fail the whole task view.
+// tokens per worker (activity column) and per model (detail JSON);
+// ByWorkerSplit carries the per-role input/output/cache-read breakdown and
+// InputUnreported counts rows whose provider reported no input count. Rows
+// with unparsable detail are tolerated (counted as zero) — totals must
+// survive a corrupt row, not fail the whole task view.
 func (s *Store) UsageTotals(ctx context.Context, taskID int64) (store.UsageTotals, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT worker, detail FROM activity WHERE task_id=? AND kind='usage' ORDER BY id ASC`, taskID)
@@ -1264,7 +1269,7 @@ func (s *Store) UsageTotals(ctx context.Context, taskID int64) (store.UsageTotal
 		return store.UsageTotals{}, fmt.Errorf("sqlite store: UsageTotals: %w", err)
 	}
 	defer rows.Close()
-	totals := store.UsageTotals{ByWorker: map[string]int64{}, ByModel: map[string]int64{}}
+	totals := store.UsageTotals{ByWorker: map[string]int64{}, ByModel: map[string]int64{}, ByWorkerSplit: map[string]store.TokenSplit{}}
 	for rows.Next() {
 		var worker, detail string
 		if err := rows.Scan(&worker, &detail); err != nil {
@@ -1279,6 +1284,14 @@ func (s *Store) UsageTotals(ctx context.Context, taskID int64) (store.UsageTotal
 		totals.CacheReadTokens += d.CacheReadTokens
 		totals.ByWorker[worker] += d.InputTokens + d.OutputTokens
 		totals.ByModel[d.Model] += d.InputTokens + d.OutputTokens
+		split := totals.ByWorkerSplit[worker]
+		split.Input += d.InputTokens
+		split.Output += d.OutputTokens
+		split.CacheRead += d.CacheReadTokens
+		totals.ByWorkerSplit[worker] = split
+		if !d.InputReported {
+			totals.InputUnreported++
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return store.UsageTotals{}, fmt.Errorf("sqlite store: UsageTotals rows: %w", err)

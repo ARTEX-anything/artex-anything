@@ -2,8 +2,10 @@
 
 The setup wizard turns a short questionnaire into a **draft domain pack**, validates the draft with `pack.ValidatePack`, and hands it to you for review. Nothing runs autonomously until a human has read the generated pack.
 
-- **Phase 3 (this guide)**: the *static* wizard — a deterministic questionnaire (interactive prompts or an answers file) → deterministic templating → validation → human review. No LLM is involved in generation.
-- **Phase 4 (not built yet)**: the *agentic* interview — an agent asks the questions and fills in the **same `wizard.Answers` schema**, then adds a golden-task smoke test that runs the generated pack against its own provers before presenting the diff for review. Because the schema is frozen in Phase 3, an answers file written today keeps working in Phase 4.
+Both onboarding paths are shipped (see [docs/positioning.md](../positioning.md) for where packs sit in the bigger picture):
+
+- The *static* wizard (`artex wizard`) — a deterministic questionnaire (interactive prompts or an answers file) → deterministic templating → validation → human review. No LLM is involved in generation.
+- The *agentic* interview (`artex interview`) — an LLM agent asks the questions (or works from a one-line domain description) and fills in the **same `wizard.Answers` schema**; `artex verify` then adds the golden-task smoke test that runs the pack against its own provers before the diff is presented for review. Because the schema is frozen, an answers file written for the wizard keeps working in the interview.
 
 The answers schema is the contract `wizard/answers.go` (`apiVersion: artex-anything.dev/survey/v1alpha1`). It is deliberately YAML-serializable so a wizard session can be saved, reviewed as a diff, edited by hand, and replayed.
 
@@ -11,10 +13,10 @@ The answers schema is the contract `wizard/answers.go` (`apiVersion: artex-anyth
 
 ```bash
 # Interactive: answer the questionnaire prompt by prompt.
-go run ./cmd/wizard
+artex wizard
 
 # Non-interactive: replay (or hand-edit) an answers file.
-go run ./cmd/wizard -answers examples/surveys/content-marketing.yaml -out my-pack
+artex wizard -answers examples/surveys/content-marketing.yaml -out my-pack
 ```
 
 Flags:
@@ -30,7 +32,7 @@ Generation is deterministic: the same answers always produce the same pack. The 
 Try the shipped demo answers:
 
 ```bash
-go run ./cmd/wizard -answers examples/surveys/content-marketing.yaml -out /tmp/demo-pack
+artex wizard -answers examples/surveys/content-marketing.yaml -out /tmp/demo-pack
 ```
 
 ## The review checklist — and why each item matters
@@ -62,18 +64,18 @@ Everything in it traces to an answers field; nothing is invented. `values.yaml`,
 
 ## What to edit by hand after generation
 
-- **Rubric (judge provers)** — `policies/*-rubric.md` is a stub. Write the actual acceptance criteria; the judge prover scores agent output against it verbatim. An unedited stub makes `goal_met` a rubber stamp. (Phase 4 adds a prover smoke test that would catch this; in Phase 3 it is on you.)
+- **Rubric (judge provers)** — `policies/*-rubric.md` is a stub. Write the actual acceptance criteria; the judge prover scores agent output against it verbatim. An unedited stub makes `goal_met` a rubber stamp. (`artex verify -level 2` runs a golden task against the pack's own provers, which surfaces an unusable rubric — but only you can say what "good" means in your domain.)
 - **Prompt doctrine tuning** — `prompts/planner.md` / `prompts/worker.md` carry domain doctrine (how to explore *this* domain, what evidence looks like, what never to do). The generated text is a competent baseline from the role templates; sharpen it with the specifics only you know (naming conventions, report formats, landmines).
 - **Guard patterns** — the generated deny/ask lists are exactly your answers. Re-read them against the final tool list: patterns that made sense in the abstract may miss the concrete commands you wired (and vice versa).
 - **`requires.engine`, `version`, `license`** — identity fields the wizard fills conservatively; confirm them.
 
-Then run the pack through validation again if you touched `pack.yaml`, and only then take it to `go run ./cmd/golden -goal "..."` for a first supervised run.
+Then run the pack through validation again if you touched `pack.yaml`, and only then take it through the acceptance gate — `artex verify -pack my-pack -level 2 -workdir <target-repo>` runs the L2 golden run against the pack's own provers (levels 0/1 first; see [docs/positioning.md](../positioning.md) for what the gate checks) — and only then to `artex run` for a first supervised run.
 
 ## Phase boundary
 
-| Capability | Phase |
+| Capability | Status |
 |---|---|
-| Questionnaire (interactive + answers file), deterministic generation, `ValidatePack`, human review | **3 — done** |
-| Agentic interview producing the same `wizard.Answers` | 4 |
-| Golden-task smoke test against the pack's own provers before review | 4 |
-| Prover rubric co-drafting | 4 |
+| Questionnaire (interactive + answers file), deterministic generation, `ValidatePack`, human review | **done** (`artex wizard`) |
+| Agentic interview producing the same `wizard.Answers` | **done** (`artex interview`) |
+| Golden-task smoke test against the pack's own provers before review | **done** (`artex verify -level 2`) |
+| Prover rubric co-drafting | not built (write the rubric by hand; verify only tests it) |

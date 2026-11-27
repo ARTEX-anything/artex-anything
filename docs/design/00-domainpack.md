@@ -2,6 +2,8 @@
 
 Phase 1 deliverable. This doc defines what a domain pack is, what the engine owns vs what the pack owns, and the decision record behind every choice. Evidence basis: (1) ARTEX variability-surface inventory (code survey, Nov 2026), (2) norma v0.4.3 verified API reference, (3) pack-format precedent research (Claude Code plugins, Helm, K8s CRDs, MCP server.json), (4) dev-domain requirements derived against SWE-agent/OpenHands/Aider literature.
 
+Context: where packs sit in the project's positioning and the acceptance gate they must pass — [../positioning.md](../positioning.md) (§2.4), the practical fit criteria in [../fit-guide.md](../fit-guide.md), and the author's workflow in [../guides/wizard.md](../guides/wizard.md).
+
 ## 1. Design principles
 
 Inherited from ARTEX, each verified in code:

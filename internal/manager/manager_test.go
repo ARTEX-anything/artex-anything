@@ -172,7 +172,7 @@ func newTestManager(t *testing.T, opts Options, stores map[string]store.GraphSto
 		}
 		opts.PacksDir = dir
 	}
-	opts.DataDir = t.TempDir()
+	opts.DataDir = t.TempDir() // tests may pre-set DataDir (shared transcript store across a simulated restart)
 	opts.Logf = func(f string, a ...any) { t.Logf("[mgr] "+f, a...) }
 	if opts.OpenStore == nil {
 		opts.OpenStore = func(name string) (store.GraphStore, error) {
@@ -199,8 +199,10 @@ func newTestManager(t *testing.T, opts Options, stores map[string]store.GraphSto
 
 // --- tests ----------------------------------------------------------------------
 
-// Boot reconciliation: a task persisted `running` with no live goroutine is
-// swept to `stopped` with a journalled sweep row.
+// Boot reconciliation (inspect-first mode): with ResumeOnBoot opted out, a
+// task persisted `running` with no live goroutine is swept to `stopped` with
+// a journalled sweep row. (The default — resume ON — is covered by
+// TestBootRecoversInterruptedCampaign and TestRestartMidCampaign.)
 func TestBootReconciliation(t *testing.T) {
 	ctx := context.Background()
 	st := storetest.New()
@@ -212,7 +214,7 @@ func TestBootReconciliation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, done := newTestManager(t, Options{}, map[string]store.GraphStore{"p": st})
+	m, done := newTestManager(t, Options{ResumeOnBoot: boolPtr(false)}, map[string]store.GraphStore{"p": st})
 	defer done()
 
 	got, live, err := m.TaskStatus(task.ID)

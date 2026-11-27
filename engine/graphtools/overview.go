@@ -93,7 +93,10 @@ func (g *GraphTools) overviewJSON(ctx context.Context) (map[string]any, error) {
 			done = append(done, n) // newest first (id desc)
 		}
 	}
-	out["running_intents"] = g.intentItems(ctx, running)
+	// Cap running like every other window: breadth is bounded by pool size in
+	// practice, but the planner input must not grow with it (the O(1)-wake
+	// soak pins the wake size; an uncapped window is the one way to leak).
+	out["running_intents"] = g.intentItems(ctx, head(running, caps.recentDone))
 	out["recent_done_intents"] = g.intentItems(ctx, head(done, caps.recentDone))
 	out["done_intents_total"] = len(done)
 

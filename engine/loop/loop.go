@@ -69,6 +69,13 @@ var (
 	// tool wiring): an engine bug or misconfiguration, not a task outcome.
 	AbortEngineError = &AbortCause{Code: "engine_error", Short: "engine infrastructure error",
 		Text: "engine infrastructure error; task failed"}
+	// AbortBudgetExhausted fires when the pack's token budget
+	// (tuning.budgetTokens) is spent and nothing is running anymore: it
+	// cancels the worker pool AFTER running intents settled naturally —
+	// claims were barred at the budget boundary, the planner got its
+	// prove-or-wrap-up round, and the run settles budget_exhausted.
+	AbortBudgetExhausted = &AbortCause{Code: "budget_exhausted", Short: "token budget exhausted",
+		Text: "token budget exhausted; no new intents, running work settled"}
 )
 
 // Tuning defaults (docs/design/00-domainpack.md §4). The
@@ -307,6 +314,21 @@ type state struct {
 	// RUN lifetime rather than its caller's (an HTTP request may vanish
 	// mid-run; task settle must still stop the run).
 	runCtx context.Context
+	// budgetSpent accumulates the run's reported output + reported input
+	// tokens (cache-read is a subset of input on every provider format and
+	// is NOT added again; calls whose provider reports no input count
+	// contribute output only — UsageDetail.InputReported gates it).
+	// Written from the usage decorator's emit path, read from the planner
+	// loop and worker claims: atomic.
+	budgetSpent atomic.Int64
+	// budgetWrapPending / budgetWrapDone schedule and latch the planner's
+	// ONE prove-or-wrap-up round under an exhausted budget (spending on
+	// verification is the point — an already-provable goal may still settle
+	// goal_met). Pending means "the next round runs with the BUDGET
+	// EXHAUSTED line"; done means "that round ran" — the run settles
+	// budget_exhausted only after it. Planner-loop-goroutine only.
+	budgetWrapPending bool
+	budgetWrapDone    bool
 	// work is the per-intent supervision registry (live work executions),
 	// steerBox the queued course-corrections. Guarded by their own mutexes;
 	// see control.go. Both are built per Run.
@@ -396,8 +418,17 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	// worker sessions (role-tagged in their context, see WithRole) and the
 	// judge prover (tagged judge below) — routes through the decorator,
 	// which appends one usage ledger row and emits the usage Event per
-	// model call.
-	s.cfg.Provider = WithUsageTracking(cfg.Provider, cfg.Model, s.recordUsage)
+	// model call. When a worker model override is resolved (pack roles[].model,
+	// else ARTEX_WORKER_MODEL — see loop.WorkerModel), worker-role rows are
+	// attributed to the model the manager's role router actually dispatched
+	// them to; norma exposes no per-response model, so this role-side
+	// attribution IS the per-call model record (documented in routing.go).
+	workerModel := WorkerModel(cfg.Pack)
+	if workerModel != "" {
+		s.cfg.Provider = WithUsageTrackingRoles(cfg.Provider, cfg.Model, workerModel, s.recordUsage)
+	} else {
+		s.cfg.Provider = WithUsageTracking(cfg.Provider, cfg.Model, s.recordUsage)
+	}
 
 	// Artifacts directory: agents spill bulky outputs here (prompt tail).
 	s.artifactsDir = cfg.ArtifactsDir
@@ -638,8 +669,20 @@ func completionCause(reason engine.TerminalReason, rerr error) error {
 		return AbortMaxRounds
 	case engine.TerminalStopped:
 		return AbortGoalless
+	case engine.TerminalBudgetExhausted:
+		return AbortBudgetExhausted
 	}
 	return nil
+}
+
+// budgetExceeded reports whether the run's token budget
+// (Tuning.BudgetTokens) is configured and fully spent. Budget accounting
+// lives in recordUsage (the usage decorator's emit path — it sees every
+// completed model call); enforcement: claimAndRun bars new claims,
+// wake() suspends the stall floor and settles budget_exhausted.
+func (s *state) budgetExceeded() bool {
+	limit := s.cfg.Tuning.BudgetTokens
+	return limit > 0 && s.budgetSpent.Load() >= int64(limit)
 }
 
 // notifyDone is the graphtools Deps.NotifyDone callback: buffered,
@@ -858,11 +901,32 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 		return true, s.complete(ctx, engine.TerminalMaxTurns, "stopped", AbortMaxRounds), nil
 	}
 
-	// 4. Hard floor: goal still open, nothing running or queued → the task
-	// is stalled; the planner MUST emit an intent this round.
-	stalled := openGoal && !active
+	// 4. Budget exhaustion (tuning.budgetTokens): claims are already barred
+	// (claimAndRun), so with nothing running the only remaining spend is
+	// planner rounds. Give the planner exactly ONE prove-or-wrap-up round
+	// (spending on verification is the point — an already-provable goal may
+	// still settle goal_met), then settle with the distinct
+	// budget_exhausted reason instead of idling on the heartbeat. The hard
+	// stall floor below is suspended for that round: forcing new intents
+	// against an exhausted budget is precisely what the budget exists to
+	// prevent (documented tradeoff — planner dispatch enforcement is
+	// prompt-level only).
+	exhausted := s.budgetExceeded()
+	if exhausted && openGoal && !active && s.budgetWrapDone {
+		s.logf("token budget exhausted (%d of %d tokens spent); settling",
+			s.budgetSpent.Load(), s.cfg.Tuning.BudgetTokens)
+		return true, s.complete(ctx, engine.TerminalBudgetExhausted, statusForReason(engine.TerminalBudgetExhausted), AbortBudgetExhausted), nil
+	}
+	if exhausted && openGoal && !active && !s.budgetWrapPending && !s.budgetWrapDone {
+		s.budgetWrapPending = true // the round below is the prove-or-wrap-up round
+	}
 
-	// 5. Run the round.
+	// 5. Hard floor: goal still open, nothing running or queued → the task
+	// is stalled; the planner MUST emit an intent this round — unless the
+	// budget is exhausted, which suspends the floor (see above).
+	stalled := openGoal && !active && !exhausted
+
+	// 6. Run the round.
 	*rounds++
 	roundSummary := fmt.Sprintf("planner round %d (%s)", *rounds, wakeSource(events, stalled))
 	if id, err := s.store.AppendActivity(ctx, s.cfg.TaskID, 0, "planner", "round", "", roundSummary, ""); err != nil {
@@ -889,9 +953,11 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 		s.logf("planner round %d failed: %v", *rounds, err)
 	}
 
-	// 6. Post-round settle check: goal met → done; planner added nothing
-	// and nothing is running → goalless done (avoids idling until the next
-	// heartbeat just to notice the frontier drained).
+	// 7. Post-round settle check: goal met → done (also the wrap-up round's
+	// proving outcome); planner added nothing and nothing is running →
+	// goalless done (avoids idling until the next heartbeat just to notice
+	// the frontier drained); budget exhausted and the wrap-up round has run
+	// → budget_exhausted.
 	if met, gm, gt, err := s.gt.GoalMet(ctx); err == nil && met && gt > 0 {
 		s.logf("all goals met after round %d (%d/%d)", *rounds, gm, gt)
 		return true, s.complete(ctx, engine.TerminalGoalMet, "done", AbortGoalMet), nil
@@ -900,6 +966,19 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 	openGoal, _ = s.store.HasOpenGoal(ctx, s.cfg.TaskID)
 	if !openGoal && !active {
 		return true, s.complete(ctx, engine.TerminalStopped, "done", AbortGoalless), nil
+	}
+	if s.budgetExceeded() && openGoal && !active {
+		if s.budgetWrapPending {
+			// The round that just ran WAS the prove-or-wrap-up round.
+			s.budgetWrapPending = false
+			s.budgetWrapDone = true
+			s.logf("token budget exhausted (%d of %d tokens spent); settling",
+				s.budgetSpent.Load(), s.cfg.Tuning.BudgetTokens)
+			return true, s.complete(ctx, engine.TerminalBudgetExhausted, statusForReason(engine.TerminalBudgetExhausted), AbortBudgetExhausted), nil
+		}
+		// Spend landed mid-round (the round's own call, or a worker's): the
+		// next wake is the wrap-up round.
+		s.budgetWrapPending = true
 	}
 	return false, engine.EngineResult{}, nil
 }
@@ -970,8 +1049,21 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 			}
 		}
 	}
+	if reason == engine.TerminalBudgetExhausted {
+		// Budget journal: the ledger must state what the run spent against
+		// its limit (the accounting rule: reported input+output; calls with
+		// unreported input contribute output only).
+		spent := s.budgetSpent.Load()
+		summary := fmt.Sprintf("token budget exhausted: spent %d of %d tokens (reported input+output; calls with unreported input count output only)", spent, s.cfg.Tuning.BudgetTokens)
+		if id := s.appendActivityRow(qctx, 0, "engine", EventResult, "", summary, ""); id != 0 {
+			s.emit(Event{ID: id, TaskID: s.cfg.TaskID, TS: time.Now(), Kind: EventResult, Worker: "engine", Summary: summary})
+		}
+	}
 	settle := fmt.Sprintf("task %d settled: reason=%s status=%s intents done=%d failed=%d facts=%d findings=%d infra_errors_dropped=%d in %s",
 		s.cfg.TaskID, reason, status, res.IntentsDone, res.IntentsFailed, res.Facts, res.Findings, s.droppedErrs.Load(), res.Duration)
+	if limit := s.cfg.Tuning.BudgetTokens; limit > 0 {
+		settle += fmt.Sprintf("; budget spent=%d/%d tokens", s.budgetSpent.Load(), limit)
+	}
 	if statusErr != nil {
 		settle += fmt.Sprintf("; task status write FAILED: %v (task left in its previous status)", statusErr)
 	}
@@ -1056,6 +1148,8 @@ func reasonForCause(err error) engine.TerminalReason {
 			return engine.TerminalGoalMet
 		case AbortMaxRounds.Code:
 			return engine.TerminalMaxTurns
+		case AbortBudgetExhausted.Code:
+			return engine.TerminalBudgetExhausted
 		case "engine_error":
 			return engine.TerminalError
 		}
@@ -1070,6 +1164,8 @@ func statusForReason(reason engine.TerminalReason) string {
 	case engine.TerminalError, engine.TerminalTimeout:
 		return "failed"
 	default:
+		// budget_exhausted and anything unrecognized: "stopped" — the run
+		// ended by policy, not by success or failure.
 		return "stopped"
 	}
 }

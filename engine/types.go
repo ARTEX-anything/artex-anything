@@ -72,6 +72,12 @@ const (
 	TerminalTimeout  TerminalReason = "timeout"
 	TerminalError    TerminalReason = "error"
 	TerminalStopped  TerminalReason = "stopped"
+	// TerminalBudgetExhausted fires when the run hit its pack-declared token
+	// budget (tuning.budgetTokens) and nothing is running anymore: running
+	// intents settle naturally, no new claims are taken, the planner gets a
+	// prove-or-wrap-up round, and the run then settles with this reason
+	// instead of goal_met/max_turns/stopped. Task status maps to "stopped".
+	TerminalBudgetExhausted TerminalReason = "budget_exhausted"
 )
 
 // WriteCounts summarizes agent write-back volume (ARTEX ToolSet.WriteCounts

@@ -671,8 +671,8 @@ func seedIntent(t *testing.T, ctx context.Context, st *storetest.Store, taskID i
 // planner turns, worker-role calls consume worker turns. Test scenarios
 // that need both sessions scripted stay free of cross-role turn races.
 type roleScriptedProvider struct {
-	planner *scriptedProvider
-	worker  *scriptedProvider
+	planner llm.Provider
+	worker  llm.Provider
 }
 
 func (p *roleScriptedProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {

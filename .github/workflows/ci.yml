@@ -69,14 +69,17 @@ jobs:
 
       - name: test (race, CGO_ENABLED=1)
         # -race is CI-only (see header comment); CGO must be enabled for it.
+        # Explicit timeout: the breadth soak (engine/loop soak_test.go, ~30s
+        # locally) and the mid-campaign restart test are slow under -race;
+        # 20m leaves ~10x headroom before the job-level default would bite.
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout 20m ./...
 
       - name: test (CGO_ENABLED=0, matches local gate)
         env:
           CGO_ENABLED: "0"
-        run: go test -count=1 ./...
+        run: go test -count=1 -timeout 15m ./...
 
   webui:
     runs-on: ubuntu-latest

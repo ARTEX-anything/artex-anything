@@ -1,6 +1,6 @@
 # Pack Spec: author's guide (apiVersion `artex-anything.dev/v1alpha1`)
 
-A domain pack is a **directory bundle**. Layout (reserved names; unknown files are ignored, Helm-style):
+A domain pack is a **directory bundle**. Layout (reserved names; unknown files are ignored, Helm-style). Why packs exist and the gate they must pass: [../positioning.md](../positioning.md) §2.4; whether your domain fits the engine at all: [../fit-guide.md](../fit-guide.md); generation workflow: [../guides/wizard.md](../guides/wizard.md).
 
 ```
 my-pack/
@@ -81,6 +81,7 @@ roles:
     kind: worker
     prompt: prompts/worker.md
     tools: [edit_file, run_tests, run_build, record_fact, insert_entities]
+    model: cheaper-worker-model     # optional: route this role's LLM calls (worker role honored today)
   - key: main
     kind: main
     prompt: prompts/main.md
@@ -166,6 +167,7 @@ tuning:
   coldRounds: 6          # digest debounce (R)
   coldMinGroup: 2        # digest min group size (K)
   plannerWakePolicy: fixed   # | adaptive — skip heartbeat planner wakes mid-intent
+  budgetTokens: 0            # 0 = unlimited; run token cap (see "Cost governance" below)
   overviewCaps: {openIntents: 30, recentDone: 12, facts: 20, findings: 10, digests: 15}
 
 # --- configuration & secrets --------------------------------------------------
@@ -180,6 +182,18 @@ All `tuning` fields are optional; zero/empty means "engine default" (the values 
 
 - `fixed` (default, behavior-preserving): every heartbeat tick wakes the planner, whether or not anything is running.
 - `adaptive`: a heartbeat tick that lands while at least one worker holds a claimed (running) intent is **skipped** — the engine does not build a planner session for it (no LLM tokens, no round activity row, no round-budget spend). Edge-triggered wakes are never suppressed: intent done-events and human hints always wake the planner. When *nothing* is running, heartbeat ticks fire exactly as under `fixed` — which is precisely the condition the planner's stall hard floor (STALLED → must emit an intent) guards, so the anti-stall safety net is preserved by construction. Packs with long-running intents (minutes per intent) should pair `adaptive` with a shorter `heartbeatSeconds`; the heartbeat remains the fallback that keeps the graph moving whenever the frontier is truly empty.
+
+## Cost governance
+
+Two fields make campaign cost honest and governable:
+
+**`roles[].model`** routes a role's LLM calls to a named model. The engine honors it for the **worker** role today (workers are the bulk of campaign output-token spend); planner, main, and judge calls keep the host model. Because `llm.CompletionRequest` carries no model field, routing dispatches worker calls to a per-model provider instance (`loop.RoleRouter`, built by the manager when an override resolves). Precedence: the **pack value wins** when set; the `ARTEX_WORKER_MODEL` environment variable applies next (deployments can reroute packs that declare no model without editing them); the host default model last. Usage rows attribute each call to the model that actually served it (worker rows name the worker model); when a provider genuinely reports no input count, the row carries `input_tokens_reported: false` — input UNKNOWN, not free.
+
+**`tuning.budgetTokens`** caps a run's cumulative spend: summed over usage rows' reported output + reported input (cache-read is a subset of input on every provider format and is not added again; calls with unreported input contribute output only). `0` = unlimited. On exhaustion the run degrades gracefully instead of dying mid-write:
+
+1. workers stop claiming new intents (a running intent finishes and settles naturally);
+2. the planner gets exactly one **prove-or-wrap-up** round — its wake message carries a `BUDGET EXHAUSTED — no new intents` line and the stall hard floor (STALLED → must dispatch) is suspended for that round. This line is prompt-level enforcement: `add_intent` is a graph tool the engine does not selectively block, so a disobedient planner can still waste one round, never more;
+3. once nothing is running, the task settles with terminal reason **`budget_exhausted`** (status `stopped`) and a journal row stating spent vs limit. Proving is still allowed — spending on verification is the point, so an already-provable goal settles `goal_met` even under an exhausted budget.
 
 ## Prompt templates
 

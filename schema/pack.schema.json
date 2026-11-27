@@ -152,6 +152,7 @@
         "maxTurns": { "type": "integer", "minimum": 1 },
         "runSeconds": { "type": "integer", "minimum": 30 },
         "llmProfile": { "type": "string" },
+        "model": { "type": "string", "$comment": "model id this role's LLM calls are routed to. Honored for the worker role today; precedence: pack value > ARTEX_WORKER_MODEL env > host default model. Empty = no override." },
         "wrapup": { "type": "string", "$comment": "settlement prompt path" }
       }
     },
@@ -253,6 +254,12 @@
           "enum": ["fixed", "adaptive"],
           "default": "fixed",
           "$comment": "adaptive: heartbeat ticks are skipped while at least one worker holds a claimed intent; done events/hints always wake and the heartbeat remains the stall safety net. Empty/unset = fixed."
+        },
+        "budgetTokens": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "$comment": "cap on the run's cumulative reported output+input tokens (cache-read is a subset of input and is not added again; calls with unreported input contribute output only). 0 = unlimited. On exhaustion: no new intent claims, planner told to prove-or-wrap-up, task settles budget_exhausted."
         },
         "overviewCaps": {
           "type": "object",

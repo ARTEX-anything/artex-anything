@@ -93,9 +93,27 @@ type Options struct {
 	// WorkDir is the default agents' working directory for tasks that do
 	// not carry their own (StartTask override).
 	WorkDir string
+	// ResumeOnBoot controls boot auto-resume of interrupted campaigns
+	// (survivability): tasks persisted as `running` by a previous process
+	// are re-launched instead of swept. Default (nil): ON — an interrupted
+	// campaign resumes on boot; its orphaned `running` intents are CASed
+	// back to `open` (re-claimable; the per-intent transcripts resume the
+	// conversations where the old process died) and a fresh engine run is
+	// launched over the task. Set false to keep the inspect-first behavior:
+	// orphaned tasks are swept to `stopped` with a journalled sweep row and
+	// only resume when explicitly asked (resumeTask). A task whose graph
+	// carries neither an open goal nor any active intent is never
+	// auto-resumed (nothing to continue); it sweeps to stopped as before.
+	ResumeOnBoot *bool
 	// NewProvider builds the shared LLM backend; nil → engine.ProviderFromEnv
 	// (built lazily on first use, once). Injectable for tests.
 	NewProvider func() (llm.Provider, error)
+	// ProviderForModel builds a provider for a NON-host model — the role
+	// router's factory for the worker model override (pack roles[].model,
+	// else ARTEX_WORKER_MODEL; precedence documented on loop.WorkerModel).
+	// nil → engine.ProviderFromEnv(model). Injectable for tests (scripted
+	// per-model providers).
+	ProviderForModel func(model string) (llm.Provider, error)
 	// Workers reads the runtime worker-pool setting fresh per engine launch
 	// (StartTask AND resumeTask) — the server wires it to the app-db
 	// settings getter. Values >0 override the pack's tuning.workers; 0 =
@@ -103,6 +121,13 @@ type Options struct {
 	// StartTask override, which is stale after a server restart (a resumed
 	// run would silently shrink the pool — observed live).
 	Workers func() int
+	// MaxRounds overrides the engine's planner round budget (loop default
+	// 25) for every launch. 0 = engine default. Long-horizon campaigns (the
+	// multi-day, many-intent kind boot recovery exists for) exhaust 25
+	// rounds quickly — each standing-by wake counts — so hosts running
+	// survivable campaigns should raise this; a budget-exhausted settle
+	// mid-campaign is exactly the "death" boot recovery then has to undo.
+	MaxRounds int
 	// OpenStore opens (and generates the schema of) one pack's database;
 	// nil → store.Open at DBPath(pack). Injectable for tests.
 	OpenStore func(packName string) (store.GraphStore, error)
@@ -215,8 +240,12 @@ type settledResult struct {
 
 // New builds a manager and reconciles boot state: tasks persisted as
 // `running` with no live goroutine (i.e. every task — nothing is live at
-// boot) are swept to `stopped` with a journalled sweep row, so a crashed
-// process never leaves phantom in-flight work.
+// boot) are orphans of the previous process. By default (ResumeOnBoot on)
+// the orphan's campaign is RESUMED: mid-flight intents are CASed back to
+// `open` and a fresh engine run is launched over the task (bootRecover);
+// with ResumeOnBoot explicitly false the orphan is swept to `stopped` with
+// a journalled sweep row, so a crashed process never leaves phantom
+// in-flight work and nothing restarts unbidden.
 func New(opts Options) (*Manager, error) {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = DefaultConcurrency
@@ -405,9 +434,25 @@ func (m *Manager) Provider() (llm.Provider, error) {
 	return m.provider, m.providerErr
 }
 
-// reconcile sweeps boot orphans and rebuilds the task→pack index. Packs are
+// resumeOnBoot reports the resolved ResumeOnBoot option: ON unless the
+// deployment explicitly opted out (the default is the survivability claim —
+// an interrupted campaign resumes on boot).
+func (m *Manager) resumeOnBoot() bool {
+	return m.opts.ResumeOnBoot == nil || *m.opts.ResumeOnBoot
+}
+
+// reconcile reconciles boot state and rebuilds the task→pack index. Packs are
 // registered under their canonical manifest name (plus their directory name
 // as a resolution alias); stores and task rows key off the canonical name.
+//
+// Tasks persisted as `running` with no live goroutine (i.e. every such task —
+// nothing is live at boot) are orphans of a previous process. With
+// ResumeOnBoot ON (the default) the orphan's mid-flight intents are CASed
+// back to `open` (re-claimable; transcript resume picks up where they died)
+// and the campaign is re-launched — see bootRecover. With it OFF the orphan
+// is swept to `stopped` with a journalled sweep row, so a crashed process
+// never leaves phantom in-flight work; the campaign then resumes only when
+// explicitly asked.
 func (m *Manager) reconcile() {
 	ctx := context.Background()
 	for _, dir := range m.listPackDirs() {
@@ -446,22 +491,128 @@ func (m *Manager) reconcile() {
 				continue
 			}
 			// Nothing is live at boot: any `running` row is an orphan.
-			if err := st.SetTaskStatus(ctx, t.ID, "stopped"); err != nil {
-				m.logf("reconcile: task %d → stopped: %v", t.ID, err)
+			if !m.resumeOnBoot() {
+				m.sweepOrphan(ctx, st, t.ID, "task marked stopped at boot: no live run survived the previous process")
 				continue
 			}
-			summary := "task marked stopped at boot: no live run survived the previous process"
-			if id, err := st.AppendActivity(ctx, t.ID, 0, "engine", "sweep", "", summary, ""); err != nil {
-				m.logf("reconcile: sweep row for task %d: %v", t.ID, err)
-			} else {
-				m.emit(loop.Event{
-					ID: id, TaskID: t.ID, TS: time.Now(),
-					Kind: loop.EventSweep, Worker: "engine", Summary: summary,
-				})
-			}
-			m.logf("reconcile: orphaned running task %d (pack %s) swept to stopped", t.ID, name)
+			m.bootRecover(ctx, st, p, dir, name, t.ID)
 		}
 	}
+}
+
+// sweepOrphan marks one orphaned `running` task stopped with a journalled
+// sweep row (the inspect-first boot semantics; also the fallback when a boot
+// recovery cannot launch).
+func (m *Manager) sweepOrphan(ctx context.Context, st store.GraphStore, taskID int64, summary string) {
+	if err := st.SetTaskStatus(ctx, taskID, "stopped"); err != nil {
+		m.logf("reconcile: task %d → stopped: %v", taskID, err)
+		return
+	}
+	if id, err := st.AppendActivity(ctx, taskID, 0, "engine", "sweep", "", summary, ""); err != nil {
+		m.logf("reconcile: sweep row for task %d: %v", taskID, err)
+	} else {
+		m.emit(loop.Event{
+			ID: id, TaskID: taskID, TS: time.Now(),
+			Kind: loop.EventSweep, Worker: "engine", Summary: summary,
+		})
+	}
+	m.logf("reconcile: orphaned running task %d swept to stopped", taskID)
+}
+
+// bootRecover resumes one interrupted campaign at boot: intents stuck
+// `running` with no owner process are CASed back to `open` (each with a
+// journal row), and — when the graph still carries work (an open goal or any
+// active intent) — a fresh engine run is launched over the task. A task with
+// nothing left to continue sweeps to stopped instead (auto-resume resumes
+// campaigns, it does not spin on finished graphs).
+func (m *Manager) bootRecover(ctx context.Context, st store.GraphStore, p *pack.Pack, packDir, packName string, taskID int64) {
+	// Re-claim the intents the dead process left mid-flight: running→open.
+	// CAS (not a blind write) so a concurrent lander — impossible at boot,
+	// but cheap to be correct about — wins over us. The transcript resume is
+	// what makes this lossless: the re-claiming worker continues the intent's
+	// conversation where the old process died.
+	intents, err := st.ListByKind(ctx, taskID, "intent", 1000)
+	if err != nil {
+		m.logf("boot recovery: task %d: listing intents: %v", taskID, err)
+		return
+	}
+	inFlight := 0
+	for _, in := range intents {
+		if in.State != "running" {
+			continue
+		}
+		ok, err := st.CompareAndSetIntentState(ctx, taskID, in.ID, "running", "open")
+		if err != nil {
+			m.logf("boot recovery: intent #%d running→open: %v", in.ID, err)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		inFlight++
+		summary := fmt.Sprintf("intent #%d running→open at boot recovery: re-claimed after process restart", in.ID)
+		if id, err := st.AppendActivity(ctx, taskID, in.ID, "engine", "sweep", "", summary, ""); err != nil {
+			m.logf("boot recovery: sweep row for intent #%d: %v", in.ID, err)
+		} else {
+			m.emit(loop.Event{
+				ID: id, TaskID: taskID, TS: time.Now(),
+				Kind: loop.EventSweep, Worker: "engine", NodeID: in.ID, Summary: summary,
+			})
+		}
+	}
+	// Resume worthiness: the claim is "an interrupted campaign resumes" — a
+	// graph with neither an open goal nor active intent has no campaign left.
+	openGoal, err := st.HasOpenGoal(ctx, taskID)
+	if err != nil {
+		m.logf("boot recovery: task %d: HasOpenGoal: %v", taskID, err)
+		return
+	}
+	active, err := st.HasActiveIntent(ctx, taskID)
+	if err != nil {
+		m.logf("boot recovery: task %d: HasActiveIntent: %v", taskID, err)
+		return
+	}
+	if !openGoal && !active {
+		m.logf("boot recovery: task %d has no open goal and no active intent; sweeping to stopped", taskID)
+		m.sweepOrphan(ctx, st, taskID, "task marked stopped at boot recovery: nothing left to resume (no open goal, no active intent)")
+		return
+	}
+	summary := fmt.Sprintf("campaign resumed after restart (boot recovery): %d intents were in flight", inFlight)
+	if id, err := st.AppendActivity(ctx, taskID, 0, "engine", "result", "", summary, ""); err != nil {
+		m.logf("boot recovery: journal row for task %d: %v", taskID, err)
+	} else {
+		m.emit(loop.Event{
+			ID: id, TaskID: taskID, TS: time.Now(),
+			Kind: loop.EventResult, Worker: "engine", Summary: summary,
+		})
+	}
+	if err := m.launchBootRun(ctx, p, packDir, packName, st, taskID); err != nil {
+		m.logf("boot recovery: task %d relaunch failed: %v", taskID, err)
+		// No phantom `running` rows: a task whose relaunch failed (capacity,
+		// shut down, bad provider) lands in the inspect-first state with the
+		// failure journalled — resumable by hand or at the next boot.
+		m.sweepOrphan(ctx, st, taskID, fmt.Sprintf("task marked stopped at boot recovery: relaunch failed: %v", err))
+	}
+}
+
+// launchBootRun launches one engine run over a boot-recovered task (the
+// resumeTask launch path minus the settled-status guard — the task's
+// persisted `running` row IS the interrupted-campaign marker this launch
+// consumes).
+func (m *Manager) launchBootRun(ctx context.Context, p *pack.Pack, packDir, packName string, st store.GraphStore, taskID int64) error {
+	prov, err := m.Provider()
+	if err != nil {
+		return fmt.Errorf("manager: building LLM provider: %w", err)
+	}
+	g, err := guard.New(p.Guard)
+	if err != nil {
+		return fmt.Errorf("manager: compiling guard for pack %s: %w", packName, err)
+	}
+	return m.launchRun(engineLaunch{
+		pack: p, packDir: packDir, packName: packName, store: st, guard: g, provider: prov,
+		taskID: taskID, workDir: m.opts.WorkDir, workers: m.runtimeWorkers,
+		startedBy: "boot recovery: interrupted campaign resumed",
+	})
 }
 
 // StartTask creates a task (store.CreateTask), builds the engine Config per
@@ -561,6 +712,22 @@ type engineLaunch struct {
 // (re-checked: never two live runs for one task), and the settle goroutine
 // (canceled-status correction, settle journal row, result retention).
 func (m *Manager) launchRun(l engineLaunch) error {
+	// Role routing (worker model override): when the pack (roles[].model) or
+	// the environment (ARTEX_WORKER_MODEL) names a worker model that differs
+	// from the host model, wrap the shared provider in loop.RoleRouter —
+	// worker-role calls dispatch to the worker model's provider, everything
+	// else stays on the base. loop.Run mirrors the same resolution for usage
+	// attribution (rows name the model that actually served the call).
+	prov := l.provider
+	if wm := loop.WorkerModel(l.pack); wm != "" && wm != m.opts.Model {
+		factory := m.opts.ProviderForModel
+		if factory == nil {
+			factory = engine.ProviderFromEnv
+		}
+		prov = loop.NewRoleRouter(prov, wm, factory)
+		m.logf("role routing: worker model %s (pack/env override)", wm)
+	}
+
 	// Worker pool: the live settings read wins (fresh per launch, survives
 	// server restarts), then the explicit per-call override, then the pack's
 	// tuning (the loop falls back to its own default when zero).
@@ -602,7 +769,7 @@ func (m *Manager) launchRun(l engineLaunch) error {
 		PackDir:  l.packDir,
 		Store:    l.store,
 		TaskID:   l.taskID,
-		Provider: l.provider,
+		Provider: prov,
 		WorkDir:  l.workDir,
 		Model:    m.opts.Model,
 		// Pack engine constants (heartbeat, planner wake policy, worker
@@ -611,6 +778,9 @@ func (m *Manager) launchRun(l engineLaunch) error {
 		Tuning: tuning,
 		// SettleGrace 0 = the engine default; servers may shorten it later.
 		SettleGrace: 0,
+		// Planner round budget: the host's override when set (long-horizon
+		// campaigns; 0 = the loop's own default of 25).
+		MaxRounds: m.opts.MaxRounds,
 		// Free-text goals seed the origin goal so the run can settle as
 		// goal_met instead of a goalless stop that verifies nothing. On a
 		// resumed task the graph already carries goals, so the seed is a

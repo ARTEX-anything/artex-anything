@@ -133,6 +133,15 @@ type ActivityRow struct {
 	CreatedAt time.Time
 }
 
+// TokenSplit is one bucket's input/output/cache-read breakdown (usage-ledger
+// detail counts; input INCLUDES cache-read on every provider format, so
+// input >= cache-read by construction).
+type TokenSplit struct {
+	Input     int64
+	Output    int64
+	CacheRead int64
+}
+
 // UsageTotals aggregates the token ledger of one task.
 type UsageTotals struct {
 	InputTokens     int64
@@ -140,6 +149,14 @@ type UsageTotals struct {
 	CacheReadTokens int64
 	ByWorker        map[string]int64 // worker → total input+output tokens
 	ByModel         map[string]int64 // model  → total input+output tokens
+	// ByWorkerSplit carries the per-role input/output/cache-read splits (the
+	// role-level cost attribution: workers are the bulk of campaign spend).
+	ByWorkerSplit map[string]TokenSplit
+	// InputUnreported counts usage rows whose provider reported no input
+	// count (input_tokens_reported:false in the row detail). Their
+	// input_tokens:0 means UNKNOWN, not free — cost estimates built from
+	// these totals understate spend by that many calls' worth of input.
+	InputUnreported int64
 }
 
 // Approval is one persisted ask-rule decision. Status is pending, approved

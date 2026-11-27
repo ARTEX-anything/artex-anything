@@ -60,6 +60,15 @@ type Deps struct {
 	// SideQuestionCap overrides the process-wide running side-question cap
 	// (0 → sideq.DefaultMaxConcurrent).
 	SideQuestionCap int
+	// MaxRounds overrides the engine's planner round budget for campaigns
+	// launched by this server (0 → manager default). The engine default
+	// (25) is sized for short tasks; standing campaigns need a larger
+	// budget — deployments tune via ARTEX_MAX_ROUNDS.
+	MaxRounds int
+	// ResumeOnBoot controls boot auto-resume of interrupted campaigns;
+	// nil → manager default (ON). Serve wires it from ARTEX_RESUME_ON_BOOT
+	// so deployments can opt into inspect-first recovery.
+	ResumeOnBoot *bool
 	// Manager injects a pre-built manager (tests); nil → built from Deps.
 	Manager *manager.Manager
 	// UIHandler overrides the static UI handler (tests inject a fake SPA);
@@ -142,7 +151,9 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 				// after a server restart.
 				return appdb.Workers()
 			},
-			Logf: logf,
+			MaxRounds:    deps.MaxRounds,
+			ResumeOnBoot: deps.ResumeOnBoot,
+			Logf:         logf,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("server: building manager: %w", err)

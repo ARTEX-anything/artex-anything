@@ -222,6 +222,22 @@ func conformanceRows() []confRow {
 			},
 			want: "tuning.overviewCaps.openIntents: -1 must be positive",
 		},
+		{
+			name:       "tuning budgetTokens minimum 0",
+			schemaPath: "definitions/tuning/properties/budgetTokens/minimum",
+			minimum:    intPtr(0),
+			mutate:     func(p *Pack) { p.Tuning.BudgetTokens = -1 },
+			want:       "tuning.budgetTokens: -1 must be >= 0 (0 = unlimited)",
+		},
+		{
+			// roles[].model: the schema declares the field (string); the
+			// semantic pass rejects a whitespace-only declaration (a silent
+			// no-op routing override).
+			name:       "role model declared + non-empty",
+			schemaPath: "definitions/role/properties/model",
+			mutate:     func(p *Pack) { p.Roles[1].Model = "  " },
+			want:       `roles[1].model: model must be a non-empty string`,
+		},
 
 		// --- enrichment ----------------------------------------------------------
 		{

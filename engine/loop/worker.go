@@ -55,6 +55,63 @@ func WorkerSessionID(explorationID, intentID int64) string {
 	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
 }
 
+// Provider-failure retry (ARTEX server/engine.go:1030-1046 parity, where a
+// model_error was retried twice with backoff before the run settled it).
+// The live failure mode this exists for: concurrent worker sessions dying on
+// provider errors — some before ANY model response — with zero retry, so
+// every death wasted a session and forced the planner to re-dispatch.
+//
+// maxIntentAttempts caps TOTAL attempts per claim (the first run plus up to
+// two transient-failure retries). retryBackoffs is the exponential backoff
+// before retry N (1s, then 3s — constants, not config: the schedule must be
+// stable enough to reason about in the ledger and tests, and provider bursts
+// outlast any in-process tuning anyway).
+const (
+	maxIntentAttempts = 3
+)
+
+var retryBackoffs = [maxIntentAttempts - 1]time.Duration{1 * time.Second, 3 * time.Second}
+
+// classifyTerminal is the terminal-outcome classifier behind the retry: a
+// small transient/terminal predicate over the session outcome.
+//
+// Transient — the provider failed, not the work; the intent's transcript
+// resumes on retry, so progress carries over:
+//   - model_error (provider/API failure surfaced by the harness);
+//   - no terminal at all (the provider transport died mid-session; runSession
+//     surfaces the error as rerr with term == nil);
+//   - completed with NO output: empty text and zero tool_use this attempt
+//     (the other live-observed death mode — "completed" with nothing done
+//     would otherwise read as a legitimate done and strand the intent).
+//
+// Terminal — never retried:
+//   - completed with text or tool_use: work happened; retrying would redo it;
+//   - max_turns / timeout: Settlement already wrapped the session up (facts
+//     were checkpointed), so a retry would re-do recorded work;
+//   - prompt_too_long: the input itself is the problem; a retry repeats it;
+//   - aborted_* (and every other reason): a control/shutdown cancellation is
+//     classified before this predicate ever runs; anything left here is an
+//     upstream abort — retrying would fight the canceller.
+func classifyTerminal(term *harness.Terminal, rerr error, didWork bool) (transient bool, why string) {
+	if term == nil {
+		if rerr != nil {
+			return true, "transport error: " + firstLine(rerr.Error())
+		}
+		return true, "session ended without a terminal"
+	}
+	switch term.Reason {
+	case harness.ReasonModelError:
+		return true, "model_error"
+	case harness.ReasonCompleted:
+		if strings.TrimSpace(term.Text) == "" && !didWork {
+			return true, "completed with empty text and no tool_use"
+		}
+		return false, "completed"
+	default:
+		return false, string(term.Reason)
+	}
+}
+
 // workerChatMarkerPrefix opens the marker embedded in a human chat message's
 // user turn (Ported from ARTEX agent/worker.go:98-112; renamed: our engine
 // namespace is not ARTEX's). hasWorkerChatMessage dedups a RETRIED delivery:
@@ -117,7 +174,19 @@ func (s *state) workerLoop(ctx context.Context, name string) {
 
 // claimAndRun claims one intent from the frontier (CAS; first success wins)
 // and fully settles it. Returns false when nothing was claimable.
+//
+// Budget gate: once the run's token budget (tuning.budgetTokens) is
+// exhausted, NEW claims are barred — the graceful-degradation contract.
+// Running intents finish and settle naturally (a claim already held is
+// never revoked); the worker pool goes idle until the run settles
+// budget_exhausted (wake()). This is the enforcement point the mission
+// chose over shrinking sessionOptions.MaxTurns: cutting MaxTurns would
+// trip norma's Settlement mid-intent on every running worker at once and
+// misattribute the exhaustion to a turn budget.
 func (s *state) claimAndRun(ctx context.Context, name string) bool {
+	if s.budgetExceeded() {
+		return false
+	}
 	intents, err := s.store.Frontier(ctx, s.cfg.TaskID, s.tuning.frontierTopN)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -247,42 +316,78 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		opts.SessionID = WorkerSessionID(s.cfg.TaskID, intent.ID)
 	}
 
-	sess := agentcore.NewSession(opts)
-	defer sess.Close()
+	// Attempt loop (provider-failure retry). Control causes classify BEFORE
+	// any retry decision: a killed/paused/task-cancelled attempt never
+	// retries. Each attempt is a fresh session object over the SAME session
+	// id — the per-intent transcript resume picks up the prior records, so a
+	// retry continues the conversation instead of restarting the work.
+	var (
+		term    *harness.Terminal
+		rerr    error
+		retries int
+	)
+	paused, killed, abandoned := false, false, false
+	tracer := (&toolTracer{s: s, ctx: ctx, worker: name, nodeID: intent.ID}).event
+	for attempt := 1; ; {
+		var didWork bool
+		term, rerr, didWork = s.promptIntentSession(workCtx, opts, chatRequestID, chatMessage, tracer)
 
-	// Launch input. With a transcript, resume any prior conversation for
-	// this intent FIRST — a paused/retried intent continues instead of
-	// restarting (Ported from ARTEX agent/worker.go:495-525 resume flow).
-	input := workerLaunchInstruction
-	if s.cfg.Transcripts != nil {
-		_ = sess.Resume(opts.SessionID)
-		alreadyRecorded := chatRequestID != "" && hasWorkerChatMessage(sess.Messages(), chatRequestID)
-		switch {
-		case chatMessage == "" && len(sess.Messages()) > 0:
-			input = workerResumeInstruction
-		case chatMessage != "" && alreadyRecorded:
-			input = workerChatRepeatInstruction
-		case chatMessage != "" && len(sess.Messages()) > 0:
-			input = workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
-				"\n\nExecute this human input now; afterwards decide from context whether the original intent still needs continuing."
-		case chatMessage != "":
-			input = workerLaunchInstruction + "\n\n" + workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
-				"\n\nExecute this human input first."
+		// Read the work cause BEFORE detaching — detachWork cancels with the
+		// work-finished release cause, which must never be classified.
+		workCause := context.Cause(workCtx)
+		if ctx.Err() == nil && errors.Is(workCause, AbortPausedByUser) {
+			paused = true
+			break
 		}
+		if workCtx.Err() != nil && ctx.Err() == nil {
+			killed = true
+			break
+		}
+		// Task-level cancellation (goal met / shutdown / parent cancel) with
+		// nothing to show: left to complete()'s sweep, which re-classifies
+		// stragglers running→stopped.
+		if ctx.Err() != nil && term == nil {
+			abandoned = true
+			break
+		}
+
+		transient, why := classifyTerminal(term, rerr, didWork)
+		if transient && attempt < maxIntentAttempts {
+			backoff := retryBackoffs[attempt-1]
+			s.logf("%s: intent #%d attempt %d/%d ended in a transient provider failure (%s); retrying in %s",
+				name, intent.ID, attempt, maxIntentAttempts, why, backoff)
+			// Journal the retry so the ledger shows the provider storm (a
+			// warning row per retry, attributed to the worker and the intent).
+			summary := fmt.Sprintf("intent #%d attempt %d/%d after transient provider failure (%s); retrying in %s",
+				intent.ID, attempt, maxIntentAttempts, why, backoff)
+			if id, err := s.store.AppendActivity(context.WithoutCancel(ctx), s.cfg.TaskID, intent.ID, name, EventWarning, "", summary, ""); err != nil {
+				s.logf("%s: retry activity for intent #%d: %v", name, intent.ID, err)
+			} else {
+				s.emit(Event{
+					ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+					Kind: EventWarning, Worker: name, NodeID: intent.ID, Summary: summary, IsError: true,
+				})
+			}
+			if !sleepCtx(workCtx, backoff) {
+				// Cancelled during the backoff: reclassify ONCE against the
+				// same outcome — the control cause now fires.
+				workCause = context.Cause(workCtx)
+				if ctx.Err() == nil && errors.Is(workCause, AbortPausedByUser) {
+					paused = true
+				} else if workCtx.Err() != nil && ctx.Err() == nil {
+					killed = true
+				} else if term == nil {
+					abandoned = true
+				}
+				break
+			}
+			attempt++
+			retries++
+			continue
+		}
+		break
 	}
 
-	// Wall-clock time rides the first user turn (moved out of the default
-	// worker system prompt so it stays byte-identical across claims — prompt
-	// caching; pack prompts rendering {{.Now}} are unaffected).
-	input += fmt.Sprintf("\nCurrent time: %s", time.Now().Format("2006-01-02 15:04:05"))
-
-	// Journal the session's tool traffic against the owning intent.
-	term, rerr := runSession(workCtx, sess, input, (&toolTracer{s: s, ctx: ctx, worker: name, nodeID: intent.ID}).event)
-
-	// Read the work cause BEFORE detaching — detachWork cancels with the
-	// work-finished release cause, which must never be classified.
-	workCause := context.Cause(workCtx)
-	killed := workCtx.Err() != nil && ctx.Err() == nil
 	_, complete := s.detachWork(intent.ID)
 	var controlErr error
 	defer func() { complete(controlErr) }()
@@ -291,7 +396,7 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 	// work-level cancel classifies: a cancelled RUN context keeps today's
 	// grace-land/sweep semantics exactly (complete() owns those intents —
 	// sweep running→stopped, paused→stopped).
-	if ctx.Err() == nil && errors.Is(workCause, AbortPausedByUser) {
+	if paused {
 		// Recoverable pause: commit `paused` (done signalling via controlErr
 		// unblocks the waiting PauseIntent caller only after the state is
 		// durable). NO DoneEvent: a paused intent must not wake the planner,
@@ -316,14 +421,7 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		s.settleIntent(ctx, intent, name, "stopped", AbortKilledByPlanner.Text)
 		return
 	}
-
-	// Task-level cancellation (goal met / shutdown / parent cancel): if the
-	// session already reached a terminal result, land it — the settle grace
-	// in complete() exists precisely so genuinely-finishable work is not
-	// lost (settleIntent writes through a non-cancelled context). Only an
-	// intent cancelled mid-flight with nothing to show is left to complete()'s
-	// sweep, which re-classifies stragglers running→stopped.
-	if ctx.Err() != nil && term == nil {
+	if abandoned {
 		s.logf("%s: intent #%d abandoned mid-flight (task settling): %v", name, intent.ID, context.Cause(workCtx))
 		return
 	}
@@ -347,7 +445,70 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 	} else if rerr != nil {
 		text = rerr.Error()
 	}
+	if strings.TrimSpace(text) == "" && rerr != nil {
+		// An error-class terminal (model_error, prompt_too_long, …) carries
+		// no final text — surface the provider failure itself, or the settle
+		// row would say "blocked" with nothing to block it.
+		text = rerr.Error()
+	}
+	if retries > 0 {
+		// The intent's usage story carries the storm: the settle conclusion
+		// (and the DoneEvent the planner reads) names the survived retries.
+		text += fmt.Sprintf(" [survived %d transient provider failure(s) via retry]", retries)
+	}
 	s.settleIntent(ctx, intent, name, state, text)
+}
+
+// promptIntentSession runs ONE attempt of an intent's session: a fresh
+// agentcore session over the shared options, the per-intent transcript
+// resume, the launch/resume input selection, and a single prompt. Returns
+// the session terminal, the surfaced error, and whether the attempt executed
+// any tool_use (the empty-completed retry classifier's progress signal —
+// scoped to THIS attempt's transcript additions, so a retry is judged on its
+// own output, not the resumed history).
+func (s *state) promptIntentSession(ctx context.Context, opts agentcore.Options, chatRequestID, chatMessage string, onTool func(harness.Event)) (*harness.Terminal, error, bool) {
+	sess := agentcore.NewSession(opts)
+	defer sess.Close()
+
+	// Launch input. With a transcript, resume any prior conversation for
+	// this intent FIRST — a paused/retried intent continues instead of
+	// restarting (Ported from ARTEX agent/worker.go:495-525 resume flow;
+	// norma tolerates resume-after-error: cleanResumed drops a dangling
+	// trailing tool_use a mid-stream death may have left).
+	base := 0
+	input := workerLaunchInstruction
+	if s.cfg.Transcripts != nil {
+		_ = sess.Resume(opts.SessionID)
+		base = len(sess.Messages())
+		alreadyRecorded := chatRequestID != "" && hasWorkerChatMessage(sess.Messages(), chatRequestID)
+		switch {
+		case chatMessage == "" && len(sess.Messages()) > 0:
+			input = workerResumeInstruction
+		case chatMessage != "" && alreadyRecorded:
+			input = workerChatRepeatInstruction
+		case chatMessage != "" && len(sess.Messages()) > 0:
+			input = workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
+				"\n\nExecute this human input now; afterwards decide from context whether the original intent still needs continuing."
+		case chatMessage != "":
+			input = workerLaunchInstruction + "\n\n" + workerChatMarker(chatRequestID) + "\n[New instruction from human chat]\n" + chatMessage +
+				"\n\nExecute this human input first."
+		}
+	}
+
+	// Wall-clock time rides the first user turn (moved out of the default
+	// worker system prompt so it stays byte-identical across claims — prompt
+	// caching; pack prompts rendering {{.Now}} are unaffected).
+	input += fmt.Sprintf("\nCurrent time: %s", time.Now().Format("2006-01-02 15:04:05"))
+
+	term, rerr := runSession(ctx, sess, input, onTool)
+	didWork := false
+	for _, m := range sess.Messages()[base:] {
+		if m.Role == llm.RoleAssistant && len(m.ToolUses()) > 0 {
+			didWork = true
+			break
+		}
+	}
+	return term, rerr, didWork
 }
 
 // runDetachedIntent runs one PAUSED intent OUTSIDE the worker pool in its

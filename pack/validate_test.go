@@ -326,3 +326,38 @@ func TestValidateTuningMinimums(t *testing.T) {
 		"tuning.overviewCaps.digests: -4 must be positive",
 	)
 }
+
+// TestValidateWorkerModelAndBudget covers the cost-governance fields:
+// roles[].model (worker model routing) and tuning.budgetTokens (run token
+// budget).
+func TestValidateWorkerModelAndBudget(t *testing.T) {
+	// A declared worker model and a positive budget pass.
+	y := strings.ReplaceAll(validPackYAML,
+		"{key: worker, kind: worker, prompt: prompts/worker.md}",
+		"{key: worker, kind: worker, prompt: prompts/worker.md, model: cheap-model}") +
+		"tuning:\n  budgetTokens: 500000\n"
+	dir := writePack(t, y, true)
+	if err := ValidatePack(dir); err != nil {
+		t.Fatalf("worker model + positive budget should pass, got:\n%s", err)
+	}
+	p, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := p.RoleByKey("worker"); r.Model != "cheap-model" {
+		t.Errorf("worker role model = %q, want cheap-model", r.Model)
+	}
+	if p.Tuning.BudgetTokens != 500000 {
+		t.Errorf("budgetTokens = %d, want 500000", p.Tuning.BudgetTokens)
+	}
+
+	// A whitespace-only model is a silent no-op routing override — rejected.
+	bad := strings.ReplaceAll(validPackYAML,
+		"{key: worker, kind: worker, prompt: prompts/worker.md}",
+		"{key: worker, kind: worker, prompt: prompts/worker.md, model: \"  \"}")
+	expectProblems(t, writePack(t, bad, true), "roles[1].model: model must be a non-empty string")
+
+	// Negative budgets are rejected (0 = unlimited is legal).
+	neg := validPackYAML + "tuning:\n  budgetTokens: -5\n"
+	expectProblems(t, writePack(t, neg, true), "tuning.budgetTokens: -5 must be >= 0 (0 = unlimited)")
+}

@@ -4,6 +4,11 @@ Status: **implemented** — this document is the contract the frontend builds
 against. A route-list test (`internal/server/routes_contract_test.go`) pins
 every route below to a registered mux pattern; drift fails `go test`.
 
+This API is the HITL surface of a campaign orchestration engine: tasks, chat
+channels, supervision, approvals, and the per-task usage ledger. See
+[../positioning.md](../positioning.md) for why those endpoints are the
+product's core, and [../fit-guide.md](../fit-guide.md) for when to use them.
+
 Implementation: `internal/server` (handlers) over `internal/manager`
 (per-pack stores, per-task engine runs, event fan-out, chat). The engine's
 event surface is `engine/loop.Event` with `Event.ID == activity row id`.
@@ -155,7 +160,7 @@ empty) — on per-task totals and on the global sum alike.
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/api/tasks/:id/usage` | `{"input_tokens","output_tokens","cache_read_tokens","by_worker":{...},"by_model":{...}}` |
+| GET | `/api/tasks/:id/usage` | `{"input_tokens","output_tokens","cache_read_tokens","by_worker":{...},"by_model":{...},"by_worker_split":{"<worker>":{"input","output","cache_read"}},"input_unreported":<rows whose provider reported no input count — their input is UNKNOWN, not free>}` |
 | GET | `/api/usage` | `{"tasks":{"<taskID>":{…totals…}},"total":{…same shape…}}` (sum across every task in every pack store) |
 
 ## Approvals

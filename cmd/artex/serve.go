@@ -18,7 +18,10 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/Autumn-27/norma/llm"
 
@@ -42,6 +45,16 @@ func serveWithServer(cfg *config.Config) error {
 		BaseURL:     cfg.BaseURL,
 		Version:     Version,
 		WorkDir:     serveWorkDir(cfg),
+		MaxRounds:   campaignMaxRounds(),
+		ResumeOnBoot: func() *bool {
+			// Default ON (campaigns survive restarts); ARTEX_RESUME_ON_BOOT=0
+			// opts into inspect-first recovery — orphans sweep to stopped.
+			if v := strings.TrimSpace(os.Getenv("ARTEX_RESUME_ON_BOOT")); v != "" {
+				b := v != "0" && !strings.EqualFold(v, "false") && !strings.EqualFold(v, "off")
+				return &b
+			}
+			return nil
+		}(),
 		NewProvider: func() (llm.Provider, error) {
 			return newProvider(cfg, "")
 		},
@@ -80,4 +93,19 @@ func runServe(args []string) error {
 		return err
 	}
 	return serveFn(cfg)
+}
+
+// campaignMaxRounds resolves the planner round budget for server-launched
+// campaigns: ARTEX_MAX_ROUNDS when set, else 200. The engine default (25)
+// is sized for single-shot CLI tasks; standing campaigns legitimately burn
+// more wakes (each dispatch round counts), and the real spend bound is the
+// token budget, not this one — 200 keeps a runaway planner bounded without
+// killing multi-day work at wake #26.
+func campaignMaxRounds() int {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_MAX_ROUNDS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 200
 }

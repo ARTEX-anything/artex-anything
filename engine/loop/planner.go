@@ -301,7 +301,7 @@ func (s *state) runPlannerRound(ctx context.Context, events []engine.DoneEvent, 
 	// Tag the session context with the planner role (usage attribution) and
 	// journal the session's tool traffic.
 	ctx = WithRole(ctx, "planner")
-	term, err := runSession(ctx, sess, s.plannerWakeMessage(ctx, events, stalled, noGoals),
+	term, err := runSession(ctx, sess, s.plannerWakeMessage(ctx, events, stalled, noGoals, s.budgetExceeded()),
 		(&toolTracer{s: s, ctx: ctx, worker: "planner"}).event)
 	if err != nil {
 		return err
@@ -314,8 +314,15 @@ func (s *state) runPlannerRound(ctx context.Context, events []engine.DoneEvent, 
 
 // plannerWakeMessage builds the single user message of the round: drained
 // DoneEvents (event-carried state transfer), a prefetched graph_overview
-// snapshot, the round instructions, and the stall hard floor.
-func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEvent, stalled, noGoals bool) string {
+// snapshot, the round instructions, and the stall hard floor. When the
+// run's token budget is exhausted (budgetExhausted), the message carries
+// the BUDGET EXHAUSTED line: no new intents this round — prove or wrap up.
+// This line is prompt-level enforcement (the planner may disobey; add_intent
+// is a graph tool the engine does not selectively block) and it suspends
+// the stall hard floor by construction: stalled is computed false under an
+// exhausted budget in wake(), so the two directives can never contradict
+// each other in one wake message.
+func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEvent, stalled, noGoals, budgetExhausted bool) string {
 	var b bytes.Buffer
 	if s.taskGoal != "" {
 		fmt.Fprintf(&b, "任务目标：%s\n\n", s.taskGoal)
@@ -368,6 +375,10 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 `)
 	if stalled {
 		b.WriteString("\n⚠️ 探索已停摆/STALLED: you MUST emit at least one intent this round (add_intent).\n")
+	}
+	if budgetExhausted {
+		fmt.Fprintf(&b, "\n💰 BUDGET EXHAUSTED — no new intents. The run's token budget is spent (%d of %d tokens); workers will not claim any intent you dispatch. Do NOT call add_intent. Use this round ONLY to prove goals whose criteria are already satisfied by recorded facts (prove_goal) or to reply NOOP and wrap up.\n",
+			s.budgetSpent.Load(), s.cfg.Tuning.BudgetTokens)
 	}
 	// Wall-clock time lives in the per-round user message (moved out of the
 	// default system prompts so they stay byte-identical across wakes and

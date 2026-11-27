@@ -15,10 +15,10 @@ The port map below was written pre-implementation; where Phase 2 actually landed
 | Goal provers (builtin `command` + `test-parser` + `judge` — rubric-driven LLM verifier, Phase-4 prereq #1; `manual`/`scheduled`/`custom` remain stubs, registry) | `engine/provers/` |
 | Persistence contract (`GraphStore`, `ActivityHit`, driver registration) | `engine/store/store.go` (package `store`) |
 | SQLite store (modernc.org/sqlite, CGO-free; registers via `store.RegisterDriver` — callers blank-import `engine/store/sqlite` and call `store.Open`) | `engine/store/sqlite/` |
-| Golden-task runner | `cmd/golden` (`go run ./cmd/golden -goal "..."`) |
+| Golden-task runner | `artex run -goal "..."` (absorbed the legacy `cmd/golden`; see `cmd/artex/run.go`) |
 | Pack manifest types + Prover interface | `pack/` |
 
-Note on placement: the loop cannot live in package `engine` itself — the frozen `store`/`graphtools` packages import `engine`, so the loop there would be an import cycle — hence `engine/loop`. Port-map rows whose target (`engine/catalog`, `engine/digest`, `engine/trace`, `engine/entities`, `engine/guard`, `engine/enrich`) has no directory above are **not yet implemented** (Phase 3+); their ARTEX disposition mapping still stands as design intent.
+Note on placement: the loop cannot live in package `engine` itself — the frozen `store`/`graphtools` packages import `engine`, so the loop there would be an import cycle — hence `engine/loop`. Port-map rows whose target (`engine/catalog`, `engine/digest`, `engine/trace`, `engine/entities`, `engine/enrich`) has no directory above are **not yet implemented** (Phase 3+); their ARTEX disposition mapping still stands as design intent. `engine/guard` has since landed (the guard/approval gate; see [docs/positioning.md](../positioning.md) for which claims are code-backed vs planned).
 
 ## Module map
 
@@ -83,3 +83,5 @@ Unchanged from ARTEX: one process, embedded UI, per-task engine instance (1 plan
 - **Phase 2 (done)**: engine skeleton — load pack → build schema → run one golden task end-to-end on a tiny real repo with `provers: [build, tests]`, `autoProve: true`. **Verified outcome**: the golden task reaches a terminal `goal_met` state (goal → intents → facts → auto-proved completion) with zero pentest vocabulary anywhere; the repo's test suites total ~70 green tests (`scripts/verify.sh` / CI). See "Implemented layout (Phase 2)" above for where the code lives.
 - **Phase 3**: static setup wizard (questionnaire → draft pack → packfest validation → human review). The `wizard.Answers` schema (`wizard/answers.go`, `survey/v1alpha1`) is the frozen contract Phase 4's agentic interview targets; demo answers live in `examples/surveys/`, the user guide in `docs/guides/wizard.md`. Engine-side, Phase 3 also fixed the settlement wrinkle: a task settling (e.g. `goal_met`) now cancels workers, waits a bounded grace, and sweeps intents still `running` → `stopped` before marking done (`engine/loop`, `complete`/`sweepRunningIntents`) — no settled task ever shows intents stuck in flight.
 - **Phase 4**: agentic onboarding — interview → generate pack → **golden-task smoke test against the pack's own provers** → present diff-from-exemplar. Grounded by the Phase-2 dev pack as few-shot exemplar.
+
+All four phases plus the server/UI/CLI consolidation have shipped (see [CHANGELOG.md](../../CHANGELOG.md) and [docs/positioning.md](../positioning.md) for the current capability inventory and its code-level evidence).
