@@ -2,15 +2,37 @@
 // frontier via CAS (first success wins), executes one intent per fresh
 // agentcore session (single mandate), settles the intent's terminal state,
 // and emits a DoneEvent that wakes the planner.
+//
+// Supervision: each run registers a work execution under the intent id
+// (control.go) and classifies the work context's cancellation cause BEFORE
+// the terminal mapping — killed-by-planner → stopped (+DoneEvent),
+// paused-by-user → the recoverable `paused` state (no DoneEvent). Task-level
+// cancellation keeps the original grace-land/sweep semantics.
+// Ported from ARTEX agent/worker.go + server/engine.go:1060-1160 settle
+// branches (AGPL-3.0); adapted: settles through our store CAS.
+//
+// Transcripts: the session id is deterministic per intent, a resumed intent
+// continues its prior conversation, and the intent rides in the SYSTEM
+// prompt (it is the run's invariant — never compacted away), leaving the
+// first user turn a short execution instruction.
+// Ported from ARTEX agent/worker.go:90-112, 495-525 (AGPL-3.0); adapted: packed
+// behind Config.Transcripts so a transcript-less run behaves exactly as
+// before.
 package loop
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/artex-anything/artex-anything/engine"
@@ -24,6 +46,57 @@ const claimPollInterval = time.Second
 // maxActivityDetail bounds the activity-log detail blob (the planner
 // consumes DoneEvents, not raw traces).
 const maxActivityDetail = 8000
+
+// WorkerSessionID returns the stable transcript key used by a worker intent.
+// Worker slots are reusable, so the intent id (rather than worker-N) is the
+// session identity. Pack scoping lives in the transcript store's directory,
+// not the id. (Ported verbatim from ARTEX agent/worker.go:90-96.)
+func WorkerSessionID(explorationID, intentID int64) string {
+	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
+}
+
+// workerChatMarkerPrefix opens the marker embedded in a human chat message's
+// user turn (Ported from ARTEX agent/worker.go:98-112; renamed: our engine
+// namespace is not ARTEX's). hasWorkerChatMessage dedups a RETRIED delivery:
+// if the same requestID was already recorded into the transcript, the retry
+// injects a continuation instruction instead of replaying the message.
+const workerChatMarkerPrefix = "<!-- WORKER_CHAT:"
+
+func workerChatMarker(requestID string) string {
+	return workerChatMarkerPrefix + requestID + " -->"
+}
+
+func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
+	marker := workerChatMarker(requestID)
+	for _, message := range messages {
+		if message.Role == llm.RoleUser && strings.Contains(message.Text(), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// Worker launch inputs. The intent context rides in the system prompt
+// (renderIntentTask), so the first user turn is only the execution
+// instruction; a resumed session (prior transcript messages, no new chat
+// message) gets the bare continue instruction. Chinese matches this
+// codebase's prompt house style.
+const (
+	workerLaunchInstruction     = "开始执行 system 里领到的意图：只做这一条，边做边用 record_fact 写回事实，做完或确认走不通就停。"
+	workerResumeInstruction     = "继续执行。"
+	workerChatRepeatInstruction = "继续执行上一次人工对话输入的新指令。不要重复已经完成的动作。"
+)
+
+// renderIntentTask formats the claimed intent for the worker's system prompt
+// (Ported from ARTEX agent/worker.go renderIntentTask, AGPL-3.0; adapted:
+// uses nodeSummary instead of the raw payload JSON, matching this engine's
+// prompt summaries). The intent is the worker's whole job and the run's
+// invariant — it must survive compaction, so it rides in the system prompt,
+// not the first user turn.
+func renderIntentTask(intent engine.Node) string {
+	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）",
+		nodeSummary(intent), intent.ID)
+}
 
 // workerLoop claims and executes intents until the run context is cancelled.
 func (s *state) workerLoop(ctx context.Context, name string) {
@@ -64,7 +137,7 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 		}
 		s.logf("%s claimed intent #%d", name, intent.ID)
 		s.workers.busyUp()
-		s.runIntent(ctx, name, intent)
+		s.runIntent(ctx, name, intent, "", "")
 		s.workers.busyDown()
 		return true
 	}
@@ -72,14 +145,31 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 }
 
 // runIntent executes and fully settles one already-claimed (state=running)
-// intent.
-func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) {
+// intent. chatRequestID/chatMessage are empty for pool runs; the detached
+// chat path (runDetachedIntent) passes them to inject a human turn into the
+// resumed conversation.
+func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, chatRequestID, chatMessage string) {
 	// Tag with this session's worker role BEFORE deriving the work context,
 	// so usage attribution rides every provider call the session makes (and
 	// concurrent workers cannot cross-tag each other's rows).
 	ctx = WithRole(ctx, name)
 	workCtx, workCancel := context.WithCancelCause(ctx)
 	defer workCancel(nil)
+	// Live control handle for the whole execution: pause/steer/kill target
+	// this registration; detachWork (every exit path below) removes it and
+	// drops any undelivered steering.
+	s.registerWork(intent.ID, workCancel)
+
+	// Per-intent working dir (Ported from ARTEX agent/worker.go
+	// ensureRunDir; adapted: lives under the run's artifacts dir and is only
+	// created when transcripts are on — a transcript-less run must not grow
+	// new filesystem side effects). Best-effort mkdir: on failure, writes
+	// fail the same way an unwritable working directory would.
+	runDir := ""
+	if s.cfg.Transcripts != nil {
+		runDir = filepath.Join(s.artifactsDir, fmt.Sprintf("i%d", intent.ID))
+		_ = os.MkdirAll(runDir, 0o755)
+	}
 
 	// Worker-scoped toolset view with this intent pinned as owner: yields
 	// and anchors are attributed to THIS
@@ -94,31 +184,119 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 		// Infrastructure failure: settle the intent so the graph stays
 		// consistent, but also fail the whole run — a prompt render error is
 		// an engine bug/misconfiguration, not a task outcome.
+		s.detachWork(intent.ID)
 		s.settleIntent(ctx, intent, name, "blocked", fmt.Sprintf("worker prompt render failed: %v", err))
 		s.failInfra(err)
 		return
 	}
+	// The intent rides in the SYSTEM prompt (see renderIntentTask): it is
+	// the run's invariant and must survive compaction — ARTEX parity.
+	system += renderIntentTask(intent)
+
 	tools := gt.WorkerTools()
 	if len(tools) == 0 {
 		s.logf("warning: pack role %q binds no graph tools (graphtools binds strictly by role.Tools); the worker cannot write back", role.Key)
 	}
 	opts := s.sessionOptions(system, role.MaxTurns)
+	if runDir != "" {
+		opts.WorkingDir = runDir
+	}
 	if err := s.assembleSession(ctx, role, tools, &opts); err != nil {
 		// Tool-name collision at assembly: an infrastructure failure — settle
 		// the intent so the graph stays consistent, then fail the run.
+		s.detachWork(intent.ID)
 		s.settleIntent(ctx, intent, name, "blocked", fmt.Sprintf("worker tool assembly failed: %v", err))
 		s.failInfra(err)
 		return
 	}
 	opts.Tools = append(opts.Tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
 
+	// Supervision hooks only when a Control handle exists: without one the
+	// steer box can never receive a message and wiring the Stop nudge would
+	// still change empty-turn behavior — nil must mean byte-identical.
+	if s.cfg.Control != nil {
+		nudges := &atomic.Int64{} // shared across the harness's value copies
+		opts.Hooks = steerHooks{
+			drain:  func() (string, bool) { return s.drainSteer(intent.ID) },
+			nudges: nudges,
+			limit:  defaultEmptyTurnNudges,
+			label:  fmt.Sprintf("%s #%d", name, intent.ID),
+			logf:   s.logf,
+		}
+	}
+	if s.cfg.Transcripts != nil {
+		// Persist the raw conversation; the id is deterministic per intent,
+		// so a resumed intent continues exactly the conversation that will
+		// be resumed again.
+		opts.Transcript = s.cfg.Transcripts
+		opts.SessionID = WorkerSessionID(s.cfg.TaskID, intent.ID)
+	}
+
 	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 
-	summary := nodeSummary(intent)
-	input := fmt.Sprintf("Intent #%d: %s\n\nExecute it fully, record facts as you go (record_fact with evidence), then stop.", intent.ID, summary)
+	// Launch input. With a transcript, resume any prior conversation for
+	// this intent FIRST — a paused/retried intent continues instead of
+	// restarting (Ported from ARTEX agent/worker.go:495-525 resume flow).
+	input := workerLaunchInstruction
+	if s.cfg.Transcripts != nil {
+		_ = sess.Resume(opts.SessionID)
+		alreadyRecorded := chatRequestID != "" && hasWorkerChatMessage(sess.Messages(), chatRequestID)
+		switch {
+		case chatMessage == "" && len(sess.Messages()) > 0:
+			input = workerResumeInstruction
+		case chatMessage != "" && alreadyRecorded:
+			input = workerChatRepeatInstruction
+		case chatMessage != "" && len(sess.Messages()) > 0:
+			input = workerChatMarker(chatRequestID) + "\n【人工对话输入的新指令】\n" + chatMessage +
+				"\n\n请立即按这条人工输入执行，完成后再根据上下文决定原任务是否需要继续。"
+		case chatMessage != "":
+			input = workerLaunchInstruction + "\n\n" + workerChatMarker(chatRequestID) + "\n【人工对话输入的新指令】\n" + chatMessage +
+				"\n\n请优先执行这条人工输入。"
+		}
+	}
+
+	fmt.Printf("DBG runIntent #%d name=%s %q resumed=%v\n", intent.ID, name, input, s.cfg.Transcripts != nil)
 	// Journal the session's tool traffic against the owning intent.
 	term, rerr := runSession(workCtx, sess, input, (&toolTracer{s: s, ctx: ctx, worker: name, nodeID: intent.ID}).event)
+
+	// Read the work cause BEFORE detaching — detachWork cancels with the
+	// work-finished release cause, which must never be classified.
+	workCause := context.Cause(workCtx)
+	killed := workCtx.Err() != nil && ctx.Err() == nil
+	_, complete := s.detachWork(intent.ID)
+	var controlErr error
+	defer func() { complete(controlErr) }()
+
+	// Control-cause classification, BEFORE today's terminal mapping. Only a
+	// work-level cancel classifies: a cancelled RUN context keeps today's
+	// grace-land/sweep semantics exactly (complete() owns those intents —
+	// sweep running→stopped, paused→stopped).
+	if ctx.Err() == nil && errors.Is(workCause, AbortPausedByUser) {
+		// Recoverable pause: commit `paused` (done signalling via controlErr
+		// unblocks the waiting PauseIntent caller only after the state is
+		// durable). NO DoneEvent: a paused intent must not wake the planner,
+		// and HasActiveIntent keeps the task from settling goalless.
+		qctx := context.WithoutCancel(ctx)
+		ok, err := s.store.CompareAndSetIntentState(qctx, s.cfg.TaskID, intent.ID, "running", "paused")
+		if err != nil {
+			s.logf("%s: pausing intent #%d: %v", name, intent.ID, err)
+			controlErr = err
+			return
+		}
+		if !ok {
+			s.logf("%s: intent #%d no longer running at pause; state write skipped", name, intent.ID)
+		} else {
+			s.logf("%s: intent #%d (%s) paused", name, intent.ID, nodeSummary(intent))
+		}
+		return
+	}
+	// Killed by the planner: mark stopped (DoneEvent IsError tells the
+	// planner the direction died); not auto-reclaimed.
+	if killed {
+		s.settleIntent(ctx, intent, name, "stopped", AbortKilledByPlanner.Text)
+		return
+	}
 
 	// Task-level cancellation (goal met / shutdown / parent cancel): if the
 	// session already reached a terminal result, land it — the settle grace
@@ -131,6 +309,7 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 		return
 	}
 
+	fmt.Printf("DBG runIntent #%d term=%v rerr=%v\n", intent.ID, term, rerr)
 	state := "blocked"
 	if term != nil {
 		switch term.Reason {
@@ -151,6 +330,54 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node) 
 		text = rerr.Error()
 	}
 	s.settleIntent(ctx, intent, name, state, text)
+}
+
+// runDetachedIntent runs one PAUSED intent OUTSIDE the worker pool in its
+// own goroutine — the human chat-message path (Ported from ARTEX
+// server/engine.go runDetachedIntent, AGPL-3.0; adapted: roots the goroutine
+// at the run context — the loop's process model has no server root or
+// admission accounting — and the message activity rides the shared
+// appendActivityRow path). It transitions the intent paused→running itself,
+// never through `open`, so the pool, which only claims `open`, can never
+// race it; the at-most-one-run-per-intent invariant holds because winning
+// the CAS is the sole entry and the work registry was cleared when the pause
+// settled. Nothing calls this yet (the chat wiring is a later stage); the
+// Control.SendMessage seam is live and tested at engine level.
+func (s *state) runDetachedIntent(ctx context.Context, taskID, intentID int64, requestID, message string) error {
+	if taskID != s.cfg.TaskID {
+		return fmt.Errorf("loop: task %d is not this run's task %d", taskID, s.cfg.TaskID)
+	}
+	if strings.TrimSpace(message) == "" {
+		return errors.New("loop: chat message must not be empty")
+	}
+	node, err := s.store.GetNode(ctx, taskID, intentID)
+	if err != nil {
+		return err
+	}
+	if node.Kind != "intent" {
+		return fmt.Errorf("loop: node %d is not an intent", intentID)
+	}
+	ok, err := s.store.CompareAndSetIntentState(ctx, taskID, intentID, "paused", "running")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("loop: intent %d is not paused (chat message refused)", intentID)
+	}
+	if err := s.store.SetIntentOwner(ctx, taskID, intentID, "chat"); err != nil {
+		s.logf("chat: intent #%d owner→chat: %v", intentID, err)
+	}
+	// Record the human turn as a visible activity BEFORE the run starts, so
+	// it is ordered ahead of any worker step and never appears without the
+	// run happening (ARTEX parity).
+	if row := s.appendActivityRow(ctx, intentID, "user", EventUser, "", message, message); row != 0 {
+		s.emit(Event{
+			ID: row, TaskID: s.cfg.TaskID, TS: time.Now(),
+			Kind: EventUser, Worker: "user", NodeID: intentID, Summary: message, Detail: message,
+		})
+	}
+	go s.runIntent(s.runCtx, "chat", node, requestID, message)
+	return nil
 }
 
 // settleIntent CASes running→terminal state, appends the result activity,

@@ -2,11 +2,16 @@
 
 This file tracks Go source in this repository that was copied or structurally
 adapted from ARTEX (https://github.com/AnythingLight/ARTEX, AGPL-3.0), per the
-project's license obligations. Each entry lists the source location, the
-destination file, and what was adapted. Files not listed here contain no
-ARTEX-derived Go code. Ports carry the same provenance note in a header
-comment next to the ported code.
+project's license obligations, mirroring the `webui/PROVENANCE.md` practice.
+Each entry lists the source location, the destination file, and what was
+adapted. Files not listed here contain no ARTEX-derived Go code. Ports carry
+the same provenance note in a header comment next to the ported code.
 
 | Source (ARTEX) | Destination | Adaptations |
 | --- | --- | --- |
 | `server/manager.go:263-337` (settings keys, `Workers`/`SetWorkers` semantics, AGPL-3.0) | `internal/db/db.go` (`SettingWorkers`, `DefaultWorkers`, `DB.Workers`, `DB.SetWorkers`) | Postgres (`pg.GetSetting`/`pg.SetSetting`) → local sqlite `settings` table; no `Manager`; context-free method signatures; English error text. Open/migration/DSN/busy-retry plumbing is copied from this repo's own `engine/store/sqlite/store.go`, not ARTEX. |
+| `server/engine.go:389-633` (workExecution registry, registerWork/detachWork, SteerWork/KillWork/drainSteer, ControlWork) | `engine/loop/control.go` | Methods live on the loop's unexported `state` behind an exported `Control` handle with a liveness guard (use-after-Run errors); pause commits the store's `paused` intent state instead of ARTEX's work-pause barrier; bounded control wait reuses the run's SettleGrace scale instead of ARTEX's fixed 30s; also hosts `sweepPausedIntents` (new settle sweep) and `runDetachedIntent` (ported from `server/engine.go:1159-1212`, rooted at the run context instead of a server root, no admission accounting). |
+| `agent/cancelcause.go` | `engine/loop/cancelcause.go` | Only the per-intent supervision causes (`killed_by_planner`, `paused_by_user`, `work_finished`) — our existing `AbortCause` type in `engine/loop/loop.go` is structurally identical to ARTEX's, so the type itself was not ported; texts in English per house style. |
+| `server/engine.go:526-620` (steerHooks: PreToolUse drain-and-block, Stop empty-turn nudge, isThinkingOnlyTurn) | `engine/loop/steer.go` | Nudge limit fixed at `defaultEmptyTurnNudges` (no empty-response-retry config knob in this engine); `inner` hook field kept nil (no guard hooks wired yet — short-circuit seam preserved); message texts kept Chinese (matches both codebases' prompt house style). |
+| `agent/worker.go:90-112, 495-525` + `server/engine.go:1060-1160` settle branches | `engine/loop/worker.go` | `WorkerSessionID` verbatim; chat-message marker prefix renamed `<!-- WORKER_CHAT:`; resume flow (Resume + prior messages → `继续执行。`); `renderIntentTask` intent-in-system-prompt shape (uses our `nodeSummary`, not raw payload JSON); `ensureRunDir` per-intent working dir moved under the run's artifacts dir and gated on Config.Transcripts; cause classification before the terminal mapping (killed→stopped +DoneEvent, paused→paused, no DoneEvent) settles through our store CAS instead of ARTEX's transitionIntentState; everything transcript-related packed behind `Config.Transcripts` so transcript-less runs are byte-identical. |
+| `agent/tools.go:1677-1737` (`kill_work`, `steer_work` tools) | `engine/loop/supervise.go` | Descriptions translated to English per the graph-tool house style; delegate to `Control` instead of ARTEX's engine hooks; intent-id validation through the store's `GetNode`; collision-checked against the assembled session namespace with warn-and-skip. `get_worker_output` NOT re-ported — graphtools already registers it (`engine/graphtools/tools.go` `workerOutputTool`). |

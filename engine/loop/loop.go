@@ -31,6 +31,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
 
 	"github.com/artex-anything/artex-anything/engine"
 	"github.com/artex-anything/artex-anything/engine/graphtools"
@@ -159,6 +160,20 @@ type Config struct {
 	// carries no model, so the usage decorator cannot read it from the
 	// request; attribution only (empty = "unknown").
 	Model string
+	// Control, when non-nil, turns on per-intent worker supervision: Run
+	// binds the (caller-allocated) handle to the run's live state for the
+	// duration of the run — pause/resume/steer/kill intents and deliver a
+	// chat message into a paused intent (Control.SendMessage). nil = off:
+	// the supervision tools are absent from the planner session, no hook
+	// wrapper is wired, and behavior is byte-identical to a run without it.
+	// Every Control method errors after Run returns.
+	Control *Control
+	// Transcripts, when non-nil, persists each worker conversation to a
+	// JSONL transcript keyed by the deterministic per-intent session id
+	// (WorkerSessionID), so a resumed intent (pause→resume, chat message)
+	// continues its prior conversation instead of restarting. nil = off:
+	// no transcripts, no resume, no per-intent working directories.
+	Transcripts *transcript.Store
 
 	// Events receives one Event per activity row the loop appends (Event.ID
 	// is the persisted row id) — the live event stream for SSE consumers.
@@ -258,6 +273,18 @@ type state struct {
 	// list is repeated on the settle line so the skip survives after the log
 	// has scrolled away. Same goroutine writes and reads; no lock.
 	proverSkips []string
+	// runCtx is the run's root context, kept so a detached intent run
+	// (Control.SendMessage → runDetachedIntent) roots its goroutine at the
+	// RUN lifetime rather than its caller's (an HTTP request may vanish
+	// mid-run; task settle must still stop the run).
+	runCtx context.Context
+	// work is the per-intent supervision registry (live work executions),
+	// steerBox the queued course-corrections. Guarded by their own mutexes;
+	// see control.go. Both are built per Run.
+	workMu   sync.Mutex
+	work     map[int64]*workExecution
+	steerMu  sync.Mutex
+	steerBox map[int64][]string
 }
 
 // Run drives the task to a terminal state and returns its result. See
@@ -321,6 +348,17 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 		start:     time.Now(),
 		logf:      logf,
 		askPolicy: cfg.AskPolicy,
+		work:      map[int64]*workExecution{},
+		steerBox:  map[int64][]string{},
+	}
+	s.runCtx = ctx
+
+	// Supervision handle: live for exactly the duration of the run. Unbound
+	// on every exit path so a request arriving after Run returned fails
+	// explicitly instead of touching dead state.
+	if cfg.Control != nil {
+		cfg.Control.bind(s)
+		defer cfg.Control.unbind()
 	}
 	s.usage = NewUsageRecorder(cfg.Store, cfg.TaskID, s.emit, logf)
 
@@ -805,8 +843,11 @@ func (s *state) complete(ctx context.Context, reason engine.TerminalReason, stat
 	// Sweep before the task is marked done: after the grace there is no
 	// worker left that could progress a running intent, so leaving it
 	// `running` would make the trail claim work is in flight on a finished
-	// task.
+	// task. Paused intents are swept too: on a settled task nothing can ever
+	// resume them again, so leaving them `paused` would strand an
+	// unresumable, forever-active intent (HasActiveIntent).
 	s.sweepRunningIntents()
+	s.sweepPausedIntents()
 	// Workers have settled (or been abandoned): tear down the run's MCP
 	// connections now rather than at Run's defer — a stdio child is killed
 	// the moment nothing can still call it.

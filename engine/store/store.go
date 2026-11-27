@@ -43,7 +43,7 @@ type GraphStore interface {
 	Frontier(ctx context.Context, taskID int64, limit int) ([]engine.Node, error)
 	ClaimIntent(ctx context.Context, taskID, id int64, owner string) (bool, error)
 	CompareAndSetIntentState(ctx context.Context, taskID, id int64, expected, next string) (bool, error)
-	HasActiveIntent(ctx context.Context, taskID int64) (bool, error) // any open|running intent
+	HasActiveIntent(ctx context.Context, taskID int64) (bool, error) // any open|running|paused intent (paused keeps the task unsettled until resumed or swept)
 	HasOpenGoal(ctx context.Context, taskID int64) (bool, error)
 
 	// Anchors: link a reasoning node to a side-graph entity (provenance).
@@ -72,6 +72,13 @@ type GraphStore interface {
 	Close() error
 
 	// --- Stage-A additions (unfrozen surface) ---
+
+	// SetIntentOwner re-attributes an intent's owner (nodes.owner) — used by
+	// the detached chat path, which resumes a paused intent outside the
+	// pool under owner "chat" (ClaimIntent is the pool-side owner setter).
+	// Missing task or node → error; does NOT touch state (the caller's CAS
+	// owns the transition).
+	SetIntentOwner(ctx context.Context, taskID, id int64, owner string) error
 
 	// ListTasks lists tasks newest-first (id DESC). status "" lists every
 	// status; otherwise only tasks in that status are returned. limit <= 0

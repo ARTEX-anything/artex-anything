@@ -244,6 +244,16 @@ func (s *state) runPlannerRound(ctx context.Context, events []engine.DoneEvent, 
 		return err
 	}
 	opts.Tools = append(opts.Tools, guardTools(tool.DefaultTools(), s.runPolicy())...)
+	// Supervision (only with a live Control handle; nil must mean an
+	// unchanged session): steer_work / kill_work over running intents, plus
+	// the prompt block that tells the planner how to use them. The block is
+	// APPENDED as a new prompt segment — rebuilding the segment slice would
+	// drop the assembled deferred-tools block and invalidate the
+	// DynamicBoundary index assembly set.
+	if sup := claimSupervisionTools(opts.Tools, NewSupervisionTools(s.cfg.Control, s.store, s.cfg.TaskID), func(f string, a ...any) { s.warnTask(fmt.Sprintf(f, a...)) }); len(sup) > 0 {
+		opts.Tools = append(opts.Tools, sup...)
+		opts.SystemPrompt = append(opts.SystemPrompt, supervisionPromptBlock)
+	}
 	sess := agentcore.NewSession(opts)
 	defer sess.Close()
 

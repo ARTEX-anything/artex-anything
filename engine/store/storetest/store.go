@@ -307,6 +307,8 @@ func (s *Store) EdgesTouching(_ context.Context, taskID int64, nodeID int64) ([]
 
 // --- frontier / intent lifecycle -------------------------------------------------
 
+// Frontier lists claimable intents: kind=intent AND state=open only —
+// `paused` is never claimable (see CompareAndSetIntentState for the FSM).
 func (s *Store) Frontier(_ context.Context, taskID int64, limit int) ([]engine.Node, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,6 +332,11 @@ func (s *Store) Frontier(_ context.Context, taskID int64, limit int) ([]engine.N
 	return out, nil
 }
 
+// ClaimIntent atomically moves an open intent to running with the given
+// owner. Intent FSM: open → running → done|blocked|exhausted|stopped, plus
+// the supervision side-states running ⇄ paused, paused → stopped (settle
+// sweep), paused → running (detached chat resume). Every transition is a
+// CAS; nothing pins the state vocabulary.
 func (s *Store) ClaimIntent(_ context.Context, taskID, id int64, owner string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -350,6 +357,10 @@ func (s *Store) ClaimIntent(_ context.Context, taskID, id int64, owner string) (
 	return true, nil
 }
 
+// CompareAndSetIntentState is the generic intent-state CAS behind every FSM
+// transition (claim is the open→running case that also sets owner).
+// `paused` is a legal next value: HasActiveIntent counts it, so a paused
+// intent keeps the task from settling goalless until resumed or swept.
 func (s *Store) CompareAndSetIntentState(_ context.Context, taskID, id int64, expected, next string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -369,11 +380,26 @@ func (s *Store) CompareAndSetIntentState(_ context.Context, taskID, id int64, ex
 	return true, nil
 }
 
+// SetIntentOwner re-attributes an intent's owner without touching its state
+// (mirrors the sqlite implementation; missing ids error).
+func (s *Store) SetIntentOwner(_ context.Context, taskID, id int64, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok || n.TaskID != taskID || n.Kind != "intent" {
+		return fmt.Errorf("intent %d not found in task %d", id, taskID)
+	}
+	n.Owner = owner
+	n.UpdatedAt = time.Now()
+	s.nodes[id] = n
+	return nil
+}
+
 func (s *Store) HasActiveIntent(_ context.Context, taskID int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, n := range s.nodes {
-		if n.TaskID == taskID && n.Kind == "intent" && (n.State == "open" || n.State == "running") {
+		if n.TaskID == taskID && n.Kind == "intent" && (n.State == "open" || n.State == "running" || n.State == "paused") {
 			return true, nil
 		}
 	}

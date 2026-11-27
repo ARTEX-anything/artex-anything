@@ -455,6 +455,78 @@ func TestContractApprovalsStateMachine(t *testing.T) {
 	}
 }
 
+// TestContractIntentPauseLifecycle covers the `paused` supervision side-state
+// (ported from ARTEX's intent FSM): the CAS matrix around paused, the
+// HasActiveIntent semantics (a paused intent keeps the task active), and
+// Frontier exclusion (a paused intent is not claimable). Runs against every
+// implementation so the SQL and the fake can never drift.
+func TestContractIntentPauseLifecycle(t *testing.T) {
+	ctx := context.Background()
+	for name, s := range newContractStores(t) {
+		t.Run(name, func(t *testing.T) {
+			taskID := mustTask(t, ctx, s, "pause me")
+			iid, err := s.AddNode(ctx, taskID, "intent", map[string]any{"summary": "long work"}, 0, "open", "planner")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// open → running (claim) → paused.
+			if ok, err := s.ClaimIntent(ctx, taskID, iid, "worker-0"); err != nil || !ok {
+				t.Fatalf("claim: ok=%v err=%v", ok, err)
+			}
+			if ok, err := s.CompareAndSetIntentState(ctx, taskID, iid, "running", "paused"); err != nil || !ok {
+				t.Fatalf("CAS running→paused: ok=%v err=%v", ok, err)
+			}
+			// A stale running→paused loses.
+			if ok, _ := s.CompareAndSetIntentState(ctx, taskID, iid, "running", "paused"); ok {
+				t.Fatal("stale CAS running→paused must lose")
+			}
+			// A paused intent alone keeps the task active (no goalless settle).
+			if active, err := s.HasActiveIntent(ctx, taskID); err != nil || !active {
+				t.Fatalf("HasActiveIntent with only a paused intent = %v (err %v), want true", active, err)
+			}
+			// Frontier never serves paused intents.
+			if front, err := s.Frontier(ctx, taskID, 10); err != nil || len(front) != 0 {
+				t.Fatalf("Frontier with a paused intent = %d nodes (err %v), want 0", len(front), err)
+			}
+
+			// paused → open (resume to the frontier) → claimable again.
+			if ok, err := s.CompareAndSetIntentState(ctx, taskID, iid, "paused", "open"); err != nil || !ok {
+				t.Fatalf("CAS paused→open: ok=%v err=%v", ok, err)
+			}
+			if front, err := s.Frontier(ctx, taskID, 10); err != nil || len(front) != 1 || front[0].ID != iid {
+				t.Fatalf("Frontier after resume = %+v (err %v), want the resumed intent", front, err)
+			}
+			if ok, _ := s.ClaimIntent(ctx, taskID, iid, "worker-1"); !ok {
+				t.Fatal("resumed intent must be claimable")
+			}
+
+			// paused → running (detached chat resume; never through open).
+			if ok, err := s.CompareAndSetIntentState(ctx, taskID, iid, "running", "paused"); err != nil || !ok {
+				t.Fatalf("re-pause: ok=%v err=%v", ok, err)
+			}
+			if ok, err := s.CompareAndSetIntentState(ctx, taskID, iid, "paused", "running"); err != nil || !ok {
+				t.Fatalf("CAS paused→running: ok=%v err=%v", ok, err)
+			}
+
+			// running → paused → stopped (task settle sweep) leaves the task
+			// inactive; a stale paused→stopped loses.
+			if ok, _ := s.CompareAndSetIntentState(ctx, taskID, iid, "running", "paused"); !ok {
+				t.Fatal("pause again")
+			}
+			if ok, err := s.CompareAndSetIntentState(ctx, taskID, iid, "paused", "stopped"); err != nil || !ok {
+				t.Fatalf("CAS paused→stopped: ok=%v err=%v", ok, err)
+			}
+			if ok, _ := s.CompareAndSetIntentState(ctx, taskID, iid, "paused", "stopped"); ok {
+				t.Fatal("stale CAS paused→stopped must lose")
+			}
+			if active, _ := s.HasActiveIntent(ctx, taskID); active {
+				t.Fatal("stopped intent → HasActiveIntent=false")
+			}
+		})
+	}
+}
+
 // TestContractCloseIdempotent: Close is safe to call more than once and on
 // every implementation.
 func TestContractCloseIdempotent(t *testing.T) {

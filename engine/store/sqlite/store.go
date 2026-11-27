@@ -721,6 +721,10 @@ func (s *Store) EdgesTouching(ctx context.Context, taskID int64, nodeID int64) (
 
 // --- Frontier / intent lifecycle ---------------------------------------
 
+// Frontier lists claimable intents: kind='intent' AND state='open' only.
+// `paused` (worker supervision pause, ported from ARTEX's intent FSM) is
+// deliberately excluded — a paused intent is not claimable until an explicit
+// resume CASes it back to `open`.
 func (s *Store) Frontier(ctx context.Context, taskID int64, limit int) ([]engine.Node, error) {
 	if limit <= 0 {
 		limit = 50
@@ -738,7 +742,11 @@ func (s *Store) Frontier(ctx context.Context, taskID int64, limit int) ([]engine
 }
 
 // ClaimIntent atomically moves an open intent to running with the given
-// owner. Returns true iff this caller won the CAS.
+// owner. Returns true iff this caller won the CAS. Intent FSM:
+// open → running → done|blocked|exhausted|stopped, plus the supervision
+// side-states: running ⇄ paused (pause/resume), paused → stopped (task
+// settle sweep), paused → running (detached chat resume). No CHECK
+// constraint pins the set; every transition is a CAS.
 func (s *Store) ClaimIntent(ctx context.Context, taskID, id int64, owner string) (bool, error) {
 	res, err := s.exec(ctx,
 		`UPDATE nodes SET state='running', owner=?, updated_at=?, content_version=content_version+1
@@ -754,6 +762,11 @@ func (s *Store) ClaimIntent(ctx context.Context, taskID, id int64, owner string)
 	return n == 1, nil
 }
 
+// CompareAndSetIntentState is the generic intent-state CAS behind every FSM
+// transition above (claim is the open→running special case that also sets
+// owner). `paused` is a legal next value: HasActiveIntent counts it, so a
+// paused intent keeps the task from settling goalless until resumed or
+// swept.
 func (s *Store) CompareAndSetIntentState(ctx context.Context, taskID, id int64, expected, next string) (bool, error) {
 	res, err := s.exec(ctx,
 		`UPDATE nodes SET state=?, updated_at=?, content_version=content_version+1
@@ -769,11 +782,27 @@ func (s *Store) CompareAndSetIntentState(ctx context.Context, taskID, id int64, 
 	return n == 1, nil
 }
 
+// SetIntentOwner re-attributes an intent's owner without touching its state
+// (the detached chat path resumes a paused intent under owner "chat"; see
+// store.GraphStore).
+func (s *Store) SetIntentOwner(ctx context.Context, taskID, id int64, owner string) error {
+	res, err := s.exec(ctx,
+		`UPDATE nodes SET owner=?, updated_at=? WHERE task_id=? AND id=? AND kind='intent'`,
+		owner, nowString(), taskID, id)
+	if err != nil {
+		return fmt.Errorf("sqlite store: SetIntentOwner: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return fmt.Errorf("sqlite store: SetIntentOwner: intent %d not found in task %d", id, taskID)
+	}
+	return nil
+}
+
 func (s *Store) HasActiveIntent(ctx context.Context, taskID int64) (bool, error) {
 	var exists bool
 	err := s.db.QueryRowContext(ctx,
 		`SELECT EXISTS(SELECT 1 FROM nodes
-		  WHERE task_id=? AND kind='intent' AND state IN ('open','running'))`, taskID).
+		  WHERE task_id=? AND kind='intent' AND state IN ('open','running','paused'))`, taskID).
 		Scan(&exists)
 	if err != nil {
 		return false, fmt.Errorf("sqlite store: HasActiveIntent: %w", err)
