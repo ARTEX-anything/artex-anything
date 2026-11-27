@@ -244,6 +244,7 @@ func TestReservedEngineToolsIsSingleSource(t *testing.T) {
 		"node_detail",
 		"list_facts",
 		"get_worker_output",
+		"expand_digest",
 	}
 	// Reserved vocabulary the engine does not (yet) register, documented in
 	// the ReservedEngineTools comment (docs/design/00-domainpack.md §6) and
@@ -252,7 +253,6 @@ func TestReservedEngineToolsIsSingleSource(t *testing.T) {
 		"get_worker_trace",
 		"search_all_worker_traces",
 		"list_worker_traces",
-		"expand_digest",
 	}
 
 	set := make(map[string]bool, len(ReservedEngineTools))
@@ -360,4 +360,16 @@ func TestValidateWorkerModelAndBudget(t *testing.T) {
 	// Negative budgets are rejected (0 = unlimited is legal).
 	neg := validPackYAML + "tuning:\n  budgetTokens: -5\n"
 	expectProblems(t, writePack(t, neg, true), "tuning.budgetTokens: -5 must be >= 0 (0 = unlimited)")
+}
+
+// TestValidateRepoAuditPack: the shipped repo-audit example validates —
+// the flagship campaign-pack example must stay acceptance-gated like dev.
+func TestValidateRepoAuditPack(t *testing.T) {
+	dir := filepath.Join("..", "examples", "repo-audit")
+	if _, err := os.Stat(filepath.Join(dir, "pack.yaml")); err != nil {
+		t.Skipf("examples/repo-audit not present: %v", err)
+	}
+	if err := ValidatePack(dir); err != nil {
+		t.Fatalf("examples/repo-audit pack should validate, got:\n%s", err)
+	}
 }

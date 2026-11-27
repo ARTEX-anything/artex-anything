@@ -1,0 +1,136 @@
+# ARTEX-anything domain pack: repository audit (example pack #2)
+#
+# A read-mostly campaign: given a target repository (the engine workdir),
+# N audit dimensions run as PARALLEL worker intents; each records facts and
+# findings with file:line evidence, writes a per-dimension manifest fragment
+# under the artifacts dir, and a final assembly intent renders REPORT.md at
+# the repository root. Acceptance is fully deterministic: the origin goal
+# auto-proves through the `audit-check` command prover, which validates the
+# report structure and every citation against the files on disk.
+#
+# The shipped testdata/tinyrepo fixture is deliberately flawed (2-3 known
+# issues per dimension) so a golden run has real findings to discover.
+
+apiVersion: artex-anything.dev/v1alpha1
+$schema: https://artex-anything.dev/schemas/2026-11-26/pack.schema.json
+name: repo-audit
+version: 0.1.0
+requires:
+  engine: ">=0.1 <1.0"
+description: Evidence-linked repository audit — parallel audit dimensions, file:line-cited findings, a structurally verified REPORT.md.
+license: Apache-2.0
+keywords: [audit, code-review, security, evidence]
+
+domain:
+  entities:
+    - name: repo
+      label: Target repository
+      dedupKey: [root]
+      description: The audited repository, identity by absolute root path
+    - name: dimension
+      label: Audit dimension
+      dedupKey: [name]
+      description: One parallel audit axis (e.g. security-patterns)
+    - name: file
+      label: Source file
+      dedupKey: [repo, path]
+      parents: [repo]
+      description: A file in the audited repository, repo-relative path
+    - name: symbol
+      label: Symbol
+      dedupKey: [file, qualname]
+      parents: [file]
+      description: Function/type/const, identity by qualified name
+    - name: dependency
+      label: Dependency
+      dedupKey: [repo, module]
+      parents: [repo]
+      description: A declared dependency (go.mod module path and version)
+    - name: issue
+      label: Audit issue
+      softIdentity: true            # advisory dedup; triage merges manually
+      parents: [file]
+      description: A problem instance discovered by an audit dimension
+
+  nodes:
+    payloadSchemas:
+      finding:
+        type: object
+        required: [title, file, line]
+        properties:
+          title: {type: string}
+          severity: {type: string, enum: [info, low, medium, high, critical]}
+          file: {type: string, description: repo-relative path with forward slashes}
+          line: {type: integer, minimum: 1}
+          dimension: {type: string, description: audit dimension slug this finding belongs to}
+          recommendation: {type: string}
+    stateExtensions:
+      finding: [triaged, wontfix, fixed]
+    goalTemplate:
+      prover: audit-check
+      autoProve: true               # deterministic acceptance: command prover, exit 0
+      fields:
+        - {name: criteria, type: string, required: true, description: observable acceptance criteria (e.g. "REPORT.md covers all six dimensions, every finding cites file:line")}
+        - {name: report_path, type: string, description: report location, repo-relative (default REPORT.md)}
+
+  edges:
+    extraRelations: [contradicts]   # fact --contradicts--> fact (docs claim vs code reality)
+
+roles:
+  - key: planner
+    kind: planner
+    prompt: prompts/planner.md
+    tools: [graph_overview, set_goals, add_intent, prove_goal, list_facts, node_detail,
+            get_worker_output]
+    maxTurns: 40
+    phases:
+      - {name: triage, tools: [graph_overview, list_facts, node_detail]}
+  - key: worker
+    kind: worker
+    prompt: prompts/worker.md
+    # Graph tools only here: repo_packages is a pack cli tool attached via
+    # its own roles scoping; file reads/writes ride the norma built-ins.
+    tools: [record_fact, report_finding, insert_entities, get_worker_output]
+    maxTurns: 60
+  - key: main
+    kind: main
+    prompt: prompts/main.md
+
+tools:
+  - name: repo_packages            # read-only inventory of the target repo
+    kind: cli
+    command: [go, list, ./...]
+    outputFormat: text
+    readOnly: true
+    timeoutSec: 60
+    roles: [worker, planner]
+
+provers:
+  # The only acceptance gate — deliberately a command prover, not a judge:
+  # report structure, dimension coverage, and every file:line citation are
+  # checkable deterministically. Runs the shipped checker package.
+  - name: audit-check
+    kind: command
+    command: [go, run, github.com/artex-anything/artex-anything/examples/repo-audit/testdata/auditcheck]
+    passWhen: exitZero
+    cost: cheap
+
+metrics:
+  - {name: coverage, builtin: true}              # scoped entities ⋈ fact-anchored
+  - {name: audit_verified, fromProver: audit-check}
+
+guard:
+  enabledTools: [Bash, Read, Grep, Glob, LS, Write, repo_packages]
+  rules:
+    - {action: deny, match: {tool: Bash, input: "rm\\s+-rf\\s+/"}, reason: destructive outside workdir}
+    - {action: deny, match: {tool: Bash, input: "curl|wget"}, reason: offline mode}
+    - {action: deny, match: {tool: Bash, input: "git\\s+(commit|push)"}, reason: an audit never mutates the target's history}
+    # Write stays unruled: workers must write their manifest fragments, report
+    # sections, and REPORT.md autonomously; doctrine scopes WHAT may be written
+    # (read-mostly audit — Edit is not in enabledTools at all).
+  # No judgePolicy: the pack declares no judge prover and no fuzzy tools.
+
+tuning:
+  workers: 4              # six dimensions run as parallel intents; four slots keep the pool busy without thrashing
+  heartbeatSeconds: 120
+  plannerWakePolicy: adaptive  # skip heartbeat wakes while workers hold dimension intents; done events wake the planner for the assembly intent
