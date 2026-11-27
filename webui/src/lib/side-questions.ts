@@ -17,7 +17,8 @@ export type SideQuestionPhase =
 
 export interface SideQuestionState {
   phase: SideQuestionPhase;
-  id: number | null;
+  /** The server's canonical request id (string) once the POST has returned. */
+  id: string | null;
   answer: string | null;
   error: string | null;
 }
@@ -29,26 +30,27 @@ export const IDLE_SIDE_QUESTION: SideQuestionState = {
   error: null,
 };
 
-// applySideQuestionEvent folds one SSE frame into the current state. Frames
-// may arrive out of order across a reconnect — any terminal frame wins over a
-// progress frame, and a terminal frame never regresses. Unknown event names
-// are ignored (forward compatibility) and malformed frames keep the state
-// unchanged.
+// applySideQuestionEvent folds one SSE frame (the server's sideq.Event JSON,
+// keyed by `kind`) into the current state. The request id is NOT carried by
+// frames — the hook sets it from the POST response. Frames may arrive out of
+// order across a reconnect — any terminal frame wins over a progress frame,
+// and a terminal frame never regresses. Unknown event names are ignored
+// (forward compatibility) and malformed frames keep the state unchanged.
 export function applySideQuestionEvent(current: SideQuestionState, e: SideQuestionStreamEvent): SideQuestionState {
-  switch (e.event) {
+  switch (e.kind) {
     case "started":
     case "snapshot_taken":
       // Progress frames never overwrite a terminal state.
       if (isTerminal(current.phase)) return current;
-      return { ...current, phase: "thinking", id: e.id ?? current.id };
+      return { ...current, phase: "thinking" };
     case "answer_done":
-      return { ...current, phase: "answered", id: e.id ?? current.id, answer: e.answer ?? "", error: null };
+      return { ...current, phase: "answered", answer: e.answer ?? "", error: null };
     case "failed":
-      return { ...current, phase: "failed", id: e.id ?? current.id, error: e.error ?? "failed" };
+      return { ...current, phase: "failed", error: e.error ?? "failed" };
     case "timed_out":
-      return { ...current, phase: "timed_out", id: e.id ?? current.id, error: "timed out" };
+      return { ...current, phase: "timed_out", error: "timed out" };
     case "cancelled":
-      return { ...current, phase: "cancelled", id: e.id ?? current.id, error: null };
+      return { ...current, phase: "cancelled", error: null };
     default:
       return current;
   }

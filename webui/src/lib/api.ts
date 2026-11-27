@@ -288,9 +288,9 @@ export const api = {
 
   // ---- side questions ----
   sideQuestionCreate: (input: SideQuestionCreateInput) => post<SideQuestionCreated>("/side-questions", input),
-  sideQuestionCancel: (id: number) => post<{ cancelled: boolean }>(`/side-questions/${id}/cancel`),
+  sideQuestionCancel: (id: string) => post<{ cancelled: boolean }>(`/side-questions/${id}/cancel`),
   // SSE stream path (open via sseUrl()).
-  sideQuestionStreamPath: (id: number) => `/api/side-questions/${id}/stream`,
+  sideQuestionStreamPath: (id: string) => `/api/side-questions/${id}/stream`,
 
   // ---- llm config ----
   llmGet: () => get<LlmConfig>("/llm"),

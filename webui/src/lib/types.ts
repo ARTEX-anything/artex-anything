@@ -406,22 +406,35 @@ export interface SideQuestionCreateInput {
   request_id?: string;
 }
 
-export interface SideQuestionCreated {
-  id: number;
-}
-
-// Lifecycle of one side question, in stream order: started → snapshot_taken →
-// answer_done | failed | timed_out | cancelled (terminal). The answer text
-// rides the answer_done frame.
-export type SideQuestionStatus = "started" | "snapshot_taken" | "answered" | "failed" | "timed_out" | "cancelled";
-
-// One SSE lifecycle frame from GET /api/side-questions/:id/stream.
-export interface SideQuestionStreamEvent {
-  event: "started" | "snapshot_taken" | "answer_done" | "failed" | "timed_out" | "cancelled";
-  id: number;
-  status: SideQuestionStatus;
+// Wire shape of one side-question request (the server's sideq.Request):
+// the canonical `id` is a service-generated string used by the stream and
+// cancel paths; `request_id` is the caller's dedup key echoed back.
+export interface SideQuestionRequest {
+  id: string;
+  client_request_id?: string;
+  parent: SideQuestionParent;
+  question: string;
+  state: "running" | "done" | "failed" | "timed_out" | "cancelled";
   answer?: string;
   error?: string;
+  created_at: string;
+  finished_at?: string;
+}
+
+export interface SideQuestionCreated {
+  request: SideQuestionRequest;
+}
+
+// One SSE lifecycle frame from GET /api/side-questions/:id/stream, in order:
+// started → snapshot_taken → answer_done | failed | timed_out | cancelled
+// (terminal; the answer text rides answer_done, failure detail rides error).
+// Frame fields mirror the server's sideq.Event JSON.
+export interface SideQuestionStreamEvent {
+  seq: number;
+  kind: "started" | "snapshot_taken" | "answer_done" | "failed" | "timed_out" | "cancelled";
+  answer?: string;
+  error?: string;
+  at: string;
 }
 
 // ── Meta ──────────────────────────────────────────────────────────────────────

@@ -384,10 +384,18 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     const id = Number(parent.id ?? 0);
     const parentKey = `${type}:${parent.task_id ?? ""}:${id}`;
     const req = D.sideQuestionCreate(parentKey, question);
-    return { id: req.id } as T;
+    return {
+      request: {
+        id: req.id,
+        parent: { type, id },
+        question,
+        state: "running",
+        created_at: new Date(req.createdAt).toISOString(),
+      },
+    } as T;
   }
   if (method === "POST" && seg[0] === "side-questions" && seg[2] === "cancel" && seg.length === 3) {
-    D.sideQuestionCancel(Number(seg[1]));
+    D.sideQuestionCancel(seg[1]);
     return { cancelled: true } as T;
   }
 
@@ -594,18 +602,21 @@ export function mockConversationSubscribe(
 
 // mockSideQuestionSubscribe: replays the lifecycle events already recorded on
 // the request, then flows the remaining ones live (started → snapshot_taken →
-// answered, or a terminal cancel/timeout).
-export function mockSideQuestionSubscribe(id: number, onEvent: (e: SideQuestionStreamEvent) => void): MockStreamHandle {
+// answered, or a terminal cancel/timeout). Frames mirror the server's
+// sideq.Event JSON: {seq, kind, answer?, error?, at}.
+export function mockSideQuestionSubscribe(id: string, onEvent: (e: SideQuestionStreamEvent) => void): MockStreamHandle {
   let closed = false;
+  let seq = 0;
   const timers: ReturnType<typeof setTimeout>[] = [];
 
   const emit = (req: D.MockSideQuestion) => {
+    seq += 1;
     onEvent({
-      event: req.status === "answered" ? "answer_done" : req.status,
-      id: req.id,
-      status: req.status,
+      seq,
+      kind: req.status === "answered" ? "answer_done" : req.status,
       ...(req.status === "answered" ? { answer: req.answer } : {}),
       ...(req.error ? { error: req.error } : {}),
+      at: new Date().toISOString(),
     });
   };
 

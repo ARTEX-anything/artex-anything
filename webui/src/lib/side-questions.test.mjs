@@ -2,19 +2,22 @@ import { applySideQuestionEvent, IDLE_SIDE_QUESTION, isSideQuestionRunning, isTe
 import assert from "node:assert/strict";
 import test from "node:test";
 
+// Frames mirror the server's sideq.Event JSON: {seq, kind, answer?, error?, at}.
+// The request id is not carried by frames — the hook sets it from the POST.
+
 test("progress frames move the state to thinking", () => {
-  let s = { ...IDLE_SIDE_QUESTION, phase: "sending", id: null };
-  s = applySideQuestionEvent(s, { event: "started", id: 7, status: "started" });
+  let s = { ...IDLE_SIDE_QUESTION, phase: "sending", id: "sq-1" };
+  s = applySideQuestionEvent(s, { seq: 1, kind: "started", at: "2026-01-01T00:00:00Z" });
   assert.equal(s.phase, "thinking");
-  assert.equal(s.id, 7);
-  s = applySideQuestionEvent(s, { event: "snapshot_taken", id: 7, status: "snapshot_taken" });
+  assert.equal(s.id, "sq-1");
+  s = applySideQuestionEvent(s, { seq: 2, kind: "snapshot_taken", at: "2026-01-01T00:00:00Z" });
   assert.equal(s.phase, "thinking");
 });
 
 test("answer_done lands the answer text", () => {
   const s = applySideQuestionEvent(
-    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: 7 },
-    { event: "answer_done", id: 7, status: "answered", answer: "42" },
+    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: "sq-1" },
+    { seq: 3, kind: "answer_done", answer: "42", at: "2026-01-01T00:00:01Z" },
   );
   assert.equal(s.phase, "answered");
   assert.equal(s.answer, "42");
@@ -23,47 +26,34 @@ test("answer_done lands the answer text", () => {
 
 test("terminal frames carry their reason", () => {
   const failed = applySideQuestionEvent(
-    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: 1 },
-    {
-      event: "failed",
-      id: 1,
-      status: "failed",
-      error: "no provider",
-    },
+    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: "sq-2" },
+    { seq: 3, kind: "failed", error: "no provider", at: "2026-01-01T00:00:01Z" },
   );
   assert.equal(failed.phase, "failed");
   assert.equal(failed.error, "no provider");
 
   const timedOut = applySideQuestionEvent(
-    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: 1 },
-    {
-      event: "timed_out",
-      id: 1,
-      status: "timed_out",
-    },
+    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: "sq-2" },
+    { seq: 3, kind: "timed_out", at: "2026-01-01T00:00:01Z" },
   );
   assert.equal(timedOut.phase, "timed_out");
 
   const cancelled = applySideQuestionEvent(
-    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: 1 },
-    {
-      event: "cancelled",
-      id: 1,
-      status: "cancelled",
-    },
+    { ...IDLE_SIDE_QUESTION, phase: "thinking", id: "sq-2" },
+    { seq: 3, kind: "cancelled", at: "2026-01-01T00:00:01Z" },
   );
   assert.equal(cancelled.phase, "cancelled");
   assert.equal(cancelled.error, null);
 });
 
 test("a terminal state never regresses on late progress frames", () => {
-  const answered = { phase: "answered", id: 3, answer: "done", error: null };
-  const s = applySideQuestionEvent(answered, { event: "started", id: 3, status: "started" });
+  const answered = { phase: "answered", id: "sq-3", answer: "done", error: null };
+  const s = applySideQuestionEvent(answered, { seq: 4, kind: "started", at: "2026-01-01T00:00:02Z" });
   assert.equal(s, answered);
 });
 
-test("unknown event names are ignored (forward compatibility)", () => {
-  const s = applySideQuestionEvent(IDLE_SIDE_QUESTION, { event: "mystery", id: 9, status: "started" });
+test("unknown event kinds are ignored (forward compatibility)", () => {
+  const s = applySideQuestionEvent(IDLE_SIDE_QUESTION, { seq: 1, kind: "mystery", at: "2026-01-01T00:00:00Z" });
   assert.equal(s, IDLE_SIDE_QUESTION);
 });
 

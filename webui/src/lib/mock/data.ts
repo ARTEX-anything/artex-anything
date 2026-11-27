@@ -1554,7 +1554,8 @@ export function conversationStop(convID: number): void {
 export type MockSideqStatus = "started" | "snapshot_taken" | "answered" | "failed" | "timed_out" | "cancelled";
 
 export interface MockSideQuestion {
-  id: number;
+  /** Wire id, matching the server's string request ids ("sq-N" here). */
+  id: string;
   parentKey: string;
   question: string;
   status: MockSideqStatus;
@@ -1563,12 +1564,12 @@ export interface MockSideQuestion {
   createdAt: number;
 }
 
-export const sideQuestions = new Map<number, MockSideQuestion>();
+export const sideQuestions = new Map<string, MockSideQuestion>();
 let sideqSeq = 0;
 
 export function sideQuestionCreate(parentKey: string, question: string): MockSideQuestion {
   sideqSeq += 1;
-  const id = 900 + sideqSeq;
+  const id = `sq-${sideqSeq}`;
   const req: MockSideQuestion = {
     id,
     parentKey,
@@ -1592,7 +1593,7 @@ export function sideQuestionCreate(parentKey: string, question: string): MockSid
   return req;
 }
 
-export function sideQuestionCancel(id: number): void {
+export function sideQuestionCancel(id: string): void {
   const req = sideQuestions.get(id);
   if (!req) throw new Error(`side question not found: ${id}`);
   if (req.status === "answered" || req.status === "failed" || req.status === "timed_out") return;

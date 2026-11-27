@@ -31,7 +31,7 @@ export function useSideQuestions(parent: SideQuestionParent | null): UseSideQues
   const [state, setState] = React.useState<SideQuestionState>(IDLE_SIDE_QUESTION);
   const esRef = React.useRef<EventSource | null>(null);
   const mockRef = React.useRef<MockStreamHandle | null>(null);
-  const idRef = React.useRef<number | null>(null);
+  const idRef = React.useRef<string | null>(null);
   // Parent identity for effect re-runs: asking about a different channel
   // closes the old question's stream and resets the panel.
   const parentKey = parent ? `${parent.type}:${parent.task_id ?? ""}:${parent.id}` : null;
@@ -50,13 +50,13 @@ export function useSideQuestions(parent: SideQuestionParent | null): UseSideQues
   }, [closeStream]);
 
   const openStream = React.useCallback(
-    (id: number) => {
+    (id: string) => {
       closeStream();
       const handleFrame = (raw: unknown) => {
         let e: SideQuestionStreamEvent;
         try {
           e = raw as SideQuestionStreamEvent;
-          if (typeof e.event !== "string") return;
+          if (typeof e.kind !== "string") return;
         } catch {
           return;
         }
@@ -87,8 +87,9 @@ export function useSideQuestions(parent: SideQuestionParent | null): UseSideQues
       api
         .sideQuestionCreate({ parent, question: q })
         .then((r) => {
-          idRef.current = r.id;
-          openStream(r.id);
+          idRef.current = r.request.id;
+          setState({ phase: "thinking", id: r.request.id, answer: null, error: null });
+          openStream(r.request.id);
         })
         .catch((e: unknown) => {
           setState({ phase: "failed", id: null, answer: null, error: (e as Error).message });
