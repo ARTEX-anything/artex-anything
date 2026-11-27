@@ -43,7 +43,11 @@ The graph is the deliverable: findings anchored to facts with evidence links,
 deduplicated, queryable.
 
 - Security posture sweep across a fleet of hosts/repos — one intent per host,
-  a scanner or checklist command as the prover.
+  a scanner or checklist command as the prover. Shipped example:
+  [`examples/repo-audit`](../examples/repo-audit) — six parallel audit
+  dimensions with `file:line`-cited findings and a deterministic
+  `audit-check` prover that validates every citation against the files on
+  disk.
 - Compliance mapping — one intent per control per system, judge prover
   against the control rubric, findings report the gaps.
 - Dependency/license/CVE audit of a large monorepo or an organization's

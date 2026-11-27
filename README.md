@@ -159,6 +159,20 @@ artex verify -pack my-pack -level 2 -workdir /srv/target   # acceptance gate:
 Pack authoring: [docs/design/01-pack-spec.md](docs/design/01-pack-spec.md),
 [docs/guides/wizard.md](docs/guides/wizard.md).
 
+**Shipped packs:**
+
+- [`examples/dev`](examples/dev) — **software-dev**: the bugfix campaign and
+  few-shot exemplar. The target repository's own test suite is the acceptance
+  oracle (`command` + `test-parser` provers with fail-to-pass baselines); the
+  bundled `testdata/tinyrepo` fixture gives a golden run real work.
+- [`examples/repo-audit`](examples/repo-audit) — **repository audit**: the
+  flagship broad-audit example. Six audit dimensions run as parallel worker
+  intents (the manifest, not a hardcoded six, defines them); every fact and
+  finding carries `file:line` citations, and acceptance is fully
+  deterministic — the `audit-check` command prover validates the report
+  structure and each citation against the files on disk. Pack-validation
+  gated in CI (`TestValidateRepoAuditPack`).
+
 ## The four structural claims — and what proves them
 
 Every claim here is pinned by a test in the repo; run `scripts/verify.sh` to see them pass.
@@ -175,7 +189,16 @@ Every claim here is pinned by a test in the repo; run `scripts/verify.sh` to see
    and, with numbers, `TestSoakHundredIntents`: a 100-intent campaign
    (4 workers) settles `goal_met` in 26 planner wakes with wake size
    3549 B → 4908 B; the test fails CI if the last wake exceeds the first by
-   more than a constant, so an O(N) leak cannot land.
+   more than a constant, so an O(N) leak cannot land. Cold-graph digesting
+   extends the bound to graph depth: past the fold threshold the oldest
+   facts fold into digest nodes (deterministic condensed summaries + covered
+   id range; the raw facts stay in the graph as `archived` evidence, never
+   deleted), the overview lists digests with honest totals, and
+   `expand_digest(id)` restores verbatim on demand — no LLM summarization.
+   *Proof:* `TestDigestFoldArchivesBeyondWindow`,
+   `TestExpandDigestReturnsCoveredFacts`, `TestOverviewBoundedWithDigests`,
+   `TestSoakGraphStaysBelowFoldThreshold` (below the threshold the engine is
+   byte-identical to pre-digest).
 
 2. **Verification-gated termination.** With the pack's `autoProve` declared
    (the dev pack does), a goal closes only on a passing prover verdict — a
@@ -234,9 +257,9 @@ claim — first run plus up to two retries, 1s/3s backoff; terminal classes
 never retried; kill/pause/cancel win over retry).
 
 Mechanisms, file-level pointers, the ceiling analysis, and the roadmap
-(metering landed — with the input-unreported caveat; model routing, token
-budgets, retry, and boot auto-resume landed; cold-graph digesting still
-planned): [docs/positioning.md](docs/positioning.md).
+(all four ceiling-raisers landed: metering — with the input-unreported
+caveat marked —, model routing, token budgets, and cold-graph digesting;
+retry and boot auto-resume landed): [docs/positioning.md](docs/positioning.md).
 
 ## MCP & agent tooling
 

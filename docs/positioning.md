@@ -94,6 +94,15 @@ debounce drain window, not by a fixed constant. Breadth-independence comes
 from the per-event cap (a one-line summary) and the overview windows, not from
 a hard event-count cap.
 
+**Depth, not just breadth:** capping alone would let facts older than the
+window silently vanish from the planner's view on long campaigns. Cold-graph
+digesting closes that: past the fold threshold, the oldest facts fold into
+digest nodes (deterministic condensed summaries + covered id range; the raw
+facts stay in the graph as `archived` evidence, never deleted), the overview
+lists digests with honest totals, and `expand_digest(id)` restores verbatim
+on demand. No LLM summarization — a deliberate v1 simplification vs ARTEX's
+LLM-folded digests — so the fold is testable without a provider.
+
 **Pinned by:** `TestOverviewWindowsTotalsAndCoverage` (window caps with
 honest totals), `TestPoisonedConclusionDemotedInWakeMessage`,
 `TestTimestampLivesInUserTurnNotSystemPrompt` (byte-stable system prompts →
@@ -102,6 +111,11 @@ prompt-cache stability across wakes) — and now **with numbers**:
 provider) to `goal_met` in 26 planner wakes in ~25s, and fails if the last
 wake's prompt size exceeds the first by more than a constant (measured:
 3549 B → 4908 B). The O(1)-in-breadth claim is a CI assertion, not prose.
+Digesting: `TestDigestFoldArchivesBeyondWindow` (fold archives, evidence
+kept), `TestExpandDigestReturnsCoveredFacts` (verbatim restore),
+`TestOverviewBoundedWithDigests` (overview stays bounded once digests
+exist), `TestSoakGraphStaysBelowFoldThreshold` (below the threshold the
+engine is byte-identical to pre-digest — the fold never fires spuriously).
 
 ### 2.2 Verification-gated termination
 
@@ -288,13 +302,13 @@ Status per the actual code (Nov 2026), not ambition:
 | **Model routing** | **LANDED** | precedence pack `roles[].model` → `ARTEX_WORKER_MODEL` → host; per-model provider instances dispatched by the same role context usage attribution reads (`engine/loop/routing.go`); a broken override falls back to the host provider; planner/main/judge keep the host model (judge also keeps its per-prover binding, `ProverSpec.Model`) |
 | **Budgets / cost caps** | **LANDED** | `tuning.budgetTokens` caps cumulative spend (output + reported input; cache-read is a subset of input, not double-counted): worker claims gate at the boundary, the planner gets one prove-or-wrap-up round (stall floor suspended), then the run settles the distinct `budget_exhausted` terminal with a journal row carrying spent/limit — unless the wrap-up round proves the goals, which still settles `goal_met`. `ARTEX_MAX_ROUNDS` (server default 200; the engine CLI default stays 25) bounds planner rounds for campaigns |
 | **Provider-failure retry** | **LANDED** | transient classes (model_error, transport death, empty-completed-no-work) retried to a cap of 3 total attempts per claim (first run + up to two retries; 1s/3s backoff); terminal classes never retried; control causes (kill/pause/cancel) win over retry; retry warning rows in the ledger (`engine/loop/worker.go` `maxIntentAttempts`, `engine/loop/retry_test.go`) |
-| **Cold-graph digesting** | **PLANNED (wave-2)** | `digest` is a reserved node kind and `expand_digest` a reserved-but-unregistered tool with no backing store (`engine/graphtools/tools.go`); ARTEX's `agent/coldgraph.go` maps to a not-yet-built `engine/digest` (`docs/design/02-architecture.md` port map). Would compress long graphs for planner wakes beyond the current fixed windows |
+| **Cold-graph digesting** | **LANDED** | when confirmed facts exceed the overview's facts window plus the fold batch (`DigestBatchSize` = 50, `engine/graphtools/digest.go`), the loop folds the oldest facts beyond the window into a `digest` node — a condensed summary line list plus the covered id range — and marks them `archived` (origin and evidence are never deleted; `node_detail` and coverage still see them). The overview lists digests with honest totals; `expand_digest(id)` restores the covered facts verbatim on demand. The fold is **deterministic — no LLM summarization** (a deliberate v1 simplification vs ARTEX's LLM-folded digests; same output every run, testable without a provider). It runs once per planner round after the wake (`engine/loop/loop.go` step 6.5) and is a no-op below the threshold, so small graphs stay byte-identical |
 
-Sequencing logic, now mostly executed: metering (landed, with the
-input-unreported caveat marked) → budgets (landed: the fixed floor is a
-bounded risk, not an unbounded one) → routing (landed: cuts per-call cost on
-the bulk of spend, the worker sessions) → digesting (planned, wave-2: raises
-the breadth ceiling further).
+Sequencing logic, now fully executed except what remains open: metering
+(landed, with the input-unreported caveat marked) → budgets (landed: the
+fixed floor is a bounded risk, not an unbounded one) → routing (landed: cuts
+per-call cost on the bulk of spend, the worker sessions) → digesting
+(landed: the overview stays bounded in graph *depth*, not just breadth).
 
 ---
 
