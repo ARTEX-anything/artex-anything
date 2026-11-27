@@ -415,29 +415,13 @@ func proverNameOf(a *Answers) string {
 	return a.Goal.ProverKind
 }
 
-func rolesFromAnswers(a *Answers, proverName string) []pack.RoleSpec {
+func rolesFromAnswers(_ *Answers, _ string) []pack.RoleSpec {
+	// Graph tools only: pack cli tools (including run_prover) attach via
+	// their tools[].roles scoping — role tool lists listing them would be
+	// runtime no-ops, and Validate rejects that.
 	plannerBase := []string{"graph_overview", "set_goals", "add_intent", "prove_goal", "node_detail", "list_facts"}
-	workerBase := []string{"insert_entities", "record_fact", "report_finding", "node_detail", "search_all_worker_traces"}
+	workerBase := []string{"insert_entities", "record_fact", "report_finding", "node_detail"}
 	mainBase := []string{"graph_overview", "list_facts", "node_detail"}
-
-	proverCmdTool := proverNeedsCommand(a.Goal.ProverKind)
-
-	for _, t := range a.Tools {
-		for _, r := range t.Roles {
-			switch r {
-			case "planner":
-				plannerBase = append(plannerBase, t.Name)
-			case "worker":
-				workerBase = append(workerBase, t.Name)
-			case "main":
-				mainBase = append(mainBase, t.Name)
-			}
-		}
-	}
-	if proverCmdTool {
-		plannerBase = append(plannerBase, proverToolName)
-		workerBase = append(workerBase, proverToolName)
-	}
 
 	prompt := func(role string) string { return "prompts/" + rolePromptFiles[role] }
 	return []pack.RoleSpec{
@@ -673,7 +657,7 @@ func buildPromptView(a *Answers, lang, proverName, proverDesc string) promptView
 		return strings.Join(names, ", ")
 	}
 	planner := "`graph_overview`, `set_goals`, `add_intent`, `prove_goal`, `node_detail`, `list_facts`"
-	worker := "`insert_entities`, `record_fact`, `report_finding`, `node_detail`, `search_all_worker_traces`"
+	worker := "`insert_entities`, `record_fact`, `report_finding`, `node_detail`"
 	main := "`graph_overview`, `list_facts`, `node_detail`"
 	if extra := toolList("planner"); extra != "" {
 		planner += ", " + extra

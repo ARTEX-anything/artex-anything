@@ -221,10 +221,13 @@ func TestGeneratedPackYAMLShape(t *testing.T) {
 		if len(req) != 2 || req[0] != "title" || req[1] != "severity" {
 			t.Errorf("finding required: %v", req)
 		}
-		var runProver *pack.ToolSpec
+		var runProver, runSuite *pack.ToolSpec
 		for i := range p.Tools {
-			if p.Tools[i].Name == "run_prover" {
+			switch p.Tools[i].Name {
+			case "run_prover":
 				runProver = &p.Tools[i]
+			case "run_suite":
+				runSuite = &p.Tools[i]
 			}
 		}
 		if runProver == nil {
@@ -233,20 +236,25 @@ func TestGeneratedPackYAMLShape(t *testing.T) {
 		if runProver.Kind != "cli" || !eqStr(runProver.Roles, []string{"planner", "worker"}) {
 			t.Errorf("run_prover: %+v", runProver)
 		}
+		// Role tool lists bind GRAPH tools only; cli tools (run_prover,
+		// run_suite) attach through their tools[].roles scoping — a cli name
+		// in a role list is rejected by Validate and a runtime no-op.
 		planner, _ := p.RoleByKey("planner")
-		if !containsStr(planner.Tools, "run_prover") || !containsStr(planner.Tools, "run_suite") ||
-			!containsStr(planner.Tools, "list_facts") || !containsStr(planner.Tools, "prove_goal") {
+		if !containsStr(planner.Tools, "list_facts") || !containsStr(planner.Tools, "prove_goal") {
 			t.Errorf("planner tools: %v", planner.Tools)
 		}
 		worker, _ := p.RoleByKey("worker")
-		for _, want := range []string{"insert_entities", "record_fact", "report_finding", "node_detail", "search_all_worker_traces", "run_prover", "run_suite"} {
+		for _, want := range []string{"insert_entities", "record_fact", "report_finding", "node_detail"} {
 			if !containsStr(worker.Tools, want) {
 				t.Errorf("worker tools missing %q: %v", want, worker.Tools)
 			}
 		}
 		main, _ := p.RoleByKey("main")
-		if !eqStr(main.Tools, []string{"graph_overview", "list_facts", "node_detail", "inspect_dashboard"}) {
+		if !eqStr(main.Tools, []string{"graph_overview", "list_facts", "node_detail"}) {
 			t.Errorf("main tools: %v", main.Tools)
+		}
+		if runSuite == nil || runSuite.Kind != "cli" || !containsStr(runSuite.Roles, "worker") {
+			t.Errorf("run_suite tool (roles-scoped): %+v", runSuite)
 		}
 		if len(p.Guard.Rules) != 4 || p.Guard.Rules[0].Action != "deny" || p.Guard.Rules[3].Action != "ask" {
 			t.Errorf("guard rules: %+v", p.Guard.Rules)

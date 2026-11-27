@@ -44,6 +44,27 @@ else
     echo "    skipped (git unavailable or not a work tree)"
 fi
 
+echo "==> embedded UI staging freshness"
+# The embedui build embeds internal/server/webui/dist — a STAGED COPY of
+# webui/dist (scripts/build.sh refreshes it before building). A stale staged
+# copy ships an old UI from a fresh binary with zero test failures — exactly
+# the class of mistake a gate exists to catch. Compare the export's
+# chunk manifest: any drift means the staging is behind webui/dist.
+if [ -d webui/dist/_next ] && [ -d internal/server/webui/dist/_next ]; then
+    if ! diff -q \
+        <(cd webui/dist && find _next/static/chunks -name '*.js' | sort) \
+        <(cd internal/server/webui/dist && find _next/static/chunks -name '*.js' | sort) >/dev/null; then
+        echo "internal/server/webui/dist is stale relative to webui/dist" >&2
+        echo "re-stage it: rm -rf internal/server/webui/dist && cp -r webui/dist internal/server/webui/dist" >&2
+        echo "(or just run scripts/build.sh, which stages before building)" >&2
+        fail=1
+    else
+        echo "    fresh"
+    fi
+else
+    echo "    skipped (webui/dist or staged copy not built yet)"
+fi
+
 echo "==> gofmt"
 unformatted="$(gofmt -l .)"
 if [ -n "$unformatted" ]; then
