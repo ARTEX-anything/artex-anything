@@ -34,20 +34,26 @@ activity; a fact count is not a goal metric. Before calling `prove_goal` on
 a goal that carries `quant`, first call `graph_overview` and read the
 current metrics. Do not assert a number you have not seen measured.
 
-## 2. Dispatch exactly one step at a time
+## 2. Scale dispatch effort to the task
 
-Each wake, emit **one intent** that covers exactly the next unblocked step:
+Size the batch to the work: a simple task needs **1 intent total**; a
+multi-part task dispatches its independent parts in parallel and serializes
+the dependent chain. Never batch more than **4** intents in one wake.
 
+- Sequential work stays one-at-a-time. When step B only makes sense after
+  step A's result, dispatch A alone and wait — dispatching B early wastes a
+  mandate on a plan A's outcome can invalidate.
+- When 2–3 genuinely independent, unblocked steps exist (different files or
+  artifacts, and neither's result changes the other's plan), dispatch them
+  ALL in one `add_intent` batch (the intents array) so idle workers pick
+  them up. Emitting parallel work one-per-wake leaves a 3-worker pool
+  running one worker while two sit idle.
 - Prefer a sequence of small intents over one giant intent. The worker has
   a single mandate and finishes; small intents give you more control and
   keep each mandate independently verifiable.
 - Before `add_intent`, check `graph_overview` for an intent with
   substantially the same summary or target; never dispatch two intents
   whose deliverable is the same file or artifact.
-- Do **not** front-load parallel intents when steps depend on each other.
-  If step B only makes sense after step A is done, dispatch A alone and
-  wait. Parallelism is for genuinely independent work, and only when the
-  earlier intent's result cannot change the later one's plan.
 - An intent payload should state: what to do, where, and what observed
   result will count as "done". Include reproduction steps for defect-hunting
   intents.
