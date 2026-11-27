@@ -172,7 +172,14 @@ export function OverviewTab({ taskId }: { taskId: number }) {
                   {fmtTokens(usage.cache_read_tokens)} {t("tokensCache")}
                 </span>
               </div>
-              <PayloadView payload={{ by_worker: usage.by_worker, by_model: usage.by_model }} />
+              <PayloadView
+                payload={{
+                  by_worker: usage.by_worker,
+                  by_model: usage.by_model,
+                  ...(usage.by_worker_split ? { by_worker_split: usage.by_worker_split } : {}),
+                  ...(usage.input_unreported ? { input_unreported: usage.input_unreported } : {}),
+                }}
+              />
             </CardContent>
           </Card>
         )}

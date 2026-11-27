@@ -79,6 +79,21 @@ fi
 echo "==> go vet ./..."
 go vet ./...
 
+echo "==> staticcheck (when installed)"
+# CI runs staticcheck repo-wide; locally it is opt-in so the gate works on
+# machines without the tool installed. `go install honnef.co/go/tools/cmd/staticcheck@latest`
+if command -v staticcheck >/dev/null 2>&1; then
+    staticcheck ./...
+else
+    if [ -x "$(go env GOPATH)/bin/staticcheck.exe" ]; then
+        "$(go env GOPATH)/bin/staticcheck.exe" ./...
+    elif [ -x "$(go env GOPATH)/bin/staticcheck" ]; then
+        "$(go env GOPATH)/bin/staticcheck" ./...
+    else
+        echo "    skipped (staticcheck not installed)"
+    fi
+fi
+
 echo "==> go build ./..."
 go build ./...
 

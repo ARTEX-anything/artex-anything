@@ -166,12 +166,23 @@ export interface StreamEvent extends Omit<Event, "kind"> {
 
 // ── Usage ─────────────────────────────────────────────────────────────────────
 
+export interface TokenSplit {
+  input: number;
+  output: number;
+  cache_read: number;
+}
+
 export interface UsageTotals {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
   by_worker: Record<string, number>;
   by_model: Record<string, number>;
+  // Per-role input/output/cache-read breakdown (landed with honest
+  // metering). Optional: absent from ledgers predating the split.
+  by_worker_split?: Record<string, TokenSplit>;
+  // Rows whose provider never reported input tokens (unknown, not free).
+  input_unreported?: number;
 }
 
 export interface TaskUsageResponse extends UsageTotals {}
