@@ -8,10 +8,12 @@ import {
   ChevronRight,
   Compass,
   Flag,
+  Hand,
   MessageSquare,
   ShieldAlertIcon,
   Trash2,
   UserIcon,
+  Users,
   Wrench,
 } from "lucide-react";
 import { useLocale, useTranslations } from "next-intl";
@@ -102,6 +104,7 @@ type Group =
   | { type: "user"; key: number; step: TranscriptEvent; intent?: boolean }
   | { type: "answer"; key: number; step: TranscriptEvent }
   | { type: "round"; key: number; label: string }
+  | { type: "system"; key: number; worker: string; label: string; kind: string }
   | { type: "approval"; key: number; step: TranscriptEvent }
   | { type: "tool"; key: number; worker: string; use?: TranscriptEvent; result?: TranscriptEvent }
   | { type: "msg"; key: number; worker: string; steps: TranscriptEvent[] };
@@ -119,6 +122,14 @@ function groupSteps(steps: TranscriptEvent[]): Group[] {
       // human turn OR the engine-generated intent leading a worker session —
       // both are right-aligned bubbles; `intent` swaps in a target icon.
       out.push({ type: "user", key: s.id, step: s, intent: s.kind === "intent" });
+      continue;
+    }
+    if (s.kind === "claim" || (s.kind === "result" && s.worker === "engine")) {
+      // system rows: a worker claiming an intent from the frontier (claim,
+      // node_id = the intent) and the engine's run-start marker (worker pool
+      // startup, journalled as worker="engine", kind="result"). Metadata-grade
+      // lines — kept out of the answer/tool flow.
+      out.push({ type: "system", key: s.id, worker: s.worker ?? "", label: s.summary, kind: s.kind });
       continue;
     }
     if (s.kind === "result") {
@@ -195,6 +206,24 @@ function ApprovalCard({ step }: { step: TranscriptEvent }) {
         </Badge>
       </div>
       <p className="mt-1 truncate font-mono text-muted-foreground">{step.summary}</p>
+    </div>
+  );
+}
+
+// SystemLine renders a subtle metadata row: a worker's claim on an intent
+// (kind="claim", summary "claimed intent #X: …") or the engine's run-start
+// marker (worker "engine", kind "result" — the worker-pool startup line).
+// Styled like the round divider family — quiet system noise, no expand body.
+function SystemLine({ group, showWorker }: { group: Extract<Group, { type: "system" }>; showWorker?: boolean }) {
+  const t = useTranslations("transcript");
+  const isClaim = group.kind === "claim";
+  const Icon = isClaim ? Hand : Users;
+  return (
+    <div className="my-1 flex items-center gap-2 text-[10px] text-muted-foreground">
+      <Icon className="size-3 shrink-0" />
+      {showWorker && <span className={chip(group.worker)}>{group.worker}</span>}
+      {isClaim && <span className="shrink-0 font-medium">{t("kinds.claim")}</span>}
+      <span className="min-w-0 flex-1 truncate">{group.label}</span>
     </div>
   );
 }
@@ -430,6 +459,8 @@ function ExecView({
             <span className="h-px flex-1 bg-border" />
           </div>
         );
+      case "system":
+        return <SystemLine key={`s${g.key}`} group={g} showWorker={showWorker} />;
       case "user":
         return <UserRow key={`u${g.key}`} step={g.step} intent={g.intent} provider={provider} />;
       case "answer":

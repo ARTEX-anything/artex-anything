@@ -46,6 +46,21 @@ test("isIntentRow matches the intent's node_id in decimal-string form", () => {
   assert.ok(!isIntentRow(row({}), 42));
 });
 
+test("isIntentRow admits claim rows so intent channels show their pickup line", () => {
+  // a worker's claim on intent 42 (node_id = the intent id) lands in that
+  // intent's channel; the node_id filter is kind-agnostic by design.
+  assert.ok(isIntentRow(row({ node_id: "42", worker: "worker-1", kind: "claim" }), 42));
+  assert.ok(!isIntentRow(row({ node_id: "43", worker: "worker-2", kind: "claim" }), 42));
+  // task-level system rows (no node_id) never leak into intent channels
+  assert.ok(!isIntentRow(row({ worker: "engine", kind: "claim" }), 42));
+});
+
+test("isMainChatRow keeps the seeded task-goal opener row", () => {
+  // the server journals the task goal as the FIRST main-chat row at creation
+  // (worker "main", kind "user", detail = the description).
+  assert.ok(isMainChatRow(row({ worker: "main", kind: "user", summary: "the goal", detail: "long description…" })));
+});
+
 test("intent supervision gating matches the engine contract", () => {
   // pause: only a live, still-active intent
   assert.ok(intentCanPause("running", true));

@@ -121,6 +121,7 @@ export type GraphOverview = Record<string, unknown>;
 export type EventKind =
   | "round"
   | "intent"
+  | "claim"
   | "tool_use"
   | "tool_result"
   | "usage"
@@ -131,7 +132,7 @@ export type EventKind =
   | "approval"
   | "user";
 
-// Worker values: planner | main | work-N | engine (pack extras possible).
+// Worker values: planner | main | worker-N | engine (pack extras possible).
 export type Worker = "planner" | "main" | "engine" | (string & {});
 
 // One engine-loop event == one persisted activity row. `detail` is omitted

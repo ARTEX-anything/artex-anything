@@ -264,6 +264,7 @@
     "kinds": {
       "round": "Round",
       "intent": "Intent",
+      "claim": "Claimed",
       "tool_use": "Tool call",
       "tool_result": "Tool result",
       "usage": "Usage",

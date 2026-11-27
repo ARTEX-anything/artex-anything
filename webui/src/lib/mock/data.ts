@@ -74,6 +74,45 @@ export const tasks: Task[] = [
 // A short believable transcript for task 41 (the live one on the dashboard).
 export const activity41: Event[] = [
   {
+    // Seeded main-channel opener: the server journals the task goal as the
+    // FIRST main-chat row at task creation (worker "main", kind "user").
+    id: 896,
+    task_id: 41,
+    worker: "main",
+    kind: "user",
+    summary: "Audit CI pipeline for flaky tests",
+    ts: "2026-11-26T07:12:01Z",
+  },
+  {
+    // Run-start marker journalled by the engine when the worker pool spins up.
+    id: 897,
+    task_id: 41,
+    worker: "engine",
+    kind: "result",
+    summary: "worker pool started: 3 workers",
+    ts: "2026-11-26T07:12:02Z",
+  },
+  {
+    // Workers claim frontier intents in parallel — same timestamp, one claim
+    // row per intent (node_id = the intent id, so intent channels pick it up).
+    id: 898,
+    task_id: 41,
+    node_id: "i1",
+    worker: "worker-1",
+    kind: "claim",
+    summary: "claimed intent #i1: Enumerate package.json scripts and CI config",
+    ts: "2026-11-26T07:12:03Z",
+  },
+  {
+    id: 899,
+    task_id: 41,
+    node_id: "i2",
+    worker: "worker-2",
+    kind: "claim",
+    summary: "claimed intent #i2: Check test sharding config for race windows",
+    ts: "2026-11-26T07:12:03Z",
+  },
+  {
     id: 900,
     task_id: 41,
     worker: "planner",
@@ -368,6 +407,46 @@ export const tasks2: Task[] = [
 // The bugfix story, told as a transcript: survey → reproduce → patch (approval
 // gate) → verify → result (goal_met). Covers every reserved CP3 event kind.
 export const activity43: Event[] = [
+  {
+    // Seeded main-channel opener: the task goal, journalled at creation as the
+    // first main-chat row (worker "main", kind "user", detail = description).
+    id: 996,
+    task_id: 43,
+    worker: "main",
+    kind: "user",
+    summary: "Fix the flaky shard runner timeout in the CI test job",
+    detail: "Reproduce the flake, patch the runner, confirm the fix under repeated runs.",
+    ts: "2026-11-26T09:05:01Z",
+  },
+  {
+    // Engine run-start marker (worker "engine", kind "result").
+    id: 997,
+    task_id: 43,
+    worker: "engine",
+    kind: "result",
+    summary: "worker pool started: 3 workers",
+    ts: "2026-11-26T09:05:02Z",
+  },
+  {
+    // Parallel frontier claims: worker-1 and worker-2 pick up intents b-i1 and
+    // b-i2 in the same instant (node_id = the intent id → intent channels).
+    id: 998,
+    task_id: 43,
+    node_id: "b-i1",
+    worker: "worker-1",
+    kind: "claim",
+    summary: "claimed intent #b-i1: Read the shard runner and its retry logic",
+    ts: "2026-11-26T09:05:04Z",
+  },
+  {
+    id: 999,
+    task_id: 43,
+    node_id: "b-i2",
+    worker: "worker-2",
+    kind: "claim",
+    summary: "claimed intent #b-i2: Reproduce: run the flaky shard 20x and record failures",
+    ts: "2026-11-26T09:05:04Z",
+  },
   {
     id: 1000,
     task_id: 43,
