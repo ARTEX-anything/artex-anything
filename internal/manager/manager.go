@@ -96,6 +96,13 @@ type Options struct {
 	// NewProvider builds the shared LLM backend; nil → engine.ProviderFromEnv
 	// (built lazily on first use, once). Injectable for tests.
 	NewProvider func() (llm.Provider, error)
+	// Workers reads the runtime worker-pool setting fresh per engine launch
+	// (StartTask AND resumeTask) — the server wires it to the app-db
+	// settings getter. Values >0 override the pack's tuning.workers; 0 =
+	// follow the pack. Without it the manager falls back to the last
+	// StartTask override, which is stale after a server restart (a resumed
+	// run would silently shrink the pool — observed live).
+	Workers func() int
 	// OpenStore opens (and generates the schema of) one pack's database;
 	// nil → store.Open at DBPath(pack). Injectable for tests.
 	OpenStore func(packName string) (store.GraphStore, error)
@@ -554,11 +561,19 @@ type engineLaunch struct {
 // (re-checked: never two live runs for one task), and the settle goroutine
 // (canceled-status correction, settle journal row, result retention).
 func (m *Manager) launchRun(l engineLaunch) error {
-	// Worker pool: the runtime override wins; otherwise the pack's tuning
-	// (the loop falls back to its own default when the tuning value is zero).
+	// Worker pool: the live settings read wins (fresh per launch, survives
+	// server restarts), then the explicit per-call override, then the pack's
+	// tuning (the loop falls back to its own default when zero).
 	tuning := l.pack.Tuning
-	if l.workers > 0 {
-		tuning.Workers = l.workers
+	override := 0
+	if m.opts.Workers != nil {
+		override = m.opts.Workers()
+	}
+	if override <= 0 {
+		override = l.workers
+	}
+	if override > 0 {
+		tuning.Workers = override
 	}
 	pool := tuning.Workers
 	if pool <= 0 {

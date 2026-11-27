@@ -117,9 +117,17 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 		ring.append(fmt.Sprintf(format, args...))
 		sink(format, args...)
 	}
+	// The global app database (<DataDir>/app.db): runtime settings today,
+	// conversation/session tables in later stages. One handle per process,
+	// owned by the server and closed on Shutdown. It opens BEFORE the
+	// manager so the manager's per-launch workers reader can be wired to
+	// the live settings getter.
+	appdb, err := db.Open(context.Background(), filepath.Join(deps.DataDir, "app.db"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("server: opening app db: %w", err)
+	}
 	mgr := deps.Manager
 	if mgr == nil {
-		var err error
 		mgr, err = manager.New(manager.Options{
 			PacksDir:    deps.PacksDir,
 			DataDir:     deps.DataDir,
@@ -128,18 +136,17 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 			Concurrency: deps.Concurrency,
 			WorkDir:     deps.WorkDir,
 			NewProvider: deps.NewProvider,
-			Logf:        logf,
+			Workers: func() int {
+				// Fresh read per launch (ARTEX's read-per-task semantics):
+				// resumes and starts both see the current setting, including
+				// after a server restart.
+				return appdb.Workers()
+			},
+			Logf: logf,
 		})
 		if err != nil {
 			return nil, nil, fmt.Errorf("server: building manager: %w", err)
 		}
-	}
-	// The global app database (<DataDir>/app.db): runtime settings today,
-	// conversation/session tables in later stages. One handle per process,
-	// owned by the server and closed on Shutdown.
-	appdb, err := db.Open(context.Background(), filepath.Join(deps.DataDir, "app.db"))
-	if err != nil {
-		return nil, nil, fmt.Errorf("server: opening app db: %w", err)
 	}
 	// Conversations (S4b): hand the SAME app db handle to the manager (the
 	// conversation store lives in it) — one sqlite handle per process.

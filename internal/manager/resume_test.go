@@ -407,3 +407,92 @@ func TestResumeTaskGuards(t *testing.T) {
 	}
 	waitFor(t, 10*time.Second, func() bool { return m.RunOf(id2) == nil })
 }
+
+// Regression: the worker-pool size must come from the LIVE settings source
+// (Options.Workers) on every launch — including resume — not from the
+// manager's remembered last-override, which is stale after a server restart
+// (observed live: a resume after restart shrank a 5-worker pool to the
+// pack's tuning value). The pack fixture pins tuning.workers=2; the live
+// setting says 5; the resumed pool row must say 5.
+func TestResumeReadsLiveWorkersSetting(t *testing.T) {
+	ctx := context.Background()
+	packsDir := t.TempDir()
+	writeResumePackFixture(t, packsDir, "p")
+	st := storetest.New()
+
+	var taskID int64
+	main := &scriptProvider{turns: []scriptTurn{
+		{tool: "set_goals", input: `{"criteria":"the follow-up request is handled and verifiable"}`},
+		{tool: "add_intent", input: `{"summary":"handle the follow-up request"}`},
+		{text: "New goal set; engine resumes."},
+	}}
+	worker := &scriptProvider{turns: []scriptTurn{
+		{text: "Follow-up intent carried to completion; results recorded."},
+	}}
+
+	m, done := newTestManager(t, Options{
+		PacksDir: packsDir,
+		Workers:  func() int { return 5 },
+		NewProvider: func() (llm.Provider, error) {
+			return roleRouter{main: main, planner: resumePlannerScript(st, &taskID), worker: worker}, nil
+		},
+	}, map[string]store.GraphStore{"p": st})
+	defer done()
+
+	id, err := m.StartTask("p", "original outcome", "", "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID = id
+	waitFor(t, 30*time.Second, func() bool { return m.RunOf(id) == nil })
+
+	// First launch: pool row carries the live setting (5, not the pack's 2).
+	firstPool := ""
+	waitFor(t, 10*time.Second, func() bool {
+		rows, err := st.TailActivity(ctx, id, 0, 50)
+		if err != nil {
+			return false
+		}
+		for _, r := range rows {
+			if strings.Contains(r.Summary, "worker pool started") {
+				firstPool = r.Summary
+				return true
+			}
+		}
+		return false
+	})
+	if !strings.Contains(firstPool, "5 workers") {
+		t.Fatalf("first pool row = %q, want 5 workers (live setting beats pack tuning)", firstPool)
+	}
+
+	if err := m.Chat(id, "please also handle the follow-up request"); err != nil {
+		t.Fatal(err)
+	}
+	// Resumed launch: same live setting, even though no StartTask call
+	// refreshed any remembered override in between.
+	secondPool := ""
+	waitFor(t, 60*time.Second, func() bool {
+		if m.RunOf(id) == nil {
+			rows, err := st.TailActivity(ctx, id, 0, 100)
+			if err == nil {
+				for _, r := range rows {
+					if strings.Contains(r.Summary, "task resumed") {
+						if after, err2 := st.TailActivity(ctx, id, r.ID, 50); err2 == nil {
+							for _, r2 := range after {
+								if strings.Contains(r2.Summary, "worker pool started") {
+									secondPool = r2.Summary
+									return true
+								}
+							}
+						}
+					}
+				}
+			}
+			return false
+		}
+		return false
+	})
+	if !strings.Contains(secondPool, "5 workers") {
+		t.Fatalf("resumed pool row = %q, want 5 workers (live setting after restart-equivalent state)", secondPool)
+	}
+}
