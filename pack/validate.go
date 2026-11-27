@@ -20,10 +20,12 @@ import (
 // pins it against the tools graphtools actually registers.
 //
 // NOTE: the list includes reserved vocabulary the engine does not (yet)
-// register — get_worker_trace, search_all_worker_traces, list_worker_traces,
-// expand_digest (docs/design/00-domainpack.md §6) — so the reference dev
-// pack and wizard output validate against their planned toolsets. The test
-// documents that split so drift is visible in both directions.
+// register — get_worker_trace, search_all_worker_traces, list_worker_traces
+// (docs/design/00-domainpack.md §6) — so the reference dev pack and wizard
+// output validate against their planned toolsets. (expand_digest WAS in this
+// group; wave-2 promoted it to a registered tool — cold-graph digesting,
+// engine/graphtools/digest.go.) The test documents that split so drift is
+// visible in both directions.
 var ReservedEngineTools = []string{
 	"graph_overview",
 	"add_intent",
