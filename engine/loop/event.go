@@ -32,7 +32,8 @@ const (
 	EventUsage      = "usage"
 	EventResult     = "result"
 	EventSweep      = "sweep"
-	EventUser       = "user" // a human chat-message turn on a paused intent (runDetachedIntent)
+	EventDigest     = "digest" // cold-graph fold: facts archived into a digest node (loop/digest fold step)
+	EventUser       = "user"   // a human chat-message turn on a paused intent (runDetachedIntent)
 	EventHint       = "hint"
 	EventWarning    = "warning"
 	EventError      = "error"

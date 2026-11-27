@@ -16,10 +16,11 @@ type overviewCaps struct {
 	recentDone  int
 	facts       int
 	findings    int
+	digests     int
 }
 
 func (g *GraphTools) caps() overviewCaps {
-	c := overviewCaps{openIntents: 30, recentDone: 12, facts: 20, findings: 10}
+	c := overviewCaps{openIntents: 30, recentDone: 12, facts: 20, findings: 10, digests: DigestsWindowCap}
 	oc := g.pack.Tuning.OverviewCaps
 	if oc.OpenIntents > 0 {
 		c.openIntents = oc.OpenIntents
@@ -32,6 +33,9 @@ func (g *GraphTools) caps() overviewCaps {
 	}
 	if oc.Findings > 0 {
 		c.findings = oc.Findings
+	}
+	if oc.Digests > 0 {
+		c.digests = oc.Digests
 	}
 	return c
 }
@@ -101,19 +105,26 @@ func (g *GraphTools) overviewJSON(ctx context.Context) (map[string]any, error) {
 	out["done_intents_total"] = len(done)
 
 	// Facts: newest window; the origin fact is structural (it is shown under
-	// "task") and stays out of the fact window and total.
-	facts, err := g.st.ListByKind(ctx, g.taskID, kindFact, 1000)
+	// "task") and stays out of the fact window and total. Facts folded into
+	// digests (state archived — cold-graph digesting, digest.go) leave the
+	// individual window but STAY in the honest total: they exist as evidence,
+	// and the digests window below is their listing.
+	facts, err := g.st.ListByKind(ctx, g.taskID, kindFact, factScanLimit)
 	if err != nil {
 		return nil, err
 	}
 	sortNodesDesc(facts)
 	var recentFacts []engine.Node
-	factsTotal := 0
+	factsTotal, archivedFacts := 0, 0
 	for _, n := range facts {
 		if n.State == stateOrigin || n.Origin == originOrigin {
 			continue
 		}
 		factsTotal++
+		if n.State == stateArchived {
+			archivedFacts++
+			continue
+		}
 		if len(recentFacts) < caps.facts {
 			recentFacts = append(recentFacts, n)
 		}
@@ -124,6 +135,36 @@ func (g *GraphTools) overviewJSON(ctx context.Context) (map[string]any, error) {
 	}
 	out["recent_facts"] = fItems
 	out["facts_total"] = factsTotal
+	out["facts_archived_in_digests"] = archivedFacts
+
+	// Digests: the cold-graph fold's listing (one entry per digest node with
+	// its covered id range, replacing the archived facts it covers). Capped
+	// window + honest total like every other section; digests beyond the
+	// window stay reachable via expand_digest by id.
+	digests, err := g.st.ListByKind(ctx, g.taskID, kindDigest, factScanLimit)
+	if err != nil {
+		return nil, err
+	}
+	sortNodesDesc(digests)
+	dItems := make([]map[string]any, 0, caps.digests)
+	for _, n := range head(digests, caps.digests) {
+		m := map[string]any{"id": n.ID}
+		if from, ok := n.Payload["covered_from"]; ok {
+			m["covered_from"] = from
+		}
+		if to, ok := n.Payload["covered_to"]; ok {
+			m["covered_to"] = to
+		}
+		if c, ok := n.Payload["covered_count"]; ok {
+			m["covered_count"] = c
+		}
+		if s, ok := n.Payload["summary"].(string); ok {
+			m["summary"] = digestPreview(s)
+		}
+		dItems = append(dItems, m)
+	}
+	out["digests"] = dItems
+	out["digests_total"] = len(digests)
 
 	// Findings: highest-value products — newest window with total.
 	findings, err := g.st.ListByKind(ctx, g.taskID, kindFinding, 1000)

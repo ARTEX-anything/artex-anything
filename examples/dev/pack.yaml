@@ -68,7 +68,7 @@ roles:
     kind: planner
     prompt: prompts/planner.md
     tools: [graph_overview, set_goals, add_intent, prove_goal, list_facts, node_detail,
-            get_worker_output]
+            get_worker_output, expand_digest]
     maxTurns: 40
     phases:
       - {name: triage, tools: [graph_overview, list_facts, node_detail]}

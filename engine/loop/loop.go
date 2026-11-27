@@ -953,6 +953,29 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 		s.logf("planner round %d failed: %v", *rounds, err)
 	}
 
+	// 6.5 Cold-graph digesting (wave-2): fold the oldest facts beyond the
+	// overview's fact window into digest nodes so the capped windows never
+	// silently hide history. Loop-owned (folding writes state) and
+	// deterministic — graphtools.FoldColdFacts is a no-op below the fold
+	// threshold (facts_total <= caps.facts + DigestBatchSize) and once the
+	// beyond-window tail is fully digested, so small graphs — e.g. the soak's
+	// single evidence fact — are untouched. A fold failure is maintenance
+	// breakage, never planning breakage: log and continue; the next wake
+	// retries.
+	if fold, err := s.gt.FoldColdFacts(ctx, int64(*rounds)); err != nil {
+		s.logf("digest fold failed: %v", err)
+	} else if fold.Folded > 0 {
+		s.logf("digest fold: archived %d facts into digest #%d", fold.Folded, fold.DigestID)
+		summary := fmt.Sprintf("cold-graph digest: archived facts #%d…#%d into digest #%d (%d facts, round %d)",
+			fold.FromID, fold.ToID, fold.DigestID, fold.Folded, *rounds)
+		if id := s.appendActivityRow(ctx, fold.DigestID, "engine", EventDigest, "", summary, ""); id != 0 {
+			s.emit(Event{
+				ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+				Kind: EventDigest, Worker: "engine", NodeID: fold.DigestID, Summary: summary,
+			})
+		}
+	}
+
 	// 7. Post-round settle check: goal met → done (also the wrap-up round's
 	// proving outcome); planner added nothing and nothing is running →
 	// goalless done (avoids idling until the next heartbeat just to notice

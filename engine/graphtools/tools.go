@@ -72,8 +72,8 @@ func (g *GraphTools) toolsForRole(key string) []tool.CoreTool {
 // allTools constructs a fresh tool set. origin is the role key stamped on
 // nodes the role creates (engine.Node.Origin: "origin", "human", role key).
 // The registered set is the engine-facing half of pack.ReservedEngineTools;
-// the reserved-but-unregistered remainder (worker traces, digest expansion)
-// has no backing store in this engine and is warned at binding time.
+// the reserved-but-unregistered remainder (worker traces) has no backing
+// store in this engine and is warned at binding time.
 func (g *GraphTools) allTools(origin string) map[string]tool.CoreTool {
 	return map[string]tool.CoreTool{
 		"set_goals":         g.setGoalsTool(origin),
@@ -86,6 +86,7 @@ func (g *GraphTools) allTools(origin string) map[string]tool.CoreTool {
 		"node_detail":       g.nodeDetailTool(),
 		"list_facts":        g.listFactsTool(),
 		"get_worker_output": g.workerOutputTool(),
+		"expand_digest":     g.expandDigestTool(),
 	}
 }
 
@@ -1011,8 +1012,9 @@ func (g *GraphTools) graphOverviewTool() tool.CoreTool {
 	schema := map[string]any{"type": "object", "properties": map[string]any{}}
 	return tool.Build(tool.Spec{
 		Name: "graph_overview",
-		Description: "Distilled situational snapshot: task, goals, open/running/done intents, recent facts and findings, coverage metric. " +
-			"Lists are capped windows with honest totals — a short list never means 'nothing else exists'.",
+		Description: "Distilled situational snapshot: task, goals, open/running/done intents, recent facts and findings, digests covering older archived facts, coverage metric. " +
+			"Lists are capped windows with honest totals — a short list never means 'nothing else exists' " +
+			"(facts older than the recent-facts window are folded into digests; expand_digest(digest_id) lists what a digest covers).",
 		Schema:      schema,
 		ReadOnly:    alwaysReadOnly,
 		Concurrent:  alwaysReadOnly,
@@ -1119,15 +1121,18 @@ func DemoteWorkerOutput(text string) string {
 // ---------------------------------------------------------------------------
 // list_facts / get_worker_output
 //
-// The two cheap store-backed reads from the reserved vocabulary
-// (pack.ReservedEngineTools): every other reserved-but-unregistered name
-// (worker traces, expand_digest) has no backing store in this engine and
-// stays unregistered — role bindings naming it are warned per name by
-// toolsForRole instead of binding a phantom.
+// Cheap store-backed reads from the reserved vocabulary
+// (pack.ReservedEngineTools): every remaining reserved-but-unregistered name
+// (worker traces) has no backing store in this engine and stays
+// unregistered — role bindings naming it are warned per name by toolsForRole
+// instead of binding a phantom.
 
-// listFactsTool lists confirmed facts (id, state, payload), in id order,
-// capped by `limit` (default 50, max 200). The planner uses it to scan the
-// accumulated conclusions without paging node_detail per node.
+// listFactsTool lists unfolded facts (id, state, payload), in id order,
+// capped by `limit` (default 50, max 200). Facts folded into digests
+// (state archived — see digest.go) are excluded: they reach the planner via
+// the overview's digests window + expand_digest, not this flat list. The
+// planner uses it to scan the accumulated conclusions without paging
+// node_detail per node.
 func (g *GraphTools) listFactsTool() tool.CoreTool {
 	schema := map[string]any{
 		"type": "object",
@@ -1157,7 +1162,7 @@ func (g *GraphTools) listFactsTool() tool.CoreTool {
 			if limit > 200 {
 				limit = 200
 			}
-			facts, err := g.st.ListByKind(ctx, g.taskID, kindFact, limit)
+			facts, err := g.listUnarchivedFacts(ctx, limit)
 			if err != nil {
 				return errResult("list_facts: %v", err), nil
 			}

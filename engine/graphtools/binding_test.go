@@ -39,21 +39,22 @@ func (w *warnCapture) count(substr string) int {
 // invisible: the role bound fewer tools and nothing ever said so.)
 func TestToolsForRoleWarnsPerUnknownName(t *testing.T) {
 	p := testPack()
-	// Phantom names on the planner: two reserved-but-unregistered
-	// (get_worker_trace, expand_digest — no backing store in this engine) and
-	// one totally unknown. The base test pack also binds kill_work once, so
-	// the appended duplicate makes kill_work an occurrence-count case: each
-	// binding occurrence warns.
+	// Phantom names on the planner: one reserved-but-unregistered
+	// (get_worker_trace — no backing store in this engine; expand_digest was
+	// promoted to a registered tool in wave-2, see digest.go) and one totally
+	// unknown. The base test pack also binds kill_work once, so the appended
+	// duplicate makes kill_work an occurrence-count case: each binding
+	// occurrence warns.
 	for i := range p.Roles {
 		if p.Roles[i].Key == "planner" {
-			p.Roles[i].Tools = append(p.Roles[i].Tools, "get_worker_trace", "expand_digest", "kill_work")
+			p.Roles[i].Tools = append(p.Roles[i].Tools, "get_worker_trace", "kill_work")
 		}
 	}
 	w := &warnCapture{}
 	g := mustBuild(t, p, newTestStore(t), Deps{Warn: w.warn})
 
 	tools := toolNames(g.PlannerTools())
-	for _, phantom := range []string{"get_worker_trace", "expand_digest", "kill_work"} {
+	for _, phantom := range []string{"get_worker_trace", "kill_work"} {
 		for _, name := range tools {
 			if name == phantom {
 				t.Errorf("phantom binding %q leaked into the bound toolset", phantom)
