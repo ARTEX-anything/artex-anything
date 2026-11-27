@@ -153,24 +153,71 @@ func TestSSEReplayResumeAndLive(t *testing.T) {
 	stop2()
 	wg2.Wait()
 
-	// Live: a chat turn lands on the open stream.
+	// Live: a chat turn lands on the open stream. Frame accounting is
+	// ID-SET based, not count based: the stream first replays the pre-POST
+	// main backlog (which includes the task-goal seed row), and a count
+	// snapshot taken before the replay settles would misattribute replayed
+	// frames to the chat turn. Pre-POST ids bound the replay; anything
+	// outside the set after the POST must be the chat turn's own rows.
 	rec3, stop3, wg3 := f.startStream(
 		fmt.Sprintf("/api/tasks/%d/chat/stream", taskID), nil)
-	before := len(frameIDs(rec3.snapshot()))
+	rows2, err := f.stores["dev"].TailActivity(context.Background(), taskID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preIDs := map[int64]bool{}
+	preMain := map[int64]bool{}
+	for _, r := range rows2 {
+		preIDs[r.ID] = true
+		if r.Worker == "main" {
+			preMain[r.ID] = true
+		}
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	replaySettled := func() bool {
+		ids := frameIDs(rec3.snapshot())
+		for id := range preMain {
+			found := false
+			for _, fid := range ids {
+				if fid == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	for time.Now().Before(deadline) && !replaySettled() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !replaySettled() {
+		t.Fatalf("chat stream replay never delivered the pre-POST main rows")
+	}
 	res := f.do("POST", "/api/chat", fmt.Sprintf(`{"taskID":%d,"text":"hello main"}`, taskID))
 	if res.Code != http.StatusAccepted {
 		t.Fatalf("chat: %d %s", res.Code, res.Body.String())
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	var newIDs []int64
 	for time.Now().Before(deadline) {
-		ids := frameIDs(rec3.snapshot())
-		if len(ids) >= before+2 { // user row + assistant row
+		newIDs = nil
+		for _, id := range frameIDs(rec3.snapshot()) {
+			if !preIDs[id] {
+				newIDs = append(newIDs, id)
+			}
+		}
+		if len(newIDs) >= 2 { // user row + assistant row
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	// Assert the streamed rows are the main-transcript rows (user + result).
-	rows2, err := f.stores["dev"].TailActivity(context.Background(), taskID, 0, 0)
+	if len(newIDs) < 2 {
+		t.Fatalf("chat stream carried %d post-POST frames, want >= 2", len(newIDs))
+	}
+	rows2, err = f.stores["dev"].TailActivity(context.Background(), taskID, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,12 +227,8 @@ func TestSSEReplayResumeAndLive(t *testing.T) {
 			main[r.ID] = r.Kind
 		}
 	}
-	streamed := frameIDs(rec3.snapshot())
-	if len(streamed) < before+2 {
-		t.Fatalf("chat stream carried %d frames, want >= %d", len(streamed), before+2)
-	}
 	var kinds []string
-	for _, id := range streamed[before:] {
+	for _, id := range newIDs {
 		kinds = append(kinds, main[id])
 	}
 	if len(kinds) != 2 || kinds[0] != "user" || (kinds[1] != "result" && kinds[1] != "error") {

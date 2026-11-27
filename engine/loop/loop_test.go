@@ -868,7 +868,9 @@ func TestEveryInfraErrorIsLoggedAndCounted(t *testing.T) {
 	waitFor(t, 30*time.Second, func() bool {
 		n := 0
 		for _, a := range st.Activity() {
-			if a.Kind == "result" {
+			// NodeID != 0: the run-start "worker pool started" row is a
+			// task-level engine result and never belongs to an intent.
+			if a.Kind == "result" && a.NodeID != 0 {
 				n++
 			}
 		}

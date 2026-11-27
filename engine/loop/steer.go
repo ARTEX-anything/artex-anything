@@ -17,7 +17,12 @@ package loop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Autumn-27/norma/harness"
@@ -35,6 +40,11 @@ type steerHooks struct {
 	nudges *atomic.Int64
 	// limit caps the empty-turn nudges per intent; <=0 disables the layer.
 	limit int
+	// loop, when non-nil, is this intent's stuck detector (item: OpenHands-
+	// style deterministic loop breaker). A pointer: steerHooks is copied by
+	// value into the session options, so the detector's window and counter
+	// must be shared.
+	loop *loopDetector
 	// label identifies the intent in logs ("worker-0 #42").
 	label string
 	logf  func(format string, args ...any)
@@ -79,6 +89,11 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 		return true, steerPrefix + msg +
 			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
 	}
+	if h.loop != nil {
+		if msg, blocked := h.loop.check(name, input); blocked {
+			return true, msg, nil
+		}
+	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
 	}
@@ -86,6 +101,13 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.loop != nil {
+		// Only EXECUTED calls reach PostToolUse (the harness returns before
+		// it for hook-blocked calls), so a blocked call never enters the
+		// window — the blocked attempt itself cannot fabricate a "different"
+		// history entry.
+		h.loop.record(name, input, result)
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -122,5 +144,130 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 func (h steerHooks) log(format string, args ...any) {
 	if h.logf != nil {
 		h.logf(format, args...)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Stuck detector (OpenHands-style deterministic loop breaker)
+//
+// Every EXECUTED tool call is recorded as a (tool name + normalized input
+// hash → result hash) pair in a rolling window of the last loopWindow calls.
+// Before a pending call executes, if the IDENTICAL (input → result) pair has
+// occurred loopRepeatThreshold times in the window, the call is blocked with
+// a loop-break message (change approach, or record what you have as a fact
+// and stop). Separate budget: at most defaultLoopInterventions blocks per
+// intent — its own counter, never shared with the empty-turn nudge quota.
+//
+// Design choice (documented per the fix round): we use the simpler of the
+// two candidate trip conditions — "≥3 identical pairs anywhere in the
+// rolling window" — NOT the stricter "consecutively with no intervening
+// distinct call". Rationale: a legitimate alternating pattern
+// (A,B,A,B,A,B) is progress, and the window itself (8 calls) already keeps
+// the detector local; the consecutive variant adds state for little gain,
+// while identical input yielding an identical result 3 times in 8 calls is
+// never new information regardless of interleaving.
+//
+// Read-only seam (re-reading a file between edits legitimately repeats):
+// with the ≥3-in-window rule, at most two intervening distinct calls are
+// tolerated before the block — enough for the edit-between-reads pattern
+// (read, edit, read is A,B,A = 2 identical), while a truly stuck retry
+// loop (read, read, read) trips on the third. Hits the spec's intent with
+// zero extra bookkeeping.
+
+const (
+	// loopWindow is the rolling window size (last N executed calls).
+	loopWindow = 8
+	// loopRepeatThreshold is how many identical (input → result) pairs in
+	// the window trip the block.
+	loopRepeatThreshold = 3
+	// defaultLoopInterventions is the per-intent cap on loop-break blocks.
+	defaultLoopInterventions = 2
+)
+
+// loopRecord is one executed call: identity (tool + normalized input) and
+// the hash of the result it produced.
+type loopRecord struct {
+	key    string
+	result string
+}
+
+// loopDetector maintains the rolling window and the intervention budget for
+// ONE intent's session. All methods are safe for concurrent use (the harness
+// executes tool calls serially, but the budget counter is atomic anyway to
+// match the nudges pattern).
+type loopDetector struct {
+	mu     sync.Mutex
+	window []loopRecord
+	// interventions counts loop-break blocks already issued for this intent.
+	interventions *atomic.Int64
+	label         string
+	logf          func(format string, args ...any)
+}
+
+// loopKey is the call identity: tool name + hash of the normalized input
+// (JSON re-marshal, so key order and whitespace never mask a repeat).
+func loopKey(name string, input []byte) string {
+	var v any
+	if err := json.Unmarshal(input, &v); err == nil {
+		if b, err := json.Marshal(v); err == nil {
+			input = b
+		}
+	}
+	sum := sha256.Sum256(append([]byte(name+"\x1f"), input...))
+	return hex.EncodeToString(sum[:8])
+}
+
+func loopResultHash(result []byte) string {
+	sum := sha256.Sum256(result)
+	return hex.EncodeToString(sum[:8])
+}
+
+// check decides whether the pending (name, input) call is a stuck repeat.
+// It matches against the result the most recent identical call produced; the
+// pending call is blocked when that exact pair already filled the threshold
+// in the window. Returns (message, true) when blocked.
+func (d *loopDetector) check(name string, input []byte) (string, bool) {
+	key := loopKey(name, input)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	last := ""
+	found := false
+	for _, r := range d.window {
+		if r.key == key {
+			last = r.result
+			found = true
+		}
+	}
+	if !found {
+		return "", false
+	}
+	n := 0
+	for _, r := range d.window {
+		if r.key == key && r.result == last {
+			n++
+		}
+	}
+	if n < loopRepeatThreshold {
+		return "", false
+	}
+	if d.interventions == nil || d.interventions.Load() >= int64(defaultLoopInterventions) {
+		d.logf("stuck-detector budget exhausted for %s; letting the repeated call through", d.label)
+		return "", false
+	}
+	d.interventions.Add(1)
+	d.logf("loop detected for %s: tool %s produced the identical result %d times (intervention %d/%d)",
+		d.label, name, n, d.interventions.Load(), defaultLoopInterventions)
+	msg := fmt.Sprintf("【循环检测】工具 %s 已用完全相同的输入执行了 %d 次，且每次返回完全相同的结果（本次调用已被阻止）。重复不会产生新信息。请立刻改变方法：要么换一个不同的输入/工具/思路，要么把目前已掌握的内容用 record_fact 写回探索图，然后结束本意图。",
+		name, n)
+	return msg, true
+}
+
+// record appends one executed call to the rolling window.
+func (d *loopDetector) record(name string, input, result []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.window = append(d.window, loopRecord{key: loopKey(name, input), result: loopResultHash(result)})
+	if len(d.window) > loopWindow {
+		d.window = d.window[len(d.window)-loopWindow:]
 	}
 }

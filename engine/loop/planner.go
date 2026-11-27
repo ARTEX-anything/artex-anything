@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/norma/tool"
 
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/graphtools"
 	"github.com/artex-anything/artex-anything/pack"
 )
 
@@ -74,10 +75,15 @@ func isInfra(err error) bool {
 // planner prompt file. The pack prompt carries the domain doctrine; the wake
 // structure (triggers → overview → instructions → stall floor) is code-owned
 // and arrives as the user message.
+//
+// Prompt-cache stability: the defaults deliberately contain NO volatile data
+// (the wall-clock time moved to the per-round user message — see
+// plannerWakeMessage — so re-rendered system prompts stay byte-identical
+// across wakes and LLM prompt caching works). {{.Now}} still works in
+// pack-supplied prompts (promptData is unchanged).
 const defaultPlannerPrompt = `你是 {{.Pack.Name}} 领域包下自主探索引擎的「规划者」。你被事件驱动地频繁唤醒；每次唤醒都是全新会话，全部状态都在探索图里，你只负责推进它。你是规划者、不是执行者：本轮产物只能是【派发意图(add_intent)】或【判定目标(prove_goal)】，绝不亲自把活干完。
 
 任务目标：{{.Task.Goal}}
-当前时间：{{.Now}}
 
 **决策流程**：
 1. 本轮 user 输入带有：自上轮以来的完成事件（intent #N done: … → 结论）与 graph_overview 预取态势。先读完成事件，再对照态势。
@@ -88,8 +94,6 @@ const defaultPlannerPrompt = `你是 {{.Pack.Name}} 领域包下自主探索引�
 6. **硬底线**：当输入出现「探索已停摆/STALLED」时，本轮【必须】至少派发一个意图。`
 
 const defaultWorkerPrompt = `你是 {{.Pack.Name}} 领域包的「执行者」（worker，角色键 {{.Role}}）。你每次只领到一条意图（single mandate）：把它完整执行到底，并把结果写回探索图。状态写回是唯一权威产出——没写进图里的工作等于没做过。
-
-当前时间：{{.Now}}
 
 **执行规约**：
 1. 围绕这条意图开展工作，不要发散到别的意图。
@@ -205,6 +209,24 @@ func runSession(ctx context.Context, sess *agentcore.Session, input string, onTo
 	return term, ferr
 }
 
+// settlementPrompt is the wrap-up instruction the norma harness injects as a
+// user turn the moment a session hits its MaxTurns/MaxDuration budget
+// (harness.Settlement): the run checkpoints everything it learned instead of
+// ending abruptly, then still finishes with the budget's terminal reason
+// (ReasonMaxTurns/ReasonTimeout — settleIntent maps both to `exhausted`, and
+// facts/findings written during the wrap-up turns persist in the graph
+// regardless of the terminal state).
+//
+// Seam note (empty-turn nudge): the harness SKIPS Stop hooks entirely while
+// the wrap-up phase is active — it checks `settling` before invoking
+// Hooks.Stop (norma harness/query.go) — so steerHooks' empty-turn nudge can
+// never fight the settlement turn; no suppression flag is needed here.
+const settlementPrompt = `BUDGET REACHED — WRAP-UP MODE. Your budget for this session is exhausted. STOP starting new work immediately: no new exploration, no new commands, no new intents.
+Your ONLY job now is to write back everything learned so far so nothing is lost:
+- Workers: record every conclusion reached so far via record_fact (one summary sentence + real evidence each), discovered entities via insert_entities, and confirmed high-value results via report_finding.
+- Planner: commit the plan as it stands via set_goals/add_intent, and call prove_goal for any goal whose acceptance criteria are already satisfied by recorded facts.
+Then reply with a short final message: what was accomplished, what is partial, and what blocked you. Do not recap the whole session.`
+
 // sessionOptions builds the fresh-session base options shared by planner and
 // workers (ModeDefault: a tool call is allowed when its permission
 // self-check allows — pack cli/mcp tools route through the guard policy in
@@ -212,6 +234,11 @@ func runSession(ctx context.Context, sess *agentcore.Session, input string, onTo
 // graph tools keep their own self-allow; fresh session per wake/mandate;
 // compaction on for long sessions). Tools, deferred disclosure, and skills
 // are folded in afterwards by assembleSession.
+//
+// Budgets: MaxTurns from the role spec, MaxDuration from the resolved
+// tuning (Config.MaxIntentDuration, default 20m — planner sessions get the
+// same clamp), and a Settlement wrap-up on either budget hit so a
+// budget-terminated session checkpoints its findings (settlementPrompt).
 func (s *state) sessionOptions(system string, maxTurns int) agentcore.Options {
 	if maxTurns <= 0 {
 		maxTurns = 30
@@ -221,6 +248,8 @@ func (s *state) sessionOptions(system string, maxTurns int) agentcore.Options {
 		SystemPrompt:           []string{system},
 		PermissionMode:         permission.ModeDefault,
 		MaxTurns:               maxTurns,
+		MaxDuration:            s.tuning.maxIntentDuration,
+		Settlement:             &harness.Settlement{Prompt: settlementPrompt},
 		WorkingDir:             s.cfg.WorkDir,
 		Compaction:             &compaction.Config{},
 		DisableBackgroundTasks: true,
@@ -287,6 +316,9 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 	if s.taskGoal != "" {
 		fmt.Fprintf(&b, "任务目标：%s\n\n", s.taskGoal)
 	}
+	// The pool the planner schedules for: total slots and how many are
+	// currently mid-intent (a full pool means dispatched intents queue).
+	fmt.Fprintf(&b, "Worker pool: %d workers (%d busy)\n\n", s.tuning.workers, s.workers.busyCount())
 	if noGoals {
 		b.WriteString("⚠️ 图中尚无任何 goal 节点。本轮【必须】先调用 set_goals，把任务目标拆解为可验收的目标（每条含 criteria，必要时含 quant），然后再派发意图。没有 goal 的探索无法被验证，也不允许直接派发意图。\n\n")
 	}
@@ -299,7 +331,14 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 			if ev.IsError {
 				mark = "failed/blocked"
 			}
-			fmt.Fprintf(&b, "- intent #%d %s: %s → %s\n", ev.IntentID, mark, ev.IntentSummary, ev.Conclusion)
+			// Authority demotion: the conclusion is worker-authored text —
+			// possibly poisoned by whatever the worker read. It reaches the
+			// planner only inside the labeled, quoted untrusted block.
+			if demoted := graphtools.DemoteWorkerOutput(ev.Conclusion); demoted != "" {
+				fmt.Fprintf(&b, "- intent #%d %s: %s →\n%s\n", ev.IntentID, mark, ev.IntentSummary, demoted)
+			} else {
+				fmt.Fprintf(&b, "- intent #%d %s: %s → (no conclusion text)\n", ev.IntentID, mark, ev.IntentSummary)
+			}
 		}
 		b.WriteString("（细节可用 node_detail 等工具再查。）\n")
 	}
@@ -309,6 +348,9 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 		}
 	} else {
 		b.WriteString("\n态势预取失败：请先调用 graph_overview 了解当前图状态。\n")
+	}
+	for _, f := range s.takeFindings() {
+		fmt.Fprintf(&b, "\nFINDING (mid-flight from intent #%d): %s\n", f.intentID, f.summary)
 	}
 	for _, hint := range s.takeHints() {
 		fmt.Fprintf(&b, "\nHUMAN HINT: %s\n", hint)
@@ -323,5 +365,9 @@ func (s *state) plannerWakeMessage(ctx context.Context, events []engine.DoneEven
 	if stalled {
 		b.WriteString("\n⚠️ 探索已停摆/STALLED: you MUST emit at least one intent this round (add_intent).\n")
 	}
+	// Wall-clock time lives in the per-round user message (moved out of the
+	// default system prompts so they stay byte-identical across wakes and
+	// LLM prompt caching works).
+	fmt.Fprintf(&b, "\nCurrent time: %s\n", time.Now().Format("2006-01-02 15:04:05"))
 	return b.String()
 }

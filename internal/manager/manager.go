@@ -493,6 +493,12 @@ func (m *Manager) StartTask(packRef, goal, description, workDir string, workers 
 	if err != nil {
 		return 0, fmt.Errorf("manager: creating task: %w", err)
 	}
+	// Main-channel seed: the task goal IS the user's opening message on the
+	// main chat channel — without this row the channel renders empty until
+	// the user actually chats. No Event emit: SSE replay covers the row.
+	if _, err := st.AppendActivity(context.Background(), task.ID, 0, "main", "user", "", goal, description); err != nil {
+		m.logf("manager: seeding main-channel goal message for task %d: %v", task.ID, err)
+	}
 	if workDir == "" {
 		workDir = m.opts.WorkDir
 	}

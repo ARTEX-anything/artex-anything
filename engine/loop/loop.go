@@ -80,6 +80,10 @@ const (
 	DefaultWorkers          = 2
 	DefaultFrontierTopN     = 20
 	DefaultMaxRounds        = 25
+	// DefaultMaxIntentDuration bounds each planner/worker session's wall
+	// clock (norma MaxDuration, checked at the turn boundary). Zero
+	// Config.MaxIntentDuration resolves to this in tune().
+	DefaultMaxIntentDuration = 20 * time.Minute
 )
 
 // Planner wake policies (pack tuning: plannerWakePolicy).
@@ -133,6 +137,13 @@ type Config struct {
 	ArtifactsDir string
 	// MaxRounds caps planner rounds; <=0 uses DefaultMaxRounds (25).
 	MaxRounds int
+	// MaxIntentDuration bounds each planner/worker session's wall-clock time
+	// (norma agentcore Options.MaxDuration, checked at the turn boundary).
+	// A session that hits it enters the wrap-up settlement (see
+	// sessionOptions) instead of dying mid-flight. <=0 uses
+	// DefaultMaxIntentDuration (20m) — resolved in tune() next to the other
+	// tuning constants.
+	MaxIntentDuration time.Duration
 	// Tuning carries the pack's engine constants; zero values fall back to
 	// the defaults above.
 	Tuning pack.TuningSpec
@@ -205,24 +216,36 @@ type Config struct {
 	UserMCPServers map[string]pack.MCPServerSpec
 }
 
+// findingNote is one mid-flight report_finding notification queued for the
+// next planner wake message.
+type findingNote struct {
+	intentID int64
+	summary  string
+}
+
 type tuned struct {
 	debounce          time.Duration
 	heartbeat         time.Duration
 	workers           int
 	frontierTopN      int
 	plannerWakePolicy string
+	maxIntentDuration time.Duration
 }
 
-func tune(t pack.TuningSpec, wakePolicy string) tuned {
+func tune(t pack.TuningSpec, wakePolicy string, maxIntentDuration time.Duration) tuned {
 	out := tuned{
 		debounce:          time.Duration(t.DebounceMs) * time.Millisecond,
 		heartbeat:         time.Duration(t.HeartbeatSeconds) * time.Second,
 		workers:           t.Workers,
 		frontierTopN:      t.FrontierTopN,
 		plannerWakePolicy: wakePolicy,
+		maxIntentDuration: maxIntentDuration,
 	}
 	if out.debounce <= 0 {
 		out.debounce = DefaultDebounceMs * time.Millisecond
+	}
+	if out.maxIntentDuration <= 0 {
+		out.maxIntentDuration = DefaultMaxIntentDuration
 	}
 	if out.heartbeat <= 0 {
 		out.heartbeat = DefaultHeartbeatSeconds * time.Second
@@ -249,7 +272,10 @@ type state struct {
 	taskDesc     string
 	artifactsDir string
 	doneCh       chan engine.DoneEvent
-	errCh        chan error // fatal infrastructure errors (prompt render etc.)
+	// findingCh carries mid-flight report_finding notifications to the
+	// planner loop (edge-triggered wake, mirroring the hints channel).
+	findingCh chan findingNote
+	errCh     chan error // fatal infrastructure errors (prompt render etc.)
 	// droppedErrs counts infrastructure errors that arrived after errCh was
 	// already full (the planner aborts on the first one it receives; the
 	// rest cannot be delivered). They are logged at drop time and reported
@@ -267,6 +293,9 @@ type state struct {
 	// in complete and on every error path (the defer in Run).
 	mcp   *MCPPool
 	hints []string // drained into the next planner wake message
+	// findings parks mid-flight finding notes for the next planner wake
+	// message. Same goroutine (the planner loop) writes and reads; no lock.
+	findings []findingNote
 	// proverSkips records the pack prover specs the registry build filtered
 	// out (manual/scheduled/custom — no builtin). Each entry was journalled
 	// as a warning activity row at Run start (see the skip loop below); the
@@ -339,9 +368,10 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 
 	s := &state{
 		cfg:       cfg,
-		tuning:    tune(cfg.Tuning, cfg.PlannerWakePolicy),
+		tuning:    tune(cfg.Tuning, cfg.PlannerWakePolicy, cfg.MaxIntentDuration),
 		store:     cfg.Store,
 		doneCh:    make(chan engine.DoneEvent, doneChannelSize),
+		findingCh: make(chan findingNote, doneChannelSize),
 		errCh:     make(chan error, 8),
 		grace:     cfg.SettleGrace,
 		cancel:    cancel,
@@ -426,7 +456,7 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 	// trigger), Provers plugs the pack-declared provers into prove_goal.
 	gt, err := graphtools.Build(cfg.Pack, cfg.Store, cfg.TaskID, graphtools.Deps{
 		NotifyDone:    s.notifyDone,
-		NotifyFinding: func(intentID int64, summary string) { logf("finding from intent #%d: %s", intentID, summary) },
+		NotifyFinding: s.notifyFinding,
 		// Judge dedup (D4): Memoize wraps the registry so a re-prove with an
 		// identical evidence set reuses the cached verdict (zero model calls)
 		// and only evidence growth re-judges.
@@ -494,6 +524,17 @@ func Run(ctx context.Context, cfg Config) (engine.EngineResult, error) {
 			defer ws.finish()
 			s.workerLoop(ctx, fmt.Sprintf("worker-%d", n))
 		}(i)
+	}
+	// Journal the spawn: the activity trail should show the pool came up
+	// (and at what size), not start mid-story with the first claim.
+	spawnSummary := fmt.Sprintf("worker pool started: %d workers", s.tuning.workers)
+	if id, err := cfg.Store.AppendActivity(ctx, cfg.TaskID, 0, "engine", "result", "", spawnSummary, ""); err != nil {
+		s.logf("pool spawn activity: %v", err)
+	} else {
+		s.emit(Event{
+			ID: id, TaskID: cfg.TaskID, TS: time.Now(),
+			Kind: EventResult, Worker: "engine", Summary: spawnSummary,
+		})
 	}
 
 	res, rerr := s.plannerLoop(ctx)
@@ -611,6 +652,36 @@ func (s *state) notifyDone(ev engine.DoneEvent) {
 	}
 }
 
+// notifyFinding is the graphtools Deps.NotifyFinding callback: a mid-flight
+// report_finding from a running worker. Buffered, non-blocking send; the
+// planner loop drains it as an edge-triggered wake (overflow is dropped with
+// a log line).
+func (s *state) notifyFinding(intentID int64, summary string) {
+	select {
+	case s.findingCh <- findingNote{intentID: intentID, summary: summary}:
+	default:
+		s.logf("finding channel full; dropping finding from intent #%d", intentID)
+	}
+}
+
+// queueFinding parks a finding note for the next planner wake message.
+// Called from the planner loop's finding branch only — single goroutine, no
+// lock needed.
+func (s *state) queueFinding(f findingNote) {
+	s.findings = append(s.findings, f)
+	s.logf("finding from intent #%d: %s", f.intentID, textutil.TruncRunes(f.summary, 120))
+}
+
+// takeFindings drains the pending findings (single consumer).
+func (s *state) takeFindings() []findingNote {
+	if len(s.findings) == 0 {
+		return nil
+	}
+	out := s.findings
+	s.findings = nil
+	return out
+}
+
 // failInfra records a worker infrastructure failure (prompt render, tool
 // wiring). Every failure is logged HERE — not only the one the planner
 // drains — because errCh has a fixed buffer and the planner aborts on the
@@ -714,6 +785,23 @@ func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
 				s.logf("adaptive planner wake policy: worker mid-intent; skipping heartbeat wake")
 				rearmHeartbeat(heartbeat, s.tuning.heartbeat)
 				continue
+			}
+			events = nil
+		case f := <-s.findingCh:
+			// Mid-flight finding: an edge-triggered wake like done events and
+			// hints — the adaptive policy never suppresses it (it only gates
+			// the heartbeat case above). Drain everything already queued,
+			// then wake with no done events; the pending notes reach the
+			// planner as "FINDING (mid-flight from intent #X)" lines.
+			s.queueFinding(f)
+			for {
+				select {
+				case more := <-s.findingCh:
+					s.queueFinding(more)
+					continue
+				default:
+				}
+				break
 			}
 			events = nil
 		case ev := <-s.cfg.Hints:

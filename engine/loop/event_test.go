@@ -113,7 +113,14 @@ func TestEventsIDsMatchActivityRows(t *testing.T) {
 			}
 		case EventResult:
 			sawResult = true
-			if ev.Worker == "" || ev.NodeID == 0 {
+			// Engine-level result rows (the run-start "worker pool started"
+			// journal) have no intent node; worker settle rows must anchor
+			// to their intent.
+			if ev.Worker == "engine" {
+				if ev.NodeID != 0 {
+					t.Errorf("engine result event node = %d, want 0", ev.NodeID)
+				}
+			} else if ev.Worker == "" || ev.NodeID == 0 {
 				t.Errorf("result event worker/node = %q/%d, want the settling worker and intent id", ev.Worker, ev.NodeID)
 			}
 		}

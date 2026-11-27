@@ -136,6 +136,18 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 			continue // lost the CAS race
 		}
 		s.logf("%s claimed intent #%d", name, intent.ID)
+		// Journal the claim: the trail shows who took the intent and when,
+		// not only how it ended (a claim row per successful CAS; the Event
+		// carries the persisted row id, like every other emitter).
+		claimSummary := fmt.Sprintf("claimed intent #%d: %s", intent.ID, nodeSummary(intent))
+		if id, err := s.store.AppendActivity(ctx, s.cfg.TaskID, intent.ID, name, EventClaim, "", claimSummary, ""); err != nil {
+			s.logf("%s: claim activity for intent #%d: %v", name, intent.ID, err)
+		} else {
+			s.emit(Event{
+				ID: id, TaskID: s.cfg.TaskID, TS: time.Now(),
+				Kind: EventClaim, Worker: name, NodeID: intent.ID, Summary: claimSummary,
+			})
+		}
 		s.workers.busyUp()
 		s.runIntent(ctx, name, intent, "", "")
 		s.workers.busyDown()
@@ -161,15 +173,14 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 	s.registerWork(intent.ID, workCancel)
 
 	// Per-intent working dir (Ported from ARTEX agent/worker.go
-	// ensureRunDir; adapted: lives under the run's artifacts dir and is only
-	// created when transcripts are on — a transcript-less run must not grow
-	// new filesystem side effects). Best-effort mkdir: on failure, writes
-	// fail the same way an unwritable working directory would.
-	runDir := ""
-	if s.cfg.Transcripts != nil {
-		runDir = filepath.Join(s.artifactsDir, fmt.Sprintf("i%d", intent.ID))
-		_ = os.MkdirAll(runDir, 0o755)
-	}
+	// ensureRunDir; adapted: lives under the run's artifacts dir). ALWAYS
+	// created — the intent's scratch space is a property of the intent, not
+	// of transcript persistence — and set as the session's WorkingDir, so
+	// pack CLI tools and the norma built-ins (Bash & co.) run inside it.
+	// Best-effort mkdir: on failure, tools fall back to the run workdir the
+	// same way an unwritable working directory would.
+	runDir := filepath.Join(s.artifactsDir, fmt.Sprintf("i%d", intent.ID))
+	_ = os.MkdirAll(runDir, 0o755)
 
 	// Worker-scoped toolset view with this intent pinned as owner: yields
 	// and anchors are attributed to THIS
@@ -198,9 +209,7 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		s.logf("warning: pack role %q binds no graph tools (graphtools binds strictly by role.Tools); the worker cannot write back", role.Key)
 	}
 	opts := s.sessionOptions(system, role.MaxTurns)
-	if runDir != "" {
-		opts.WorkingDir = runDir
-	}
+	opts.WorkingDir = runDir
 	if err := s.assembleSession(ctx, role, tools, &opts); err != nil {
 		// Tool-name collision at assembly: an infrastructure failure — settle
 		// the intent so the graph stays consistent, then fail the run.
@@ -220,8 +229,13 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 			drain:  func() (string, bool) { return s.drainSteer(intent.ID) },
 			nudges: nudges,
 			limit:  defaultEmptyTurnNudges,
-			label:  fmt.Sprintf("%s #%d", name, intent.ID),
-			logf:   s.logf,
+			loop: &loopDetector{
+				interventions: &atomic.Int64{},
+				label:         fmt.Sprintf("%s #%d", name, intent.ID),
+				logf:          s.logf,
+			},
+			label: fmt.Sprintf("%s #%d", name, intent.ID),
+			logf:  s.logf,
 		}
 	}
 	if s.cfg.Transcripts != nil {
@@ -256,7 +270,11 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		}
 	}
 
-	fmt.Printf("DBG runIntent #%d name=%s %q resumed=%v\n", intent.ID, name, input, s.cfg.Transcripts != nil)
+	// Wall-clock time rides the first user turn (moved out of the default
+	// worker system prompt so it stays byte-identical across claims — prompt
+	// caching; pack prompts rendering {{.Now}} are unaffected).
+	input += fmt.Sprintf("\nCurrent time: %s", time.Now().Format("2006-01-02 15:04:05"))
+
 	// Journal the session's tool traffic against the owning intent.
 	term, rerr := runSession(workCtx, sess, input, (&toolTracer{s: s, ctx: ctx, worker: name, nodeID: intent.ID}).event)
 
@@ -309,7 +327,6 @@ func (s *state) runIntent(ctx context.Context, name string, intent engine.Node, 
 		return
 	}
 
-	fmt.Printf("DBG runIntent #%d term=%v rerr=%v\n", intent.ID, term, rerr)
 	state := "blocked"
 	if term != nil {
 		switch term.Reason {

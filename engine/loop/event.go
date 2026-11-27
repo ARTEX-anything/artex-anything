@@ -26,6 +26,7 @@ import (
 const (
 	EventRound      = "round"
 	EventIntent     = "intent"
+	EventClaim      = "claim" // a worker claimed an intent off the frontier (claimAndRun)
 	EventToolUse    = "tool_use"
 	EventToolResult = "tool_result"
 	EventUsage      = "usage"

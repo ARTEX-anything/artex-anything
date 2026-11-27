@@ -105,8 +105,10 @@ func TestTranscriptResumeCarriesPriorContext(t *testing.T) {
 	if resumed.msgs <= reqs[0].msgs {
 		t.Errorf("resumed request carries %d messages, want more than the fresh run's %d (prior context must be replayed)", resumed.msgs, reqs[0].msgs)
 	}
-	if resumed.lastUser != workerResumeInstruction {
-		t.Errorf("resumed input = %q, want the bare continue instruction %q", resumed.lastUser, workerResumeInstruction)
+	if !strings.HasPrefix(resumed.lastUser, workerResumeInstruction) {
+		// The instruction line is followed by the "Current time:" stamp that
+		// moved out of the default system prompt (prompt-cache stability).
+		t.Errorf("resumed input = %q, want the bare continue instruction %q prefix", resumed.lastUser, workerResumeInstruction)
 	}
 	// The transcript file exists under the deterministic per-intent id.
 	if _, err := os.Stat(filepath.Join(tdir, WorkerSessionID(cfg.TaskID, intentID)+".jsonl")); err != nil {
@@ -236,8 +238,10 @@ func TestDetachedChatMessageAndMarkerDedup(t *testing.T) {
 	if strings.Contains(retry.lastUser, workerChatMarker("req-1")) {
 		t.Errorf("retried delivery replayed the marker-carrying message (dedup broken):\n%q", retry.lastUser)
 	}
-	if retry.lastUser != workerChatRepeatInstruction {
-		t.Errorf("retried delivery input = %q, want the continuation instruction", retry.lastUser)
+	if !strings.HasPrefix(retry.lastUser, workerChatRepeatInstruction) {
+		// Followed by the "Current time:" stamp (moved out of the default
+		// system prompt; see the resume test above).
+		t.Errorf("retried delivery input = %q, want the continuation instruction prefix", retry.lastUser)
 	}
 
 	// Wind the run down: settle the goal so the run returns instead of
