@@ -399,6 +399,59 @@ Conversation continuity rides the persisted transcript: the next main
 turn's input carries the last **20** main-transcript turns; durable context
 lives in the reasoning graph, which the main tools read.
 
+## Conversations (standalone chat threads)
+
+ChatGPT-style chat threads bound to an agent key (`planner` | `mainagent` |
+`worker`), independent of any task/pack (S4b). One **in-flight turn per
+conversation**: a second `POST …/messages` while a turn runs is **409**; the
+turn's cancel is registered before the 202, so `POST …/stop` can never miss
+it. Rows land in `conversation_activities` and stream on the conversation
+SSE. Row shape (same family as the task activity DTO, minus `task_id`/
+`node_id`):
+`{"id","worker"?,"kind"?,"tool"?,"is_error"?,"summary"?,"detail"?,"created_at"}`
+— `detail` is omitted from stream payloads and included on the REST endpoint
+only with `?detail=1` (lazy-loaded per row). Kinds: `user` (worker `user`),
+`result` / `tool_use` / `tool_result` (worker = the agent key), `error`.
+Turns run with the norma built-in tools under a dedicated conversation guard
+policy (no pack guard rules, no graph tools — conversations are pack-free;
+documented deviation) and persist real multi-turn context via transcripts at
+`<DataDir>/transcripts/conversations/conv-<id>.jsonl`, which **live forever**
+(deleting a conversation does not delete its transcript).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| GET | `/api/conversations?agent_key=` | — | `{"conversations":[{…conversation fields, "running":bool}]}` — pinned first, then most-recently-updated | 401; 503 no store |
+| POST | `/api/conversations` | `{"agent_key","title"?}` (title defaults to "New conversation"; ≤200 chars) | `{"conversation":{…}}` | 400 unknown `agent_key` (must be `planner`\|`mainagent`\|`worker`) / bad title; 503 |
+| GET | `/api/conversations/:id` | — | `{"conversation":{…,"running":bool}}` | 400 bad id; 404 |
+| PATCH | `/api/conversations/:id` | `{"title"?,"pinned"?}` (at least one; any update bumps `updated_at`) | `{"conversation":{…}}` | 400 empty/missing patch or bad title; 404 |
+| DELETE | `/api/conversations/:id` | — | `{"deleted":id}` — the in-flight turn (if any) is cancelled first; activities cascade | 400/404 |
+| POST | `/api/conversations/:id/messages` | `{"text"}` (≤64 KiB body) | **202** `{"accepted":true,"id","running":true}` — user row (`worker:"user"`) lands before the background turn starts | 400 empty text / **413** body; 404; **409 turn in flight**; 503 |
+| POST | `/api/conversations/:id/stop` | — | `{"status":"stopping"}` or `{"status":"idle"}` (nothing running) | 400/404 |
+| GET | `/api/conversations/:id/stream?after=` | — | **SSE** (task-stream format): frames `id: <row id>` / `data: <row JSON>`; `Last-Event-ID` wins over `?after=`; subscribe before replay; `: ping` every 20s; a slow consumer is dropped (kind `__overflow__`, closed stream → reconnect + replay) | 400/404 |
+| GET | `/api/conversations/:id/activity?after=&before=&limit=&detail=1` | — | `{"items":[row…],"cursor","running","hasMore"}` — `?after=N` = forward cursor replay (rows with `id > N`, ASC; `hasMore:false`); otherwise the reverse history page (latest page, or ending before `?before=N`; ASC; `hasMore` says whether older rows remain) | 400/404 |
+
+## Side questions
+
+A side question is a one-shot, **read-only** aside about a parent channel
+that keeps running (S5b). Admission freezes a **snapshot** of the parent
+synchronously (`intent` → the worker's norma transcript JSONL plus the pack's
+graph overview; `task-chat` → the task ledger's main-channel rows
+(`worker:"main"`, kinds `user`\|`result`, last 40); `conversation` → the
+conversation ledger's last 40 rows), then answers in the background with a
+no-tools single-turn session bounded by a **120s** timeout. Limits: question
+1–4000 runes, **one running request per parent** (409), **4 running
+process-wide** (429). All side-question state is in-memory: a restart drops
+the request log (documented deviation). A successful answer is journalled on
+the parent channel (task ledger row `worker:"sideq"`, `kind:"side"`,
+`node_id` = the intent id for intent parents; conversation row
+`worker:"sideq"`, `kind:"result"`).
+
+| Method | Path | Request | Response | Errors |
+|---|---|---|---|---|
+| POST | `/api/side-questions` | `{"parent":{"type":"intent"\|"task-chat"\|"conversation","id":n,"task_id":n},"question","request_id"?}` (`request_id` dedups: identical finished question replays idempotently; a different question on the same id is 409) | **202** `{"request":{"id","client_request_id"?,"parent","question","state","created_at",…}}` | 400 bad question/parent shape; 404 unknown parent; 409 not an intent / parent busy / `request_id` conflict; **429** concurrent cap |
+| GET | `/api/side-questions/:id/stream` | — | **SSE** over the per-request event log: `id: <seq>` / `data: {"seq","kind","answer"?,"error"?,"at"}` — kinds `started`, `snapshot_taken`, then one terminal `answer_done`\|`failed`\|`timed_out`\|`cancelled` (the terminal event ends the stream); replay covers events missed before connect | 404 unknown id |
+| POST | `/api/side-questions/:id/cancel` | — | `{"cancelled":true}` | 404 unknown id; **409 already finished** |
+
 ## Meta
 
 | Method | Path | Response |

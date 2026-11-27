@@ -38,6 +38,7 @@ import (
 	"github.com/artex-anything/artex-anything/engine/loop"
 	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/internal/config"
+	"github.com/artex-anything/artex-anything/internal/db"
 	"github.com/artex-anything/artex-anything/internal/packs"
 	"github.com/artex-anything/artex-anything/pack"
 
@@ -100,6 +101,11 @@ type Options struct {
 	OpenStore func(packName string) (store.GraphStore, error)
 	// DBPath maps a pack name to its sqlite file; nil → DataDir/<pack>.db.
 	DBPath func(packName string) string
+	// ConversationGuardSpec compiles the guard policy conversation turns wrap
+	// the norma built-ins in (the chat.go mechanics). Zero value = no rules
+	// (allow-all): conversations are pack-free, so there are no pack guard
+	// rules to apply (documented deviation). Set it to tighten.
+	ConversationGuardSpec pack.GuardSpec
 	// Logf receives progress logs; nil discards.
 	Logf func(format string, args ...any)
 }
@@ -164,6 +170,16 @@ type Manager struct {
 
 	subs *fanout
 
+	// Standalone conversations (S4b): the app db's conversation store
+	// (attached post-construction — see AttachConversations), a SECOND fanout
+	// keyed by conversation id, the per-conversation in-flight turns, and the
+	// dedicated transcript store (lazy; see conversation.go).
+	convDB          *db.DB
+	convSubs        *fanout
+	convRuns        map[int64]*convRun
+	convTranscripts *transcript.Store
+	convTxOnce      sync.Once
+
 	providerOnce sync.Once
 	provider     llm.Provider
 	providerErr  error
@@ -202,6 +218,8 @@ func New(opts Options) (*Manager, error) {
 		results:  map[int64]settledResult{},
 		taskPack: map[int64]string{},
 		subs:     newFanout(),
+		convSubs: newFanout(),
+		convRuns: map[int64]*convRun{},
 	}
 	m.reconcile()
 	return m, nil
@@ -791,6 +809,13 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+
+	// In-flight conversation turns drain under the same bound (their rows are
+	// journalled synchronously by the runners, so a timed-out drain loses only
+	// the final reply row).
+	if err := m.shutdownConversations(ctx); err != nil {
+		return err
 	}
 
 	m.mu.Lock()

@@ -59,6 +59,18 @@ var registeredRoutes = []string{
 	"GET /api/mcp/{pack}/{server}/health",
 	"GET /api/logs/stream",
 	"POST /api/chat",
+	"GET /api/conversations",
+	"POST /api/conversations",
+	"GET /api/conversations/{id}",
+	"PATCH /api/conversations/{id}",
+	"DELETE /api/conversations/{id}",
+	"POST /api/conversations/{id}/messages",
+	"POST /api/conversations/{id}/stop",
+	"GET /api/conversations/{id}/stream",
+	"GET /api/conversations/{id}/activity",
+	"POST /api/side-questions",
+	"GET /api/side-questions/{id}/stream",
+	"POST /api/side-questions/{id}/cancel",
 	"/api/",
 }
 
@@ -103,6 +115,7 @@ func TestRegisteredRoutesAreWired(t *testing.T) {
 	gets := []string{
 		"/api/health", "/api/version", "/api/auth/state", "/api/auth/me",
 		"/api/tasks", "/api/usage", "/api/approvals/pending", "/api/packs",
+		"/api/conversations",
 	}
 	for _, p := range gets {
 		res := f.do("GET", p, "")
@@ -114,7 +127,8 @@ func TestRegisteredRoutesAreWired(t *testing.T) {
 		}
 	}
 	// A POST with an empty body exercises the route's decode path.
-	posts := []string{"/api/tasks", "/api/jobs", "/api/chat", "/api/auth/login"}
+	posts := []string{"/api/tasks", "/api/jobs", "/api/chat", "/api/auth/login",
+		"/api/conversations", "/api/side-questions"}
 	for _, p := range posts {
 		req := httptest.NewRequest("POST", p, strings.NewReader("{"))
 		req.Header.Set("Authorization", "Bearer "+f.token)

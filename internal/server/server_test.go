@@ -20,6 +20,7 @@ import (
 	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/store/storetest"
 	"github.com/artex-anything/artex-anything/internal/manager"
+	"github.com/artex-anything/artex-anything/internal/sideq"
 )
 
 // --- fixtures -----------------------------------------------------------------
@@ -85,6 +86,11 @@ type fixtureOpts struct {
 	packDirName string // bundle directory name (default "dev")
 	packName    string // pack.yaml `name` (default = the directory name)
 	concurrency int    // manager cap override (0 = default)
+	// sideAnswer overrides the side-question answer seam (nil → the default
+	// LLM answer over the fixture provider); sideCap overrides the
+	// process-wide running side-question cap (0 → the sideq default).
+	sideAnswer func(ctx context.Context, snap sideq.Snapshot, question string) (string, error)
+	sideCap    int
 }
 
 // newTestServer boots a server fixture with auth initialized and a fake SPA
@@ -161,7 +167,17 @@ func newTestServer(t *testing.T, opts fixtureOpts) *serverFixture {
 			return &scriptProvider{turns: []scriptTurn{{text: "NOOP"}}}, nil
 		},
 		UIHandler: testUI(),
-		Logf:      func(f string, a ...any) { t.Logf("[srv] "+f, a...) },
+		SideAnswer: func(ctx context.Context, snap sideq.Snapshot, question string) (string, error) {
+			if opts.sideAnswer != nil {
+				return opts.sideAnswer(ctx, snap, question)
+			}
+			// The default fixture answer over the scripted provider would be a
+			// full session; tests that exercise the answer path inject a fake,
+			// so a missing injection here is a programming error in the test.
+			return "", fmt.Errorf("sideq: no fake answer injected for the test")
+		},
+		SideQuestionCap: opts.sideCap,
+		Logf:            func(f string, a ...any) { t.Logf("[srv] "+f, a...) },
 	}
 	h, srv, herr := Handler(deps)
 	if herr != nil {

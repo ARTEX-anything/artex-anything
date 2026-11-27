@@ -20,6 +20,7 @@ import (
 
 	"github.com/artex-anything/artex-anything/internal/db"
 	"github.com/artex-anything/artex-anything/internal/manager"
+	"github.com/artex-anything/artex-anything/internal/sideq"
 )
 
 // Version is the build/version reported by /api/version (overridden via
@@ -52,6 +53,13 @@ type Deps struct {
 	// NewProvider builds the shared LLM backend; nil → engine.ProviderFromEnv.
 	// Injectable for tests (scripted provider).
 	NewProvider func() (llm.Provider, error)
+	// SideAnswer overrides the side-question answer call (S5b); nil → the
+	// built-in one-shot no-tools agentcore session over the shared provider.
+	// Injectable for tests (fake answers).
+	SideAnswer func(ctx context.Context, snap sideq.Snapshot, question string) (string, error)
+	// SideQuestionCap overrides the process-wide running side-question cap
+	// (0 → sideq.DefaultMaxConcurrent).
+	SideQuestionCap int
 	// Manager injects a pre-built manager (tests); nil → built from Deps.
 	Manager *manager.Manager
 	// UIHandler overrides the static UI handler (tests inject a fake SPA);
@@ -69,6 +77,7 @@ type Server struct {
 	userMCPMu sync.Mutex // serializes user-registry read-modify-write (PUT/DELETE)
 	mgr       *manager.Manager
 	appdb     *db.DB // the global app database (<DataDir>/app.db); closed on Shutdown
+	sideq     *sideq.Service
 	auth      *authStore
 	jobs      *jobTable
 	logf      func(string, ...any)
@@ -132,6 +141,9 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("server: opening app db: %w", err)
 	}
+	// Conversations (S4b): hand the SAME app db handle to the manager (the
+	// conversation store lives in it) — one sqlite handle per process.
+	mgr.AttachConversations(appdb)
 	s := &Server{
 		deps:       deps,
 		mgr:        mgr,
@@ -141,6 +153,11 @@ func Handler(deps Deps) (http.Handler, *Server, error) {
 		logf:       logf,
 		ring:       ring,
 		seenReqIDs: map[int64]map[int64]map[string]bool{},
+	}
+	// Side questions (S5b): one process-wide admission service; the answer
+	// seam (deps.SideAnswer) is injectable for tests.
+	if err := s.buildSideService(); err != nil {
+		return nil, nil, fmt.Errorf("server: building side-question service: %w", err)
 	}
 	return s.routes(), s, nil
 }
@@ -243,6 +260,22 @@ func (s *Server) routes() http.Handler {
 
 	// --- chat (HITL main role) ---
 	mux.HandleFunc("POST /api/chat", s.requireAuth(s.handleChat))
+
+	// --- conversations (standalone chat threads) ---
+	mux.HandleFunc("GET /api/conversations", s.requireAuth(s.handleConversationList))
+	mux.HandleFunc("POST /api/conversations", s.requireAuth(s.handleConversationCreate))
+	mux.HandleFunc("GET /api/conversations/{id}", s.requireAuth(s.handleConversationGet))
+	mux.HandleFunc("PATCH /api/conversations/{id}", s.requireAuth(s.handleConversationUpdate))
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.requireAuth(s.handleConversationDelete))
+	mux.HandleFunc("POST /api/conversations/{id}/messages", s.requireAuth(s.handleConversationMessage))
+	mux.HandleFunc("POST /api/conversations/{id}/stop", s.requireAuth(s.handleConversationStop))
+	mux.HandleFunc("GET /api/conversations/{id}/stream", s.requireAuth(s.handleConversationStream))
+	mux.HandleFunc("GET /api/conversations/{id}/activity", s.requireAuth(s.handleConversationActivity))
+
+	// --- side questions (frozen-snapshot asides) ---
+	mux.HandleFunc("POST /api/side-questions", s.requireAuth(s.handleSideQuestionCreate))
+	mux.HandleFunc("GET /api/side-questions/{id}/stream", s.requireAuth(s.handleSideQuestionStream))
+	mux.HandleFunc("POST /api/side-questions/{id}/cancel", s.requireAuth(s.handleSideQuestionCancel))
 
 	// Unknown /api paths: JSON 404 — the SPA fallback must NEVER answer here.
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

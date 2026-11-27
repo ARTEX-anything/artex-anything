@@ -49,10 +49,16 @@ func formatID(id int64) string { return strconv.FormatInt(id, 10) }
 
 // decodeBody decodes the request's JSON body into dst (max 1 MiB).
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	if err := dec.Decode(dst); err != nil {
+	if err := decodeBodyE(r, dst); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return false
 	}
 	return true
+}
+
+// decodeBodyE is decodeBody's error-carrying form (callers that distinguish
+// http.MaxBytesError for a 413).
+func decodeBodyE(r *http.Request, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	return dec.Decode(dst)
 }
