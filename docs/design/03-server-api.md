@@ -283,19 +283,21 @@ holds).
 ## Jobs (wizard / interview / verify)
 Jobs persist: each job mirrors its full state to
 `<DataDir>/jobs/<id>.json` (`{id, kind, status, created_at, params, log,
-result, error}`), so history survives a page refresh and a server restart.
+questions, result, error}`), so history survives a page refresh and a server restart.
 At boot the server replays the state dir and marks any job found in a
 non-terminal state `failed` with error `"interrupted by server restart"`
 (the process that ran it is gone). Job DTO:
 `{"id","kind","status","created_at","params"?,"log":["15:04:05 line",…],"result"?,"error"?}`
 (`status` ∈ `pending|running|done|failed`; `log` is a tail capped at 400
-lines).
+lines; interview jobs always carry `questions` — the ask_user queue, see
+below — other kinds omit it).
 
 | Method | Path | Request | Response | Errors |
 |---|---|---|---|---|
 | POST | `/api/jobs` | `{"kind":"wizard"\|"interview"\|"verify","params":{…}}` | 202 `{"id","kind","status"}` | 400 unknown kind |
 | GET | `/api/jobs` | — | `{"jobs":[job…]}` newest first, capped at 100 | — |
 | GET | `/api/jobs/:id` | — | job | 404 |
+| POST | `/api/jobs/:id/answers` | `{"index":1,"answer":"text"}` | 200 `{"question":{…}}` | 404 unknown job; 409 no pending question with that index (already answered/abstained or unknown index); 400 empty answer or bad JSON |
 
 - **wizard** — `params: {"answers":"<survey YAML string>","overwrite"?:
   bool}`. Parses YAML, validates the survey, generates the pack under
@@ -304,13 +306,31 @@ lines).
   (`pack`/`dir` remain as back-compat aliases; empty `problems` = valid).
   Validation failure ⇒ job `done` with `validation.pass:false`; YAML/schema
   errors ⇒ job `failed`.
-- **interview** — `params: {"description":"…","overwrite"?: bool}`. Builds
-  the real LLM provider (`engine.ProviderFromEnv(model)`), runs the
-  surveyor non-interactively with the description as seed (the survey
-  transcript, including `ask_user` NOT_AVAILABLE defaults, streams into the
-  job `log`), then the wizard path above. The pack name comes from the
-  answers' `domain.name` (a slug of the description is the fallback if the
-  surveyor returned none).
+- **interview** — `params: {"description":"…","overwrite"?: bool,
+  "answerTimeoutSeconds"?: int}`. Builds the real LLM provider
+  (`engine.ProviderFromEnv(model)`), runs the surveyor with the description
+  as seed (the survey transcript, including `ask_user` questions and
+  NOT_AVAILABLE abstentions, streams into the job `log`), then the wizard
+  path above. The pack name comes from the answers' `domain.name` (a slug
+  of the description is the fallback if the surveyor returned none).
+- **Interview question queue** — each `ask_user` question is appended to
+  the job's persisted `questions` list and the surveyor blocks until it is
+  answered from the UI (or the answer timeout/cancellation abstains). The
+  question entry shape:
+  `{"index":1,"question":"…","why":"…","status":"pending"|"answered"|"abstained","answer":"","answered_at":null}`
+  (`index` is the surveyor's 1-based ask counter, matching its
+  `[question N/M]` narration in the log; `why` is its why-it-matters line;
+  `answered_at` is null until answered). `POST /api/jobs/:id/answers` with
+  `{"index":N,"answer":"text"}` sets the entry `answered` (with
+  `answered_at`) and the interview proceeds with the answer verbatim; a
+  duplicate or unknown index is a 409, and an empty `answer` is a 400
+  (questions abstain via the timeout, never via a blank reply). With no
+  answer within `answerTimeoutSeconds` (default **900**) — or if the
+  interview's context is cancelled — the entry is marked `abstained` and
+  the surveyor receives a `NOT_AVAILABLE` reply, so it defaults for itself
+  and notes the assumption; the job still finishes. Questions and answers
+  are also journalled into the job `log`. The UI discovers pending
+  questions by polling GET `/api/jobs/:id` (jobs have no SSE fanout).
 - **Overwrite safety (wizard + interview)**: if the target directory under
   PacksDir already exists and holds files, the job fails cleanly (status
   `failed`; `result` carries `packDir` and a `reason`, `error` repeats it)

@@ -36,6 +36,8 @@ import type {
   IntentMessageResult,
   IntentsResponse,
   Job,
+  JobAnswerInput,
+  JobAnswerResult,
   JobCreated,
   JobCreateInput,
   JobsResponse,
@@ -240,6 +242,10 @@ export const api = {
   jobCreate: (input: JobCreateInput) => post<JobCreated>("/jobs", input),
   jobsList: () => get<JobsResponse>("/jobs").then((r) => ({ jobs: arr(r.jobs) })),
   job: (id: string) => get<Job>(`/jobs/${encodeURIComponent(id)}`),
+  // Answer one interactive interview question (surveyor blocks on it). 200 =
+  // accepted, the interview continues; answering the same index again is a 409.
+  jobAnswer: (id: string, input: JobAnswerInput) =>
+    post<JobAnswerResult>(`/jobs/${encodeURIComponent(id)}/answers`, input),
 
   // ---- chat ----
   chatSend: (input: ChatSendInput) => post<ChatAccepted>("/chat", input),

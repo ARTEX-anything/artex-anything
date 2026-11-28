@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -15,7 +18,9 @@ import (
 
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/tool"
+	"gopkg.in/yaml.v3"
 
+	"github.com/artex-anything/artex-anything/engine/provers"
 	"github.com/artex-anything/artex-anything/pack"
 )
 
@@ -141,6 +146,38 @@ func submitInput(t *testing.T, a Answers) string {
 		t.Fatal(err)
 	}
 	return `{"answers": ` + string(raw) + `}`
+}
+
+// submitInputOmittingNulls marshals the survey the way a surveyor model
+// sends it: empty optional fields (the softIdentity entity's absent
+// dedupKey, say) are OMITTED, not sent as JSON null — a Go nil slice
+// marshals as null, but the exemplar YAMLs omit such fields and the
+// submit_answers schema rejects explicit nulls outright.
+func submitInputOmittingNulls(t *testing.T, a Answers) string {
+	t.Helper()
+	var doc struct {
+		Answers map[string]any `json:"answers"`
+	}
+	if err := json.Unmarshal([]byte(submitInput(t, a)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	entities, _ := doc.Answers["entities"].([]any)
+	for _, e := range entities {
+		em, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k, v := range em {
+			if v == nil {
+				delete(em, k)
+			}
+		}
+	}
+	raw, err := json.Marshal(map[string]any{"answers": doc.Answers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func surveyCtx(t *testing.T) context.Context {
@@ -331,10 +368,28 @@ func TestSystemPromptGroundsPolicyAndExemplars(t *testing.T) {
 			}
 		}
 	}
-	// Both shipped exemplars are grounded inline.
-	for _, want := range []string{"content-marketing.yaml", "data-pipeline.yaml"} {
+	// Every shipped exemplar is grounded inline — including repo-audit.yaml,
+	// the audit-campaign exemplar interview runs for audit-style descriptions
+	// ground on.
+	for _, want := range []string{"content-marketing.yaml", "data-pipeline.yaml", "repo-audit.yaml"} {
 		if !strings.Contains(sys, want) {
 			t.Errorf("system prompt missing exemplar %q", want)
+		}
+	}
+	// The exemplar count is stated from what actually loaded — never a
+	// hardcoded "two" (regression: the doctrine used to say "Two complete,
+	// validated surveys follow" while the exemplar set grew).
+	if strings.Contains(sys, "Two complete") {
+		t.Errorf("system prompt still hardcodes the exemplar count")
+	}
+	if !strings.Contains(sys, "complete, validated surveys follow") {
+		t.Errorf("system prompt missing the exemplar count statement")
+	}
+	// The audit exemplar's body (its deterministic checker command) is
+	// grounded, not just its file name.
+	for _, want := range []string{"auditcheck", "softIdentity: true"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("system prompt missing repo-audit exemplar content %q", want)
 		}
 	}
 	// Domain probes and the tool contract.
@@ -501,6 +556,263 @@ func TestSubmitSchemaMatchesAnswers(t *testing.T) {
 	}
 	if err := tool.ValidateInput(schema, json.RawMessage(`{}`)); err == nil {
 		t.Errorf("schema accepted a missing answers property")
+	}
+}
+
+// --- (g) audit exemplar: interview -> audit-shaped pack ---------------------------
+
+// auditAnswers mirrors examples/surveys/repo-audit.yaml — the survey
+// distillation of the shipped repo-audit pack (6-dimension parallel audit
+// campaign, deterministic command-prover acceptance, read-mostly guard
+// posture). Tests drive it through the interview path exactly as a real
+// audit-style session would submit it.
+func auditAnswers() Answers {
+	return Answers{
+		Domain: DomainAnswers{
+			Name: "repo-audit",
+			Description: "Autonomous repository audits: independent audit dimensions sweep the target " +
+				"repository read-only, record findings anchored to file:line evidence, and assemble a " +
+				"REPORT.md whose citations a checker verifies against the files on disk.",
+			Keywords: []string{"audit", "code-review", "security", "evidence"},
+		},
+		Entities: []EntityAnswers{
+			{Name: "repo", Label: "Target repository", DedupKey: []string{"root"}},
+			{Name: "dimension", Label: "Audit dimension", DedupKey: []string{"name"}},
+			{Name: "file", Label: "Source file", DedupKey: []string{"repo", "path"}, Parents: []string{"repo"}},
+			{Name: "symbol", Label: "Symbol", DedupKey: []string{"file", "qualname"}, Parents: []string{"file"}},
+			{Name: "dependency", Label: "Dependency", DedupKey: []string{"repo", "module"}, Parents: []string{"repo"}},
+			// Fuzzy-natural: triage judgment decides whether two reports are
+			// the same issue — advisory identity, never a fake key.
+			{Name: "issue", Label: "Audit issue", Parents: []string{"file"}, SoftIdentity: true},
+		},
+		Finding: FindingAnswers{ExtraFields: []FieldAnswer{
+			{Name: "file", Type: "string", Required: true, Description: "repo-relative evidence path"},
+			{Name: "line", Type: "number", Required: true, Description: "1-based evidence line"},
+			{Name: "severity", Type: "string", Description: "info|low|medium|high|critical"},
+			{Name: "dimension", Type: "string", Description: "audit dimension slug"},
+		}},
+		Goal: GoalAnswers{
+			// Deterministic acceptance: never a judge — the checker verifies
+			// report structure and every file:line citation against disk.
+			AutoProve:  true,
+			ProverKind: "command",
+			ProverName: "audit-check",
+			Command:    []string{"go", "run", "github.com/artex-anything/artex-anything/examples/repo-audit/testdata/auditcheck"},
+			PassWhen:   "exitZero",
+		},
+		Tools: []ToolAnswers{{
+			Name:         "repo_packages",
+			Description:  "List the target repository's Go packages (read-only inventory).",
+			Command:      []string{"go", "list", "./..."},
+			Roles:        []string{"worker", "planner"},
+			OutputFormat: "text",
+			TimeoutSec:   60,
+		}},
+		Guard: GuardAnswers{
+			// Read-mostly posture: destructive writes, history mutation and
+			// network egress are denied outright (offline mode).
+			DenyPatterns: []string{`rm\s+-rf\s+/`, `git\s+(commit|push)`, `curl|wget`},
+		},
+		Tuning: TuningAnswers{Workers: 4, HeartbeatSeconds: 120},
+	}
+}
+
+// TestSurveyAuditCampaignInterview: an audit-style interview ("audit this
+// repo for X, Y, Z") — one clarifying question about the acceptance gate,
+// then a repo-audit-shaped submit — must flow through Survey ->
+// ValidateAnswers -> Generate -> pack.ValidatePack, and the generated pack
+// must carry repo-audit's SHAPE (entity names/dedupKeys, finding payload
+// required file+line, the audit-check command prover, deny-only Bash guard,
+// repo_packages + run_prover tools) with an L1-plausible prover (the prover
+// registry builds, mirroring verify-pack's level 1).
+func TestSurveyAuditCampaignInterview(t *testing.T) {
+	ctx := surveyCtx(t)
+	prov := &scriptedSurveyorProvider{turns: []scriptTurn{
+		{tools: []fakeToolUse{{
+			name:  "ask_user",
+			input: `{"question":"What command deterministically proves the audit report is complete (checker, report path)?","why_it_matters":"goal.command is the acceptance gate"}`,
+		}}},
+		{tools: []fakeToolUse{{name: "submit_answers", input: submitInputOmittingNulls(t, auditAnswers())}}},
+		{text: "Audited dimensions, evidence anchors and the deterministic checker were grounded on the repo-audit exemplar."},
+	}}
+
+	ans, err := NewSurveyor(prov).Survey(ctx, SurveyIO{
+		In:          strings.NewReader("go run ./testdata/auditcheck\n"),
+		Out:         io.Discard,
+		Interactive: true,
+	}, "")
+	if err != nil {
+		t.Fatalf("Survey: %v", err)
+	}
+	if problems := ValidateAnswers(ans); len(problems) > 0 {
+		t.Fatalf("audit answers invalid: %v", problems)
+	}
+
+	dir := filepath.Join(t.TempDir(), "pack")
+	if err := Generate(ans, dir); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if err := pack.ValidatePack(dir); err != nil {
+		t.Fatalf("ValidatePack: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "pack.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p pack.Pack
+	if err := yaml.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+
+	if p.Name != "repo-audit" {
+		t.Errorf("pack name = %q, want repo-audit", p.Name)
+	}
+
+	// Entities: the six repo-audit types, with the real keys hard and the
+	// judgment-shaped one advisory.
+	byName := map[string]pack.EntityType{}
+	for _, e := range p.Domain.Entities {
+		byName[e.Name] = e
+	}
+	for _, want := range []string{"repo", "dimension", "file", "symbol", "dependency", "issue"} {
+		if _, ok := byName[want]; !ok {
+			t.Errorf("entity %q missing from generated pack", want)
+		}
+	}
+	if got := byName["file"].DedupKey; !reflect.DeepEqual(got, []string{"repo", "path"}) {
+		t.Errorf("file dedupKey = %v, want [repo path]", got)
+	}
+	if !byName["issue"].SoftIdentity {
+		t.Errorf("issue entity must be softIdentity (audit issues are judgment-shaped)")
+	}
+
+	// Finding payload: evidence anchors are required alongside title.
+	req, _ := p.Domain.Nodes.PayloadSchemas["finding"]["required"].([]any)
+	var reqNames []string
+	for _, r := range req {
+		reqNames = append(reqNames, fmt.Sprint(r))
+	}
+	if !reflect.DeepEqual(reqNames, []string{"title", "file", "line"}) {
+		t.Errorf("finding required = %v, want [title file line]", reqNames)
+	}
+
+	// Goal template + the one acceptance prover: deterministic, command kind.
+	if got := p.Domain.Nodes.GoalTemplate.Prover; got != "audit-check" {
+		t.Errorf("goalTemplate prover = %q, want audit-check", got)
+	}
+	if !p.Domain.Nodes.GoalTemplate.AutoProve {
+		t.Errorf("goalTemplate autoProve = false, want true")
+	}
+	if len(p.Provers) != 1 {
+		t.Fatalf("provers = %d entries, want exactly one (deterministic acceptance)", len(p.Provers))
+	}
+	pr := p.Provers[0]
+	if pr.Name != "audit-check" || pr.Kind != "command" || pr.PassWhen != "exitZero" {
+		t.Errorf("prover = %s/%s passWhen %s, want audit-check/command/exitZero", pr.Name, pr.Kind, pr.PassWhen)
+	}
+	if !reflect.DeepEqual(pr.Command, auditAnswers().Goal.Command) {
+		t.Errorf("prover command = %v, want the auditcheck checker command", pr.Command)
+	}
+
+	// Tools: the read-only inventory tool plus the wizard's run_prover
+	// wrapper carrying the same checker command.
+	var repoPackages, runProver *pack.ToolSpec
+	for i := range p.Tools {
+		switch p.Tools[i].Name {
+		case "repo_packages":
+			repoPackages = &p.Tools[i]
+		case "run_prover":
+			runProver = &p.Tools[i]
+		}
+	}
+	if repoPackages == nil || !reflect.DeepEqual(repoPackages.Command, []string{"go", "list", "./..."}) {
+		t.Errorf("repo_packages tool missing or wrong command (tools: %v)", p.Tools)
+	}
+	if runProver == nil || !reflect.DeepEqual(runProver.Command, pr.Command) {
+		t.Errorf("run_prover tool missing or not carrying the prover command")
+	}
+
+	// Guard: the read-mostly posture is deny-only rules over Bash.
+	if len(p.Guard.Rules) != 3 {
+		t.Fatalf("guard rules = %d, want 3 deny rules", len(p.Guard.Rules))
+	}
+	wantDenies := map[string]bool{`rm\s+-rf\s+/`: true, `git\s+(commit|push)`: true, `curl|wget`: true}
+	for _, r := range p.Guard.Rules {
+		if r.Action != "deny" || r.Match.Tool != "Bash" {
+			t.Errorf("guard rule %+v: want action deny on tool Bash", r)
+		}
+		if !wantDenies[r.Match.Input] {
+			t.Errorf("unexpected guard pattern %q", r.Match.Input)
+		}
+		delete(wantDenies, r.Match.Input)
+	}
+	if len(wantDenies) > 0 {
+		t.Errorf("guard patterns missing: %v", wantDenies)
+	}
+
+	// Tuning: the parallel-dimension worker pool.
+	if p.Tuning.Workers != 4 || p.Tuning.HeartbeatSeconds != 120 {
+		t.Errorf("tuning = workers %d heartbeat %ds, want 4/120", p.Tuning.Workers, p.Tuning.HeartbeatSeconds)
+	}
+
+	// L1-level: the prover registry builds over the generated pack (the
+	// cheap mirror of verify-pack's "provers build" gate; command provers
+	// need no provider).
+	if _, err := provers.NewRegistry(p.Provers, provers.WithPackDir(dir)); err != nil {
+		t.Errorf("prover registry does not build (L1): %v", err)
+	}
+}
+
+// TestSurveyExemplarsRoundTripThroughGenerator: every shipped exemplar
+// survey (examples/surveys/*.yaml, repo-audit included) must stay a valid
+// survey and generate a pack that passes pack.ValidatePack with a
+// buildable prover registry — the fixtures the interview doctrine embeds
+// can never rot.
+func TestSurveyExemplarsRoundTripThroughGenerator(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("cannot resolve repo root")
+	}
+	surveyDir := filepath.Join(filepath.Dir(file), "..", "examples", "surveys")
+	matches, err := filepath.Glob(filepath.Join(surveyDir, "*.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) < 3 {
+		t.Fatalf("expected at least 3 shipped exemplar surveys in %s, found %d", surveyDir, len(matches))
+	}
+	for _, path := range matches {
+		name := filepath.Base(path)
+		t.Run(name, func(t *testing.T) {
+			a, err := LoadAnswers(path)
+			if err != nil {
+				t.Fatalf("LoadAnswers: %v", err)
+			}
+			dir := filepath.Join(t.TempDir(), "pack")
+			if err := Generate(a, dir); err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			if err := pack.ValidatePack(dir); err != nil {
+				t.Fatalf("ValidatePack: %v", err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, "pack.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var p pack.Pack
+			if err := yaml.Unmarshal(raw, &p); err != nil {
+				t.Fatal(err)
+			}
+			// L1-level: the prover registry builds (judge provers get the
+			// scripted fake, mirroring verify-pack's provider injection).
+			if _, err := provers.NewRegistry(p.Provers,
+				provers.WithPackDir(dir),
+				provers.WithProvider(&scriptedSurveyorProvider{}),
+			); err != nil {
+				t.Errorf("prover registry does not build (L1): %v", err)
+			}
+		})
 	}
 }
 

@@ -164,6 +164,18 @@ func (p *MCPPool) entry(ctx context.Context, server string) (*poolEntry, error) 
 	e := p.connectEntry(ctx, server)
 
 	p.mu.Lock()
+	// Close may have won the race while we were connecting below (the
+	// connect runs unlocked): Close nils the entries map, so writing here
+	// without re-checking would panic on a nil map (found by the repo-audit
+	// self-campaign). Re-check and fail cleanly; the freshly-connected
+	// client is closed as best-effort teardown.
+	if p.closed {
+		p.mu.Unlock()
+		if e.client != nil {
+			_ = e.client.Close()
+		}
+		return nil, fmt.Errorf("loop: mcp pool closed (server %q unavailable)", server)
+	}
 	// A concurrent Resolve may have connected the same server while we were
 	// below; keep the first entry and discard ours (Close of the loser is
 	// safe — closing a fresh connection is best-effort teardown).
@@ -173,6 +185,15 @@ func (p *MCPPool) entry(ctx context.Context, server string) (*poolEntry, error) 
 			_ = e.client.Close()
 		}
 		return prev, prev.err
+	}
+	// A caller whose own context died mid-handshake (e.g. a worker cancelled
+	// while the MCP handshake ran) must not poison the pool: the failure is
+	// the CALLER's, not the server's — cache everything else (repo-audit
+	// finding: a transient cancellation was cached as a permanent pool
+	// error, disabling the server for the rest of the run).
+	if e.err != nil && ctx.Err() != nil {
+		p.mu.Unlock()
+		return e, e.err
 	}
 	p.entries[server] = e
 	p.mu.Unlock()

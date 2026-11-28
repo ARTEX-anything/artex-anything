@@ -585,3 +585,55 @@ func TestSettledResultRetainedAfterRunForgotten(t *testing.T) {
 		t.Errorf("result retained after task delete")
 	}
 }
+
+// Regression: the cross-pack task merge sorted by ID alone, but IDs restart
+// at 1 per pack and pack iteration comes from a Go map (randomized per
+// call) — the merged list reshuffled on every refresh. The comparator must
+// be total: created_at desc, pack asc, id desc. With identical created_at
+// timestamps and colliding ids, the order must still be deterministic.
+func TestTasksMergeDeterministicAcrossPacks(t *testing.T) {
+	packsDir := t.TempDir()
+	writeResumePackFixture(t, packsDir, "alpha")
+	writeResumePackFixture(t, packsDir, "beta")
+	// Each pack gets its own store with a task id 1 (ids collide by design).
+	stAlpha := storetest.New()
+	stBeta := storetest.New()
+	if _, err := stAlpha.CreateTask(context.Background(), "alpha", "goal a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stBeta.CreateTask(context.Background(), "beta", "goal b", ""); err != nil {
+		t.Fatal(err)
+	}
+	m, done := newTestManager(t, Options{
+		PacksDir: packsDir,
+		NewProvider: func() (llm.Provider, error) {
+			return &scriptProvider{}, nil
+		},
+	}, map[string]store.GraphStore{"alpha": stAlpha, "beta": stBeta})
+	defer done()
+
+	// Twenty refreshes: identical colliding rows must produce a byte-stable
+	// merged order every time.
+	var first string
+	for i := 0; i < 20; i++ {
+		tasks, err := m.Tasks("", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig := ""
+		for _, tk := range tasks {
+			sig += tk.Pack + ":" + fmt.Sprint(tk.ID) + ","
+		}
+		if i == 0 {
+			first = sig
+			if !strings.Contains(sig, "alpha:1") || !strings.Contains(sig, "beta:1") {
+				t.Fatalf("both packs should be present: %s", sig)
+			}
+			continue
+		}
+		if sig != first {
+			t.Fatalf("task order changed between refreshes: first=%s now=%s", first, sig)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}

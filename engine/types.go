@@ -78,6 +78,11 @@ const (
 	// prove-or-wrap-up round, and the run then settles with this reason
 	// instead of goal_met/max_turns/stopped. Task status maps to "stopped".
 	TerminalBudgetExhausted TerminalReason = "budget_exhausted"
+	// TerminalInterrupted: the host cancelled the run context without a
+	// named AbortCause (a bare context.Canceled). Distinct from "stopped"
+	// so an externally-interrupted campaign is never recorded as a
+	// completed "done" (repo-audit self-campaign finding #180).
+	TerminalInterrupted TerminalReason = "interrupted"
 )
 
 // WriteCounts summarizes agent write-back volume (ARTEX ToolSet.WriteCounts

@@ -36,6 +36,26 @@ const interruptedErr = "interrupted by server restart"
 // jobListMax caps GET /api/jobs (newest-first).
 const jobListMax = 100
 
+// jobQuestion status values (the questions[] contract on interview jobs).
+const (
+	questionPending   = "pending"   // awaiting POST /api/jobs/:id/answers
+	questionAnswered  = "answered"  // the UI answered; the surveyor proceeds with it
+	questionAbstained = "abstained" // answer timeout or cancellation: the surveyor defaulted
+)
+
+// jobQuestion is one ask_user question surfaced to the UI for answering
+// (interview jobs only; persisted in the job record and served by GET
+// /api/jobs/:id). Index is the surveyor's 1-based ask counter, matching its
+// "[question N/M]" narration in the log.
+type jobQuestion struct {
+	Index      int        `json:"index"`
+	Question   string     `json:"question"`
+	Why        string     `json:"why,omitempty"`
+	Status     string     `json:"status"`
+	Answer     string     `json:"answer"`
+	AnsweredAt *time.Time `json:"answered_at"`
+}
+
 // jobRecord is the persisted (and served) job document.
 type jobRecord struct {
 	ID        string         `json:"id"`
@@ -44,9 +64,12 @@ type jobRecord struct {
 	CreatedAt time.Time      `json:"created_at"`
 	Params    map[string]any `json:"params,omitempty"`
 	// Log is the retained tail (jobLogMax lines, "15:04:05 "-prefixed).
-	Log    []string `json:"log,omitempty"`
-	Result any      `json:"result,omitempty"`
-	Error  string   `json:"error,omitempty"`
+	Log []string `json:"log,omitempty"`
+	// Questions are the interview's ask_user questions and their answers
+	// (interview jobs; always present — empty until the surveyor asks).
+	Questions []jobQuestion `json:"questions,omitempty"`
+	Result    any           `json:"result,omitempty"`
+	Error     string        `json:"error,omitempty"`
 }
 
 // job is one job — live (this process) or replayed (loaded at boot). All
@@ -60,9 +83,10 @@ type job struct {
 	CreatedAt time.Time
 	Params    map[string]any
 
-	log    []string
-	result any
-	err    string
+	log       []string
+	questions []jobQuestion
+	result    any
+	err       string
 }
 
 // record snapshots the job under its lock.
@@ -81,6 +105,12 @@ func (j *job) record() jobRecord {
 	if len(j.log) > 0 {
 		rec.Log = append([]string(nil), j.log...)
 	}
+	if len(j.questions) > 0 || j.Kind == "interview" {
+		// Interview jobs always expose questions (an empty list until the
+		// surveyor asks); other kinds omit the field entirely.
+		rec.Questions = make([]jobQuestion, len(j.questions))
+		copy(rec.Questions, j.questions)
+	}
 	return rec
 }
 
@@ -93,6 +123,75 @@ func (t *jobTable) addLogf(j *job, format string, args ...any) {
 	}
 	j.mu.Unlock()
 	t.persist(j)
+}
+
+// appendQuestion records a pending ask_user question on a live interview job
+// and persists. The UI learns of it by polling GET /api/jobs/:id (jobs have
+// no SSE fanout — the log stream is server-wide, so the persisted record is
+// the live view too).
+func (t *jobTable) appendQuestion(j *job, q jobQuestion) {
+	j.mu.Lock()
+	j.questions = append(j.questions, q)
+	j.mu.Unlock()
+	t.persist(j)
+}
+
+// answerQuestion marks the pending question with the given index answered
+// (answer + answered_at now) and persists. False when no PENDING question
+// carries that index — unknown index or already answered/abstained (the
+// POST route's 409). The interview goroutine observes the answer by polling
+// answerOf.
+func (t *jobTable) answerQuestion(j *job, index int, answer string) (jobQuestion, bool) {
+	j.mu.Lock()
+	var out jobQuestion
+	ok := false
+	for i := range j.questions {
+		if j.questions[i].Index == index && j.questions[i].Status == questionPending {
+			now := time.Now()
+			j.questions[i].Status = questionAnswered
+			j.questions[i].Answer = answer
+			j.questions[i].AnsweredAt = &now
+			out = j.questions[i]
+			ok = true
+			break
+		}
+	}
+	j.mu.Unlock()
+	if ok {
+		t.persist(j)
+	}
+	return out, ok
+}
+
+// abstainQuestion marks the pending question with the given index abstained
+// (answer timeout or interview cancellation): the surveyor defaulted without
+// a user answer.
+func (t *jobTable) abstainQuestion(j *job, index int) {
+	j.mu.Lock()
+	matched := false
+	for i := range j.questions {
+		if j.questions[i].Index == index && j.questions[i].Status == questionPending {
+			j.questions[i].Status = questionAbstained
+			matched = true
+		}
+	}
+	j.mu.Unlock()
+	if matched {
+		t.persist(j)
+	}
+}
+
+// answerOf returns the stored answer once the question with the given index
+// has been answered (the waiter's poll read).
+func (t *jobTable) answerOf(j *job, index int) (string, bool) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for i := range j.questions {
+		if j.questions[i].Index == index && j.questions[i].Status == questionAnswered {
+			return j.questions[i].Answer, true
+		}
+	}
+	return "", false
 }
 
 // setStatus transitions the status (and error) and persists the record.
@@ -155,6 +254,7 @@ func newJobTable(dataDir string) *jobTable {
 			CreatedAt: rec.CreatedAt,
 			Params:    rec.Params,
 			log:       rec.Log,
+			questions: rec.Questions,
 			result:    rec.Result,
 			err:       rec.Error,
 		}

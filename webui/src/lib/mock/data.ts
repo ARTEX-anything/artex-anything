@@ -10,6 +10,7 @@ import type {
   GraphData,
   Health,
   Job,
+  JobQuestion,
   LlmConfig,
   MCPHealthCheck,
   MCPServer,
@@ -18,6 +19,7 @@ import type {
   MCPUserServer,
   PackInfo,
   Task,
+  TokenSplit,
   UsageTotals,
   Version,
 } from "@/lib/types";
@@ -339,6 +341,43 @@ export const usage41: UsageTotals = {
   cache_read_tokens: 4410,
   by_worker: { planner: 3210, "worker-1": 6112, "worker-2": 2018, main: 1000 },
   by_model: { "mock-model": 12340 },
+  // by_worker_split mirrors the REAL wire: store.TokenSplit has no json tags,
+  // so the server marshals Go field names ("Input"/"Output"/"CacheRead") —
+  // consumers must read both key styles (tokenSplitOf). input_unreported is
+  // not omitempty server-side either.
+  by_worker_split: {
+    planner: { Input: 2800, Output: 410, CacheRead: 950 },
+    "worker-1": { Input: 5300, Output: 812, CacheRead: 2100 },
+    "worker-2": { Input: 1750, Output: 268, CacheRead: 760 },
+    main: { Input: 870, Output: 130, CacheRead: 600 },
+  },
+  input_unreported: 2,
+};
+
+// Fixture math helpers for the global ledger fold (kept next to the fixtures
+// they serve; pure so both stay honest about the totals they claim).
+const sumRecords = (parts: Array<Record<string, number>>): Record<string, number> => {
+  const out: Record<string, number> = {};
+  for (const part of parts) for (const [k, v] of Object.entries(part)) out[k] = (out[k] ?? 0) + v;
+  return out;
+};
+
+// mergeSplits folds by_worker_split maps, emitted in the real wire's key style
+// ("Input"/"Output"/"CacheRead" — see usage41).
+const mergeSplits = (parts: Array<Record<string, TokenSplit>>): Record<string, TokenSplit> => {
+  const out: Record<string, TokenSplit> = {};
+  const add = (a: number | undefined, b: number | undefined): number => (a ?? 0) + (b ?? 0);
+  for (const part of parts) {
+    for (const [role, s] of Object.entries(part)) {
+      const cur = out[role] ?? {};
+      out[role] = {
+        Input: add(cur.Input, s.Input),
+        Output: add(cur.Output, s.Output),
+        CacheRead: add(cur.CacheRead, s.CacheRead),
+      };
+    }
+  }
+  return out;
 };
 
 export const globalUsage = {
@@ -349,6 +388,9 @@ export const globalUsage = {
     cache_read_tokens: usage41.cache_read_tokens * 2,
     by_worker: usage41.by_worker,
     by_model: usage41.by_model,
+    // Folded with task 43 right after usage43 is declared (see below).
+    by_worker_split: {},
+    input_unreported: 0,
   },
 };
 
@@ -400,6 +442,48 @@ export const tasks2: Task[] = [
       facts: 9,
       findings: 2,
       duration_ms: 964000,
+    },
+  },
+  {
+    // Terminal-reason coverage: the newer reasons ride status "stopped" on the
+    // wire (engine statusForReason) — budget_exhausted = the pack's token
+    // budget policy ended the run; interrupted = the host cancelled the run
+    // context (resumable). Both must render a labeled badge, never a blank.
+    id: 44,
+    pack: "research",
+    goal: "Survey the org's design-doc corpus for stale architecture claims",
+    description: "Cut off by tuning.budgetTokens — running intents settled, no new claims taken.",
+    status: "stopped",
+    created_at: "2026-11-26T10:30:00Z",
+    running: false,
+    result: {
+      reason: "budget_exhausted",
+      goals_met: 1,
+      goals_total: 3,
+      intents_done: 5,
+      intents_failed: 0,
+      facts: 11,
+      findings: 1,
+      duration_ms: 1_502_000,
+    },
+  },
+  {
+    id: 45,
+    pack: "refactor",
+    goal: "Extract the reporting module behind a stable interface",
+    description: "Host restart mid-campaign (bare context cancel) — resumable, not a failure.",
+    status: "stopped",
+    created_at: "2026-11-26T10:15:00Z",
+    running: false,
+    result: {
+      reason: "interrupted",
+      goals_met: 0,
+      goals_total: 2,
+      intents_done: 2,
+      intents_failed: 0,
+      facts: 4,
+      findings: 0,
+      duration_ms: 318_000,
     },
   },
 ];
@@ -822,6 +906,15 @@ export const usage43: UsageTotals = {
   cache_read_tokens: 6110,
   by_worker: { planner: 1840, "worker-1": 6210, "worker-2": 4992, "worker-3": 1460, engine: 0 },
   by_model: { "mock-model": 16890 },
+  // Same dual-key rule as usage41 (the real wire's untagged Go field names).
+  by_worker_split: {
+    planner: { Input: 1500, Output: 340, CacheRead: 500 },
+    "worker-1": { Input: 5240, Output: 970, CacheRead: 2800 },
+    "worker-2": { Input: 4100, Output: 892, CacheRead: 2100 },
+    "worker-3": { Input: 1180, Output: 280, CacheRead: 710 },
+    engine: { Input: 0, Output: 0, CacheRead: 0 },
+  },
+  input_unreported: 1,
 };
 
 export const overview43 = {
@@ -859,6 +952,10 @@ export interface MockJobState {
   result: unknown;
   error?: string;
   materialized: boolean;
+  // Interactive interview questions (the surveyor blocks on them): index →
+  // the accepted answer + its timestamp. Unanswered indexes stay "pending"
+  // and GATE the job's script (see jobGet) until answered.
+  answers: Record<number, { answer: string; answeredAt: string }>;
 }
 
 export const jobs = new Map<string, MockJobState>();
@@ -948,6 +1045,7 @@ function registerJob(
     result: JOB_RESULTS[kind] ?? null,
     error,
     materialized: false,
+    answers: {},
   };
   jobs.set(id, state);
   jobOrder.unshift(id);
@@ -994,6 +1092,51 @@ materializePack(jobs.get("job-seed-wizard") ?? seedLive);
 // a future startedAt ⇒ still pending, a state error ⇒ failed at the end).
 const JOB_MS_PER_LINE = 900;
 
+// ── Interactive interview question ───────────────────────────────────────────
+// Interview jobs ask ONE clarifying question mid-run (index 1). While it is
+// unanswered the script GATES after QUESTION_GATE_LINE lines — the surveyor
+// is blocked, so the job stays running (and the packs page keeps polling)
+// until POST /api/jobs/{id}/answers records the answer. The pending question
+// also surfaces as a log line (transcript completeness, same as the server).
+const INTERVIEW_QUESTION_INDEX = 1;
+const QUESTION_GATE_LINE = 2;
+
+const interviewQuestionText = (state: MockJobState): string => {
+  const description = typeof state.params.description === "string" ? state.params.description.trim() : "";
+  const topic = description ? ` for "${description.slice(0, 80)}"` : "";
+  return `Which repositories and output formats should the survey scope to${topic}?`;
+};
+
+const INTERVIEW_QUESTION_WHY = "The surveyor drafts the survey from this scope — it cannot continue until you answer.";
+
+// jobQuestionsFor projects the answer store onto the wire shape. A job that
+// settled without ever asking (e.g. the failed no-provider seed) carries no
+// questions; answered questions stay visible for the history Q→A collapse.
+function jobQuestionsFor(state: MockJobState, status: Job["status"]): JobQuestion[] | undefined {
+  if (state.kind !== "interview") return undefined;
+  const answered = state.answers[INTERVIEW_QUESTION_INDEX];
+  if (!answered && (status === "done" || status === "failed")) return undefined;
+  return [
+    {
+      index: INTERVIEW_QUESTION_INDEX,
+      question: interviewQuestionText(state),
+      why: INTERVIEW_QUESTION_WHY,
+      status: answered ? "answered" : "pending",
+      answer: answered?.answer ?? "",
+      answered_at: answered?.answeredAt ?? null,
+    },
+  ];
+}
+
+// jobAnswer records the surveyor's accepted answer (409 upstream on a repeat).
+export function jobAnswer(id: string, index: number, answer: string): void {
+  const state = jobs.get(id);
+  if (!state) throw new Error(`job not found: ${id}`);
+  if (state.kind !== "interview") throw new Error(`job ${id} holds no interview questions`);
+  if (state.answers[index]) throw new Error(`question #${index} is already answered`);
+  state.answers[index] = { answer, answeredAt: new Date().toISOString() };
+}
+
 export function jobGet(id: string): Job | null {
   const state = jobs.get(id);
   if (!state) return null;
@@ -1013,17 +1156,31 @@ export function jobGet(id: string): Job | null {
       status = state.error ? "failed" : "done";
     }
   }
+  // The question gate: an unanswered interview question freezes the script
+  // after QUESTION_GATE_LINE lines and appends the ask-line to the log, so
+  // the log tail shows the surveyor waiting (mirrors the server transcript).
+  const pendingQuestion =
+    state.kind === "interview" && status === "running" && !state.answers[INTERVIEW_QUESTION_INDEX];
+  if (pendingQuestion && shown > QUESTION_GATE_LINE) shown = QUESTION_GATE_LINE;
+  const stamp = (at: number) => {
+    const t = new Date(at);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())}`;
+  };
+  const log = state.lines.slice(0, shown).map((line, i) => `${stamp(state.startedAt + i * JOB_MS_PER_LINE)} ${line}`);
+  if (pendingQuestion && shown >= QUESTION_GATE_LINE) {
+    log.push(
+      `${stamp(state.startedAt + shown * JOB_MS_PER_LINE)} surveyor question #1 (interview blocked): "${interviewQuestionText(state)}"`,
+    );
+  }
   return {
     id,
     kind: state.kind as Job["kind"],
     status,
     created_at: state.createdAt,
     params: state.params,
-    log: state.lines.slice(0, shown).map((line, i) => {
-      const t = new Date(state.startedAt + i * JOB_MS_PER_LINE);
-      const p = (n: number) => String(n).padStart(2, "0");
-      return `${p(t.getHours())}:${p(t.getMinutes())}:${p(t.getSeconds())} ${line}`;
-    }),
+    log,
+    ...(state.kind === "interview" ? { questions: jobQuestionsFor(state, status) } : {}),
     result: status === "done" ? state.result : undefined,
     error: status === "failed" ? state.error : undefined,
   };
@@ -1075,10 +1232,20 @@ export function entitiesFor(taskID: number): { entities: Array<{ id: string; typ
 }
 
 // Fold task 43 into the global ledger (declared above before usage43 existed).
+// Tasks "40" and "41" both map to usage41, so every total below counts
+// usage41 twice plus usage43 — the splits stay consistent with the token sums.
 globalUsage.tasks["43"] = usage43;
 globalUsage.total.input_tokens += usage43.input_tokens;
 globalUsage.total.output_tokens += usage43.output_tokens;
 globalUsage.total.cache_read_tokens += usage43.cache_read_tokens;
+globalUsage.total.by_worker = sumRecords([usage41.by_worker, usage41.by_worker, usage43.by_worker]);
+globalUsage.total.by_model = sumRecords([usage41.by_model, usage41.by_model, usage43.by_model]);
+globalUsage.total.by_worker_split = mergeSplits([
+  usage41.by_worker_split ?? {},
+  usage41.by_worker_split ?? {},
+  usage43.by_worker_split ?? {},
+]);
+globalUsage.total.input_unreported = (usage41.input_unreported ?? 0) * 2 + (usage43.input_unreported ?? 0);
 
 export function overviewFor(taskID: number): Record<string, unknown> {
   return taskID === 43 ? overview43 : overview41;

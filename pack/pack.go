@@ -224,8 +224,11 @@ type GuardRuleMatch struct {
 	Input string `yaml:"input,omitempty" json:"input,omitempty"` // regex/substring over serialized input
 }
 
-// TuningSpec carries the engine constants ARTEX hardcodes; zero values fall
-// back to the engine defaults shown in pack.schema.json (== ARTEX values).
+// TuningSpec carries the engine constants ARTEX hardcodes; zero values
+// fall back to the ENGINE constants in engine/loop (60s heartbeat, 2
+// workers, 800ms debounce) — pack.schema.json documents suggested values
+// but the loader never applies them automatically: a zero value always
+// means "engine default", never "schema default".
 type TuningSpec struct {
 	DebounceMs       int `yaml:"debounceMs,omitempty" json:"debounceMs,omitempty"`
 	HeartbeatSeconds int `yaml:"heartbeatSeconds,omitempty" json:"heartbeatSeconds,omitempty"`

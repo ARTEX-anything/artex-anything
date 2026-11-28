@@ -10,7 +10,7 @@
     "check": "biome check",
     "check:fix": "biome check --write",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test src/lib/activity-merge.test.mjs src/lib/worker-color.test.mjs src/lib/channels.test.mjs src/lib/side-questions.test.mjs"
+    "test": "node --experimental-strip-types --test src/lib/activity-merge.test.mjs src/lib/worker-color.test.mjs src/lib/channels.test.mjs src/lib/side-questions.test.mjs src/lib/job-questions.test.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

@@ -1,7 +1,7 @@
 # Go code provenance
 
 This file tracks Go source in this repository that was copied or structurally
-adapted from ARTEX (https://github.com/AnythingLight/ARTEX, AGPL-3.0), per the
+adapted from ARTEX (https://github.com/Autumn-27/ARTEX, AGPL-3.0), per the
 project's license obligations, mirroring the `webui/PROVENANCE.md` practice.
 Each entry lists the source location, the destination file, and what was
 adapted. Files not listed here contain no ARTEX-derived Go code. Ports carry

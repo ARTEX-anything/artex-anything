@@ -43,4 +43,15 @@ ships.
   to approve; approvals persist across restarts.
 - Point tasks at throwaway working directories; workers have write access
   there by design.
+- **Known gap (v1.0)**: worker-authored fact summaries reach the planner
+  raw through `graph_overview` / `list_facts` / `node_detail` — demotion
+  currently covers done-event conclusions, worker output reads, hints and
+  findings. Treat fact summaries in read-tool output as untrusted until
+  this closes (tracked in docs/audit-findings-v1.md, demotion-bypass).
 - Prefer `budgetTokens` in pack tuning to bound runaway spend.
+- **Process environment inheritance**: pack `cli` tools and provers are
+  spawned with the server process's full environment — including any API
+  keys in env vars. Pack authors declare only what tools need; operators
+  should run the server with only the credentials it must have. (MCP
+  servers take an explicit `env` map instead — prefer that surface for
+  anything secret-bearing.)

@@ -565,6 +565,17 @@
       "launched": "Verify job {id} started",
       "failed": "Launch failed"
     },
+    "questions": {
+      "sectionTitle": "Surveyor questions",
+      "blockedHint": "the interview is paused until you answer",
+      "waiting": "Waiting for your answer",
+      "answerPlaceholder": "Type your answer…",
+      "submit": "Send answer",
+      "sending": "Sending…",
+      "sentToast": "Answer sent — the interview continues",
+      "failed": "Answer failed",
+      "abstained": "Abstained — no answer given"
+    },
     "dirLabel": "dir"
   },
   "llm-records": {
@@ -582,6 +593,13 @@
     "empty": "No usage journaled yet",
     "byWorker": "By worker — task #{id}",
     "byModel": "By model — task #{id}",
+    "byRoleTask": "Per-role split — task #{id}",
+    "byRoleTotal": "Per-role split — all tasks",
+    "roleCol": "Role",
+    "splitInput": "In",
+    "splitOutput": "Out",
+    "splitCache": "Cache read",
+    "inputUnreported": "{count, number} usage rows reported no input tokens (unknown, not free).",
     "rawTotals": "Global totals (raw)"
   },
   "aria": {
@@ -609,6 +627,15 @@
       "done": "Done",
       "failed": "Failed",
       "timeout": "Timed out"
+    },
+    "reason": {
+      "goal_met": "Goal met",
+      "max_turns": "Max turns",
+      "timeout": "Timed out",
+      "error": "Error",
+      "stopped": "Stopped",
+      "budget_exhausted": "Budget exhausted",
+      "interrupted": "Interrupted"
     },
     "severity": {
       "critical": "Critical",

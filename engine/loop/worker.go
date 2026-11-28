@@ -219,11 +219,35 @@ func (s *state) claimAndRun(ctx context.Context, name string) bool {
 			})
 		}
 		s.workers.busyUp()
-		s.runIntent(ctx, name, intent, "", "")
+		s.runIntentGuarded(ctx, name, intent, "", "")
 		s.workers.busyDown()
 		return true
 	}
 	return false
+}
+
+// runIntentGuarded contains panics from a worker session. A panicking tool,
+// provider, or hook would otherwise unwind the pool goroutine and take the
+// whole server process down (repo-audit self-campaign finding: no panic
+// containment in package loop). The intent settles blocked with the panic
+// recorded in the ledger; the pool keeps claiming.
+func (s *state) runIntentGuarded(ctx context.Context, name string, intent engine.Node, chatRequestID, chatMessage string) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.logf("%s: PANIC recovered in intent #%d: %v", name, intent.ID, r)
+			// runIntent's detachWork is straight-line (not deferred), so a
+			// panic skips it — detach here or the workExecution registry
+			// entry + steer box leak and control calls hang on the dead
+			// handle (code-review finding on the v1.0.0 hardening).
+			_, fin := s.detachWork(intent.ID)
+			if fin != nil {
+				fin(fmt.Errorf("worker session panic"))
+			}
+			s.settleIntent(context.WithoutCancel(ctx), intent, name, "blocked",
+				fmt.Sprintf("panic recovered in worker session: %v", r))
+		}
+	}()
+	s.runIntent(ctx, name, intent, chatRequestID, chatMessage)
 }
 
 // runIntent executes and fully settles one already-claimed (state=running)
@@ -520,8 +544,8 @@ func (s *state) promptIntentSession(ctx context.Context, opts agentcore.Options,
 // never through `open`, so the pool, which only claims `open`, can never
 // race it; the at-most-one-run-per-intent invariant holds because winning
 // the CAS is the sole entry and the work registry was cleared when the pause
-// settled. Nothing calls this yet (the chat wiring is a later stage); the
-// Control.SendMessage seam is live and tested at engine level.
+// settled. Called by Control.SendMessage (the human-worker chat path);
+// runIntentGuarded contains session panics the same way pool runs are.
 func (s *state) runDetachedIntent(ctx context.Context, taskID, intentID int64, requestID, message string) error {
 	if taskID != s.cfg.TaskID {
 		return fmt.Errorf("loop: task %d is not this run's task %d", taskID, s.cfg.TaskID)
@@ -555,7 +579,7 @@ func (s *state) runDetachedIntent(ctx context.Context, taskID, intentID int64, r
 			Kind: EventUser, Worker: "user", NodeID: intentID, Summary: message, Detail: message,
 		})
 	}
-	go s.runIntent(s.runCtx, "chat", node, requestID, message)
+	go s.runIntentGuarded(s.runCtx, "chat", node, requestID, message)
 	return nil
 }
 

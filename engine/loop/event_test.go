@@ -301,7 +301,11 @@ func TestHintWakesPlannerAndReachesMessage(t *testing.T) {
 	}
 
 	waitFor(t, 10*time.Second, func() bool {
-		return strings.Contains(prov.usersJoined(), "HUMAN HINT: focus on the docs folder")
+		// Hints are quoted unconditionally (injection defense): header +
+		// block-quoted body, never an inline trigger line.
+		joined := prov.usersJoined()
+		return strings.Contains(joined, "HUMAN HINT:") &&
+			strings.Contains(joined, "> focus on the docs folder")
 	})
 }
 

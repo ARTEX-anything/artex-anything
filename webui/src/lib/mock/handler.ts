@@ -11,6 +11,7 @@ import type {
   MCPUserServer,
   SideQuestionStreamEvent,
   StreamEvent,
+  Task,
 } from "@/lib/types";
 
 import * as D from "./data";
@@ -31,6 +32,11 @@ function parseBody(body: Body): Record<string, unknown> {
 function notFound(path: string): never {
   throw new Error(`mock: no route for ${path}`);
 }
+
+// allTasks is every fixture task — GET /tasks merges both stages (D.tasks2 is
+// the C3 story), so the per-id routes must resolve from the same union or
+// task-detail 404s for tasks that only exist there.
+const allTasks = (): Task[] => [...D.tasks2, ...D.tasks];
 
 export async function mockHandle<T>(method: string, path: string, body: Body): Promise<T> {
   await delay();
@@ -85,18 +91,28 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     const limit = Number(query.get("limit") ?? 0);
     let list = [...D.tasks2, ...D.tasks];
     if (status) list = list.filter((t) => t.status === status);
+    // Same total comparator as the server's manager.Tasks (task ids restart
+    // per pack, so id alone ties across packs): created_at desc → pack asc →
+    // id desc. Consumers (dashboard newest = tasks[0]) rely on the order.
+    list.sort((a, b) => {
+      const ta = Date.parse(a.created_at);
+      const tb = Date.parse(b.created_at);
+      if (ta !== tb) return tb - ta;
+      if (a.pack !== b.pack) return a.pack < b.pack ? -1 : 1;
+      return b.id - a.id;
+    });
     if (limit > 0) list = list.slice(0, limit);
     return { tasks: list } as T;
   }
   if (method === "GET" && seg[0] === "tasks" && seg.length === 2) {
     const id = Number(seg[1]);
-    const task = D.tasks.find((t) => t.id === id);
+    const task = allTasks().find((t) => t.id === id);
     if (!task) notFound(path);
     return task as T;
   }
   if (method === "DELETE" && seg[0] === "tasks" && seg.length === 2) {
     const id = Number(seg[1]);
-    const task = D.tasks.find((t) => t.id === id);
+    const task = allTasks().find((t) => t.id === id);
     if (!task) notFound(path);
     if (task.running) throw new Error("task is running; cancel it first");
     D.tasks.splice(D.tasks.indexOf(task), 1);
@@ -104,7 +120,7 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
   }
   if (method === "POST" && seg[0] === "tasks" && seg[2] === "cancel") {
     const id = Number(seg[1]);
-    const task = D.tasks.find((t) => t.id === id);
+    const task = allTasks().find((t) => t.id === id);
     if (!task?.running) throw new Error("no live run");
     task.running = false;
     task.status = "stopped";
@@ -182,6 +198,18 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     const job = D.jobGet(seg[1]);
     if (!job) notFound(path);
     return job as T;
+  }
+  // POST /jobs/{id}/answers — record one interactive interview answer (the
+  // surveyor continues with it). Repeat answers for the same index throw,
+  // which api.ts surfaces as the contract's 409 text.
+  if (method === "POST" && seg[0] === "jobs" && seg[2] === "answers" && seg.length === 3) {
+    const input = parseBody(body);
+    const index = Number(input.index);
+    if (!Number.isInteger(index) || index < 1) throw new Error("index must be a positive integer");
+    const answer = String(input.answer ?? "").trim();
+    if (!answer) throw new Error("answer must not be empty");
+    D.jobAnswer(seg[1], index, answer);
+    return { accepted: true } as T;
   }
 
   // ---- mcp registry ----
@@ -315,7 +343,9 @@ export async function mockHandle<T>(method: string, path: string, body: Body): P
     const input = parseBody(body);
     const agentKey = String(input.agent_key ?? "");
     if (!["planner", "mainagent", "worker"].includes(agentKey)) throw new Error(`unknown agent_key ${agentKey}`);
-    return D.conversationCreate(agentKey, String(input.title ?? "")) as T;
+    // Blank titles default server-side (conversations.go defaultConversationTitle).
+    const title = String(input.title ?? "").trim() || "New conversation";
+    return D.conversationCreate(agentKey, title) as T;
   }
   if (method === "GET" && seg[0] === "conversations" && seg.length === 2) {
     const conv = D.conversations.find((c) => c.id === Number(seg[1]));

@@ -1,8 +1,9 @@
-# Positioning: where this engine wins, where it doesn't, and why
+# Positioning: engineering campaigns you can inspect and resume
 
 This document is the project's positioning analysis. It is written for
 engineers evaluating the engine, and it is deliberately honest: the first
 section is about why this engine is usually the *wrong* tool.
+
 
 **What ARTEX-anything is:** a Go multi-agent **campaign orchestration
 engine**. A planner decomposes a goal into intents in a SQLite evidence
@@ -273,9 +274,27 @@ property you need at 100+ intents and cannot retrofit onto a context window.
 
 ---
 
-## 4. Honest comparison with single-agent harnesses
+## 4. Honest comparison with agent platforms
 
-| Dimension | Claude Code / Codex | OpenHands-class frameworks | ARTEX-anything |
+| Dimension | Claude Code / Codex | Devin | OpenHands-class frameworks | ARTEX-anything |
+|---|---|---|---|---|
+| Coordination substrate | the model's context window (+harness compaction) | managed cloud runtime | framework state + planner context | SQLite graph + CAS frontier |
+| Termination criterion | the model stops when it believes it's done; checks are advisory hooks | task-complete assertion + managed CI checks | task-complete assertion, verifier optional | `goal_met` requires every goal `met`; with `autoProve`, met requires a passing prover verdict |
+| Survivability | session files; resumable conversation, no orchestration state machine | managed sessions, audit logs | runtime-dependent | claims/intents/coverage/approvals durable; boot sweep + explicit/chat-triggered resume |
+| Deliverable class | diff + transcript | PRs + session logs | diff + logs | evidence graph: facts→findings with evidence links, verdict facts, queryable over HTTP |
+| Cost profile | one context; cheapest per unit | per-session pricing | moderate | high fixed floor (planner rounds + per-intent sessions + judge calls) |
+| Interactivity | excellent (native chat) | managed sessions | variable | campaigns + two chat channels (`main` with steering, `planner` hints), pause/message/resume per intent; worse for ad-hoc chat |
+| Maturity | years of production polish | production product | active research | early (v1alpha packs); smaller tool ecosystem |
+| Self-host + inspect verdict logic | full source, local | no (managed) | full source | full source; verdict path is in-repo Go |
+
+A note on Devin specifically: it is the closest product comparison for bulk
+engineering (parallel tasks, migrations, repeatable workflows, PR-oriented
+delivery) and the more natural choice when a team primarily wants managed
+ticket-to-PR execution. ARTEX-anything competes when the team wants to
+self-host the orchestration, own the SQLite evidence graph, and inspect or
+change how a campaign reaches a verdict — and when the domain's evidence
+requirements should be versioned in a pack rather than configured in a
+managed product.
 |---|---|---|---|
 | Coordination substrate | the model's context window (+harness compaction) | framework state + planner context | SQLite graph + CAS frontier |
 | Termination criterion | the model stops when it believes it's done; checks are advisory hooks | task-complete assertion, verifier optional | `goal_met` requires every goal `met`; with `autoProve`, met requires a passing prover verdict |

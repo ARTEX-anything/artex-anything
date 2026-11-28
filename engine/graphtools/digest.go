@@ -167,7 +167,7 @@ func (g *GraphTools) FoldColdFacts(ctx context.Context, round int64) (FoldResult
 		if err := g.st.SetNodeState(ctx, g.taskID, f.ID, stateArchived); err != nil {
 			return FoldResult{DigestID: digestID}, fmt.Errorf("digest fold: archiving fact #%d: %w", f.ID, err)
 		}
-		_ = g.st.Link(ctx, g.taskID, digestID, relCovers, f.ID)
+		g.linkOrWarn(ctx, digestID, relCovers, f.ID)
 	}
 	return FoldResult{DigestID: digestID, Folded: n, FromID: batch[0].ID, ToID: batch[n-1].ID}, nil
 }

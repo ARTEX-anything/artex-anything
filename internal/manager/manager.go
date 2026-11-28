@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -966,13 +967,21 @@ func (m *Manager) Tasks(status string, limit int) ([]engine.Task, error) {
 		}
 		out = append(out, ts...)
 	}
-	// Merged newest-first (each store's list is already id DESC; sort the
-	// concatenation so cross-pack interleave is correct).
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].ID > out[j-1].ID; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+	// Merged newest-first with a TOTAL comparator: task ids restart at 1
+	// per pack, so id alone ties across packs — and packNames comes from a
+	// Go map whose iteration order is randomized per call, which made the
+	// whole list reshuffle on every refresh (user-reported). Order:
+	// created_at desc, then pack name asc, then id desc — deterministic.
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
 		}
-	}
+		if a.Pack != b.Pack {
+			return a.Pack < b.Pack
+		}
+		return a.ID > b.ID
+	})
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}

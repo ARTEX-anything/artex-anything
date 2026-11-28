@@ -52,9 +52,13 @@ func (g *guardPolicy) decide(ctx context.Context, toolName string, input json.Ra
 	if g.ask == AskQueue {
 		if g.approvals == nil {
 			// AskQueue without a sink: queue mode was wired with no approval
-			// ledger; refusing every ask call would deadlock the run, so the
-			// ask degrades to allow.
-			return permission.Allowed()
+			// ledger. Fail CLOSED — an ask rule exists precisely because the
+			// call is sensitive, and silently allowing it on a wiring mistake
+			// turns the guard into decoration (repo-audit self-campaign
+			// finding #127). Deny with the rule's reason; the run proceeds
+			// without the call.
+			g.logf("guard: AskQueue wired without an ApprovalSink; denying %s (fail closed)", toolName)
+			return permission.Denied(denyMessage(d.Reason))
 		}
 		timeout := d.Timeout
 		if timeout <= 0 {

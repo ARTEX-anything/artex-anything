@@ -7,13 +7,13 @@ import Link from "next/link";
 import { RefreshCwIcon, WalletIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 
-import { fmtTokens } from "@/components/function/format";
+import { fmtTokens, tokenSplitOf } from "@/components/function/format";
 import { PayloadView } from "@/components/function/payload-view";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { GlobalUsageResponse, UsageTotals } from "@/lib/types";
+import type { GlobalUsageResponse, TokenSplit, UsageTotals } from "@/lib/types";
 
 // LLM records — the usage ledger view. CP3 journals aggregate token totals
 // per task (GET /api/usage) and per worker/model breakdowns (GET
@@ -75,6 +75,66 @@ function BreakdownTable({ title, rows }: { title: string; rows: Array<[string, n
 
 function mapRows(m: Record<string, number> | undefined): Array<[string, number]> {
   return Object.entries(m ?? {}).sort(([, a], [, b]) => b - a);
+}
+
+// WorkerSplitTable renders the usage ledger's per-role input/output/cache-read
+// breakdown (by_worker_split) plus the input_unreported footnote. Absent or
+// empty split → null (old ledgers carry totals only). Keys are read through
+// tokenSplitOf because the wire's bucket shape is dual-style (see TokenSplit).
+function WorkerSplitTable({
+  title,
+  split,
+  unreported,
+}: {
+  title: string;
+  split?: Record<string, TokenSplit>;
+  unreported?: number;
+}) {
+  const t = useTranslations("llm-records");
+  const rows = React.useMemo(
+    () =>
+      Object.entries(split ?? {})
+        .map(([role, s]) => [role, tokenSplitOf(s)] as const)
+        .sort(([, a], [, b]) => b.input + b.output - (a.input + a.output)),
+    [split],
+  );
+  if (rows.length === 0 && !unreported) return null;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">{title}</CardTitle>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-2">
+        {rows.length === 0 ? (
+          <p className="text-muted-foreground text-xs">{t("empty")}</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t("roleCol")}</TableHead>
+                <TableHead className="w-24">{t("splitInput")}</TableHead>
+                <TableHead className="w-24">{t("splitOutput")}</TableHead>
+                <TableHead className="w-24">{t("splitCache")}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(([role, s]) => (
+                <TableRow key={role}>
+                  <TableCell className="font-mono text-xs">{role}</TableCell>
+                  <TableCell className="tabular-nums text-xs">{fmtTokens(s.input)}</TableCell>
+                  <TableCell className="tabular-nums text-xs">{fmtTokens(s.output)}</TableCell>
+                  <TableCell className="tabular-nums text-xs">{fmtTokens(s.cache_read)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        {unreported ? (
+          <p className="text-muted-foreground text-xs">{t("inputUnreported", { count: unreported })}</p>
+        ) : null}
+      </CardContent>
+    </Card>
+  );
 }
 
 export default function LlmRecordsPage() {
@@ -183,6 +243,16 @@ export default function LlmRecordsPage() {
             <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
               <BreakdownTable title={t("byWorker", { id: selectedTask })} rows={mapRows(selectedUsage.by_worker)} />
               <BreakdownTable title={t("byModel", { id: selectedTask })} rows={mapRows(selectedUsage.by_model)} />
+              <WorkerSplitTable
+                title={t("byRoleTask", { id: selectedTask })}
+                split={selectedUsage.by_worker_split}
+                unreported={selectedUsage.input_unreported}
+              />
+              <WorkerSplitTable
+                title={t("byRoleTotal")}
+                split={usage.total.by_worker_split}
+                unreported={usage.total.input_unreported}
+              />
             </div>
           )}
 

@@ -393,7 +393,15 @@ export default function FunctionDashboardPage() {
                     <StatusBadge domain="task" value={task.status} dot className="px-1.5 py-0 text-[10px]" />
                   </td>
                   <td className="px-4 py-3 text-muted-foreground">
-                    {task.result ? `${task.result.reason} · ${task.result.goals_met}/${task.result.goals_total}` : "—"}
+                    {task.result ? (
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        {/* labeled/toned for every TerminalReason (see status.ts reason) */}
+                        <StatusBadge domain="reason" value={task.result.reason} className="px-1.5 py-0 text-[10px]" />
+                        {task.result.goals_met}/{task.result.goals_total}
+                      </span>
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td className="px-4 py-3 text-muted-foreground tabular-nums">{fmtRel(task.created_at)}</td>
                 </tr>

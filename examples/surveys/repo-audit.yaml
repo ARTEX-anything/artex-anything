@@ -1,0 +1,159 @@
+# repo-audit — example wizard answers (survey/v1alpha1)
+#
+# The survey distillation of the shipped repo-audit pack
+# (examples/repo-audit/pack.yaml): a read-mostly audit campaign — parallel
+# audit dimensions sweep a target repository, every finding carries file:line
+# evidence, and acceptance is fully deterministic (a command prover validates
+# the report structure and every citation against the files on disk; no
+# judge). The interview flow grounds audit-style descriptions on this
+# exemplar:
+#
+#   artex interview -description "audit this repo for X, Y, Z"
+#
+# The static wizard path replays it too:
+#
+#   go run ./cmd/artex wizard -answers examples/surveys/repo-audit.yaml -out my-pack
+#
+# SHAPE DELTAS vs the shipped pack (the exemplar generates repo-audit's
+# SHAPE — sections, entity names/dedupKeys, prover kind, guard rule
+# actions — not a byte-identical pack; the deltas below are the schema
+# surface the frozen survey does not carry):
+#   - The shipped pack's `audit-check` prover runs a checker that ships its
+#     own main.go (testdata/auditcheck). A survey can only carry argv, so
+#     the generated pack cites the checker by its module path — the same
+#     command the shipped pack.yaml declares. Cloned packs repoint it at
+#     their own checker location (see examples/repo-audit/README.md).
+#     Generation also wraps that command in a `run_prover` cli tool bound to
+#     planner/worker (wizard machinery; the shipped pack drives the prover
+#     through prove_goal/autoProve only).
+#   - Not expressible in the survey schema, hence absent from generated
+#     packs: edges.extraRelations [contradicts]; finding stateExtensions
+#     [triaged/wontfix/fixed]; goalTemplate field report_path; the severity
+#     enum (carried as a field description only); metrics (coverage,
+#     audit_verified); role phases/maxTurns and the planner's
+#     get_worker_output; guard enabledTools breadth (Read/Grep/Glob/LS/
+#     Write + repo_packages — a survey seeds Bash deny/ask rules only);
+#     tuning.plannerWakePolicy; the `cost: cheap` prover annotation; the
+#     repo_packages readOnly flag.
+apiVersion: artex-anything.dev/survey/v1alpha1
+
+domain:
+  name: repo-audit
+  description: >
+    Autonomous repository audits: independent audit dimensions sweep the
+    target repository read-only, record findings anchored to file:line
+    evidence, and assemble a REPORT.md whose structure and every citation a
+    deterministic checker verifies against the files on disk.
+  keywords: [audit, code-review, security, evidence]
+  language: en
+
+entities:
+  # The audited repository: identity by absolute root path (one pack run
+  # audits one repo).
+  - name: repo
+    label: Target repository
+    description: The audited repository, identified by its absolute root path.
+    dedupKey: [root]
+    softIdentity: false
+
+  # One parallel audit axis; the dimension slug is its identity.
+  - name: dimension
+    label: Audit dimension
+    description: One parallel audit axis (e.g. security-patterns), identified by its slug.
+    dedupKey: [name]
+    softIdentity: false
+
+  # A file belongs to its repo (parents), identity is the repo-relative path.
+  - name: file
+    label: Source file
+    description: A file in the audited repository, identified by its repo-relative path.
+    dedupKey: [repo, path]
+    parents: [repo]
+    softIdentity: false
+
+  - name: symbol
+    label: Symbol
+    description: A function, type or constant, identified by its qualified name within its file.
+    dedupKey: [file, qualname]
+    parents: [file]
+    softIdentity: false
+
+  - name: dependency
+    label: Dependency
+    description: A declared dependency (module path and version), identified within its repository.
+    dedupKey: [repo, module]
+    parents: [repo]
+    softIdentity: false
+
+  # Fuzzy-natural: "an issue" is a judgment-shaped instance (two dimensions
+  # may surface overlapping problems, and whether two reports are the same
+  # issue is triage judgment). Advisory identity only — a human merges.
+  - name: issue
+    label: Audit issue
+    description: A problem instance discovered by an audit dimension.
+    parents: [file]
+    softIdentity: true
+
+finding:
+  extraFields:
+    # Required evidence anchors — the deterministic acceptance gate checks
+    # exactly these against disk.
+    - name: file
+      type: string
+      required: true
+      description: Repo-relative path of the evidence file (forward slashes).
+    - name: line
+      type: number
+      required: true
+      description: 1-based line number of the evidence within that file.
+    # The schema carries no enums: the severity vocabulary lives in the
+    # description (the shipped pack pins it with a schema enum).
+    - name: severity
+      type: string
+      required: false
+      description: One of info|low|medium|high|critical.
+    - name: dimension
+      type: string
+      required: false
+      description: Slug of the audit dimension this finding belongs to.
+    - name: recommendation
+      type: string
+      required: false
+      description: What to do about the finding, one or two sentences.
+
+goal:
+  # Deliberately a command prover, never a judge: report structure, dimension
+  # coverage and every file:line citation are checkable deterministically.
+  autoProve: true
+  proverKind: command
+  proverName: audit-check
+  # The shipped checker, cited by module path (see the SHAPE DELTAS note
+  # above — clone-and-adapt packs point this at their own checker).
+  command: [go, run, github.com/artex-anything/artex-anything/examples/repo-audit/testdata/auditcheck]
+  passWhen: exitZero
+
+tools:
+  # Read-only inventory of the target repo. On non-Go targets this degrades
+  # to a go list error and workers fall back to the built-in search tools.
+  - name: repo_packages
+    description: List the target repository's Go packages (read-only inventory; degrades on non-Go targets).
+    command: [go, list, ./...]
+    roles: [worker, planner]
+    outputFormat: text
+    timeoutSec: 60
+
+guard:
+  denyPatterns:
+    # Read-mostly posture: destructive writes, history mutation and network
+    # egress are never autonomous in an audit. The shipped pack denies
+    # network outright (offline mode) rather than routing it to ask.
+    - 'rm\s+-rf\s+/'
+    - 'git\s+(commit|push)'
+    - 'curl|wget'
+
+tuning:
+  # Six dimensions run as parallel intents; four slots keep the pool busy
+  # without thrashing (the shipped pack also pins plannerWakePolicy:
+  # adaptive, which the survey schema does not carry).
+  workers: 4
+  heartbeatSeconds: 120

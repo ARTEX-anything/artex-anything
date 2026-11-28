@@ -101,6 +101,26 @@ Workers need read access to the target and a Go toolchain on PATH (for
 rules deny history mutation and network fetches; writes outside
 `REPORT.md` and the artifacts dir require approval.
 
+## Agentic generation
+
+This pack is now also the few-shot exemplar for audit-style *generation*:
+`artex interview -description "audit this repo for X, Y, Z"` (and the static
+wizard via `examples/surveys/repo-audit.yaml`) ground the generated survey on
+this pack's shape — the six entity types with their dedup keys, the
+deterministic `audit-check` command prover, the read-only inventory tool,
+and the deny-only read-mostly guard. The survey distillation generates this
+pack's SHAPE, not a byte-identical copy: not everything the shipped pack
+declares (extra relations, finding states, metrics, role phases, guard tool
+breadth, the `plannerWakePolicy`) is expressible in the survey schema — the
+deltas are documented in the exemplar's header comments, and cloned packs
+repoint the prover command at their own checker.
+
+One limitation to know about: `artex verify`'s review diff compares a
+generated pack against the dev exemplar by default (single hardcoded
+exemplar selection), so an interview-generated audit pack should be diffed
+manually — or reviewed via its `REVIEW.md` — rather than expected to match
+dev.
+
 ## Acceptance gate status
 
 - **L0 structural + L1 provers build: PASS** —

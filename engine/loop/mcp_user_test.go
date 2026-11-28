@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -370,5 +371,44 @@ func TestMCPPoolUserRolesScoping(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("colliding tool attached %d times, want exactly 1 (pack tool wins)", count)
+	}
+}
+
+// Regression (repo-audit self-campaign finding #225, HIGH): a lazy
+// connect runs UNLOCKED; if Close nils the entries map during that window,
+// the post-connect write panicked on a nil map. entry() must re-check
+// closed after re-acquiring the lock and fail cleanly instead.
+func TestMCPPoolEntryRaceWithClose(t *testing.T) {
+	p := mcpTestPack(map[string]pack.MCPServerSpec{"packsrv": echoServer("packsrv", true)}, nil)
+	pool := NewMCPPoolFor(p, nil, nil, nil)
+	connected := make(chan struct{})
+	pool.connect = func(_ context.Context, spec pack.MCPServerSpec) (MCPDialer, error) {
+		close(connected) // signal: we are inside the unlocked connect window
+		time.Sleep(80 * time.Millisecond)
+		return &fakeEchoClient{tools: echoInProcessTools(spec.Name)}, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := pool.Resolve(context.Background(), "packsrv", "ping")
+		errCh <- err
+	}()
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connect was never entered (fixture broken)")
+	}
+	pool.Close() // lands while entry() is between its two lock sections
+
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("entry() after Close returned nil error, want the closed-pool error")
+		}
+		if !strings.Contains(err.Error(), "pool closed") {
+			t.Errorf("err = %v, want the closed-pool error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("entry() did not return after Close (possible nil-map panic race)")
 	}
 }

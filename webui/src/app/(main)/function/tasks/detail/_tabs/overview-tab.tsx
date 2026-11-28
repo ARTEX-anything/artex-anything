@@ -115,7 +115,10 @@ export function OverviewTab({ taskId }: { taskId: number }) {
               {task.result && (
                 <>
                   <InfoRow label={t("resultReason")}>
-                    <code className="rounded bg-muted px-1.5 py-0.5 font-mono">{task.result.reason}</code>
+                    {/* domain="reason" covers every engine.TerminalReason incl.
+                        budget_exhausted / interrupted — labeled badge, never a
+                        bare string (unknown values fall back to the raw code). */}
+                    <StatusBadge domain="reason" value={task.result.reason} dot />
                   </InfoRow>
                   <InfoRow label={t("goals")}>
                     {task.result.goals_met}/{task.result.goals_total}

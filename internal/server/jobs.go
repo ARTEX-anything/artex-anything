@@ -13,6 +13,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/norma/tool"
@@ -32,6 +34,32 @@ import (
 
 // jobLogMax bounds the retained log tail per job.
 const jobLogMax = 400
+
+// Interview question queue (POST /api/jobs/:id/answers) constants.
+const (
+	// defaultAnswerTimeoutSeconds is how long a queued ask_user question
+	// waits for a UI answer before it is marked abstained and the surveyor
+	// defaults (the interview continues either way). Overridable per job via
+	// the `answerTimeoutSeconds` param.
+	defaultAnswerTimeoutSeconds = 900
+
+	// questionPollInterval is how often the interview goroutine polls the
+	// job's persisted questions for a UI answer (the POST route writes the
+	// answer under the job mutex; no channel, so the poller can also honor
+	// ctx cancellation and the timeout in one select).
+	questionPollInterval = 500 * time.Millisecond
+
+	// interviewCancelledReply is the ask_user reply when the interview's
+	// context is cancelled while a question is pending: the surveyor
+	// defaults and notes the assumption (NOT_AVAILABLE discipline).
+	interviewCancelledReply = "NOT_AVAILABLE: interview cancelled — choose a sensible default yourself, " +
+		"guided by the exemplars, and note the assumption in your final summary."
+
+	// interviewTimeoutReply is the ask_user reply when no UI answer arrives
+	// within the answer timeout: same abstain discipline as cancellation.
+	interviewTimeoutReply = "NOT_AVAILABLE: no answer arrived within the answer timeout — choose a sensible default yourself, " +
+		"guided by the exemplars, and note the assumption in your final summary."
+)
 
 // --- HTTP handlers ------------------------------------------------------------
 
@@ -75,6 +103,39 @@ func (s *Server) handleJobGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, j.record())
+}
+
+// handleJobAnswer answers one pending interview question: POST
+// /api/jobs/{id}/answers, body {"index":N,"answer":"text"} (JWT-gated like
+// every route). The entry flips to answered (answered_at now) and persists;
+// the interview goroutine polls the persisted questions and proceeds with
+// the answer. 404 unknown job; 409 no pending question with that index
+// (unknown index, already answered, or already abstained).
+func (s *Server) handleJobAnswer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Index  int    `json:"index"`
+		Answer string `json:"answer"`
+	}
+	if !decodeBody(w, r, &body) {
+		return
+	}
+	if strings.TrimSpace(body.Answer) == "" {
+		// An empty answer is never recorded: questions abstain via the
+		// answer timeout (or cancellation), never via a blank reply.
+		writeErr(w, http.StatusBadRequest, "answer must not be empty")
+		return
+	}
+	j := s.jobs.get(r.PathValue("id"))
+	if j == nil {
+		writeErr(w, http.StatusNotFound, "unknown job")
+		return
+	}
+	q, ok := s.jobs.answerQuestion(j, body.Index, body.Answer)
+	if !ok {
+		writeErr(w, http.StatusConflict, "no pending question with that index")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"question": q})
 }
 
 // paramString reads a string param.
@@ -122,25 +183,57 @@ func (s *Server) createWizardJob(params map[string]any) *job {
 	return j
 }
 
-// createInterviewJob runs the surveyor non-interactively (provider needed)
-// and generates + validates from the produced answers. The provider is the
-// real shared backend (engine.ProviderFromEnv(model) in production wiring —
+// createInterviewJob runs the surveyor (provider needed) and generates +
+// validates from the produced answers. The provider is the real shared
+// backend (engine.ProviderFromEnv(model) in production wiring —
 // manager.Provider), so the interview consumes API-key env vars exactly like
-// a task run; the survey's transcript (ask_user NOT_AVAILABLE defaults and
-// all) streams into the job log.
+// a task run; the survey's transcript (ask_user questions and all) streams
+// into the job log.
+//
+// ask_user is backed by the job's persisted questions queue: each question
+// is appended to the job record (the UI polls GET /api/jobs/:id), then the
+// surveyor blocks while the waiter polls for a POST /api/jobs/:id/answers.
+// A UI answer is returned to the surveyor verbatim; the answer timeout (the
+// `answerTimeoutSeconds` param, default defaultAnswerTimeoutSeconds) or a
+// cancelled context abstains instead — the entry is marked abstained, the
+// surveyor receives a NOT_AVAILABLE reply, and it defaults for itself.
 func (s *Server) createInterviewJob(params map[string]any) *job {
 	description := paramString(params, "description")
 	j := s.jobs.create("interview", params)
+	answerTimeout := time.Duration(paramInt(params, "answerTimeoutSeconds", defaultAnswerTimeoutSeconds)) * time.Second
+	if answerTimeout <= 0 {
+		answerTimeout = defaultAnswerTimeoutSeconds * time.Second
+	}
 	s.jobs.run(j, func(logf func(string, ...any)) (any, error) {
 		prov, err := s.mgr.Provider()
 		if err != nil {
 			return nil, fmt.Errorf("building provider: %w", err)
 		}
 		sv := wizard.NewSurveyor(prov, wizard.WithModel(s.deps.Model))
-		var out strings.Builder
-		logf("interview starting (non-interactive)")
-		a, err := sv.Survey(context.Background(), wizard.SurveyIO{Out: &out}, description)
-		for _, line := range strings.Split(strings.TrimRight(out.String(), "\n"), "\n") {
+		tr := &surveyTranscript{}
+		// Background ctx: jobs outlive requests (see the rctx note below).
+		// Nothing cancels it today — the abstain-on-cancel branch exists for
+		// a future per-job cancel API; the answer timeout abstains today.
+		ctx := context.Background()
+		logf("interview starting (questions answerable from the UI; answer timeout %s)", answerTimeout)
+		answer := func(question string, asks, maxRounds int) string {
+			// Persist the pending question (the surveyor has already
+			// narrated it to tr, including the why-it-matters line) and
+			// journal it to the log so the transcript is complete without
+			// the structured view.
+			s.jobs.appendQuestion(j, jobQuestion{
+				Index:    asks,
+				Question: question,
+				Why:      tr.lastWhy(),
+				Status:   questionPending,
+			})
+			logf("question %d/%d: %s", asks, maxRounds, question)
+			reply := s.awaitJobAnswer(ctx, j, asks, answerTimeout, logf)
+			logf("answer to question %d: %s", asks, reply)
+			return reply
+		}
+		a, err := sv.Survey(ctx, wizard.SurveyIO{Out: tr, Answer: answer}, description)
+		for _, line := range strings.Split(strings.TrimRight(tr.text(), "\n"), "\n") {
 			if line != "" {
 				logf("%s", line)
 			}
@@ -151,6 +244,89 @@ func (s *Server) createInterviewJob(params map[string]any) *job {
 		return s.generateFromAnswers(j, a, params, logf)
 	})
 	return j
+}
+
+// awaitJobAnswer blocks until question `index` on job j is answered through
+// the POST route (the waiter polls the persisted entry every
+// questionPollInterval), the answer timeout elapses, or ctx is done. The
+// returned string is the ask_user reply — "" is never returned: timeout and
+// cancellation return an abstain reply the surveyor defaults on, and the
+// persisted entry is marked abstained to match.
+func (s *Server) awaitJobAnswer(ctx context.Context, j *job, index int, timeout time.Duration, logf func(string, ...any)) string {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(questionPollInterval)
+	defer ticker.Stop()
+	for {
+		if answer, ok := s.jobs.answerOf(j, index); ok {
+			if strings.TrimSpace(answer) == "" {
+				// Defensive: the route 400s empty answers, so a blank stored
+				// answer can only appear by hand-editing the state file —
+				// abstain, exactly like the SurveyIO seam would.
+				s.jobs.abstainQuestion(j, index)
+				logf("question %d abstained: empty answer", index)
+				return interviewTimeoutReply
+			}
+			return answer
+		}
+		select {
+		case <-ctx.Done():
+			s.jobs.abstainQuestion(j, index)
+			logf("question %d abstained: interview cancelled", index)
+			return interviewCancelledReply
+		case <-timer.C:
+			s.jobs.abstainQuestion(j, index)
+			logf("question %d abstained: no answer within %s; the surveyor will default", index, timeout)
+			return interviewTimeoutReply
+		case <-ticker.C:
+		}
+	}
+}
+
+// surveyTranscript is the interview's SurveyIO.Out: it retains the full
+// transcript (drained into the job log when Survey returns) and captures the
+// most recent "why it matters" line the surveyor narrates before each queued
+// ask_user — SurveyIO.Answer's signature does not carry the why, so the
+// job's structured question entry grabs it from here.
+type surveyTranscript struct {
+	mu   sync.Mutex
+	all  strings.Builder
+	line []byte // partial (newline-terminated) line buffer
+	why  string // most recent "why it matters: …" line
+}
+
+func (t *surveyTranscript) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	t.all.Write(p)
+	t.line = append(t.line, p...)
+	for {
+		i := bytes.IndexByte(t.line, '\n')
+		if i < 0 {
+			break
+		}
+		line := string(t.line[:i])
+		t.line = t.line[i+1:]
+		if why, ok := strings.CutPrefix(line, "why it matters: "); ok {
+			t.why = strings.TrimSpace(why)
+		}
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+// text is the full transcript so far.
+func (t *surveyTranscript) text() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.all.String()
+}
+
+// lastWhy is the most recent why-it-matters line narrated to Out ("" before
+// the first question or when the surveyor omitted it).
+func (t *surveyTranscript) lastWhy() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.why
 }
 
 // generateFromAnswers is the shared wizard/interview generation tail: pick

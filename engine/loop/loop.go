@@ -78,9 +78,11 @@ var (
 		Text: "token budget exhausted; no new intents, running work settled"}
 )
 
-// Tuning defaults (docs/design/00-domainpack.md §4). The
-// heartbeat default here is 60s — Phase 2 runs small tasks; the pack schema
-// default of 600s applies when a pack explicitly wants long heartbeats.
+// Tuning defaults (docs/design/00-domainpack.md §4). The heartbeat default
+// here is 60s — sized for interactive runs; packs wanting long heartbeats
+// declare it explicitly. Note the pack SCHEMA's suggested values (see
+// pack.schema.json) are documentation only — the loader never applies them;
+// a zero tuning value always resolves to these engine constants.
 const (
 	DefaultDebounceMs       = 800
 	DefaultHeartbeatSeconds = 60
@@ -108,8 +110,10 @@ const (
 	WakePolicyAdaptive = "adaptive"
 )
 
-// doneChannelSize bounds the NotifyDone buffer (graphtools Deps.NotifyDone
-// sends non-blocking; overflow is dropped with a log line).
+// doneChannelSize bounds the loop's notifyDone buffer: the loop's own
+// callback performs the buffered non-blocking send (graphtools declares
+// Deps.NotifyDone but does not invoke it today — DoneEvent wakes come from
+// settleIntent); overflow is dropped with a log line.
 const doneChannelSize = 64
 
 // settleGrace bounds how long complete waits for cancelled workers to land
@@ -754,11 +758,12 @@ func rearmHeartbeat(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-// workerActive reports whether at least one worker currently holds a
-// claimed (state=running) intent. Primary signal is the in-memory busy
-// counter (workerSet brackets runIntent); when it reads zero the store is
-// consulted, closing the claim→counter race window and covering any
-// running intent outside this process's bookkeeping.
+// workerActive reports whether the store reports any active intent (open,
+// running, or paused). Primary signal is the in-memory busy counter
+// (workerSet brackets runIntent) — which IS running-only; when it reads
+// zero the store is consulted, closing the claim→counter race window and
+// covering open (pending dispatch) and paused (user-held) intents outside
+// the busy counter's view.
 func (s *state) workerActive(ctx context.Context) bool {
 	if s.workers.busyCount() > 0 {
 		return true
@@ -769,7 +774,23 @@ func (s *state) workerActive(ctx context.Context) bool {
 
 // plannerLoop is the event-driven wake loop: seed round at entry, then edge
 // (DoneEvent) with debounce drain and heartbeat fallback.
-func (s *state) plannerLoop(ctx context.Context) (engine.EngineResult, error) {
+func (s *state) plannerLoop(ctx context.Context) (result engine.EngineResult, err error) {
+	// Panic containment: a panicking planner session (provider, hook, tool)
+	// must abort the run cleanly — surfaced as an infra error through Run's
+	// normal error path — not unwind into the server process.
+	defer func() {
+		if r := recover(); r != nil {
+			s.logf("planner: PANIC recovered: %v", r)
+			infErr := fmt.Errorf("loop: planner panic recovered: %v", r)
+			s.failInfra(infErr)
+			// Settle the task like every other terminal path (the wake
+			// infra branch): without complete() the store keeps
+			// status='running' with unswept intents, and boot recovery
+			// would treat the dead run as in-flight forever (code-review
+			// finding on the v1.0.0 hardening).
+			result, err = s.complete(context.WithoutCancel(ctx), engine.TerminalError, "failed", AbortEngineError), infErr
+		}
+	}()
 	heartbeat := time.NewTimer(s.tuning.heartbeat)
 	defer heartbeat.Stop()
 
@@ -889,8 +910,15 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 	// 2. Goalless branch: no open goal at all. On the very
 	// first wake we still force one planner round (the seed round — the
 	// planner turns the task description into goals/intents).
-	active, _ := s.store.HasActiveIntent(ctx, s.cfg.TaskID)
-	openGoal, _ := s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	active, activeErr := s.store.HasActiveIntent(ctx, s.cfg.TaskID)
+	openGoal, goalErr := s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	if activeErr != nil || goalErr != nil {
+		// A transient store error must never read as "nothing left" — that
+		// settles tasks with live work as goalless (repo-audit self-campaign
+		// finding). Treat the state as active and wait for the next wake.
+		s.logf("wake state probe failed (active: %v, goal: %v); treating state as active", activeErr, goalErr)
+		active, openGoal = true, true
+	}
 	if !first && !openGoal && !active {
 		return true, s.complete(ctx, engine.TerminalStopped, "done", AbortGoalless), nil
 	}
@@ -985,8 +1013,12 @@ func (s *state) wake(ctx context.Context, events []engine.DoneEvent, first bool,
 		s.logf("all goals met after round %d (%d/%d)", *rounds, gm, gt)
 		return true, s.complete(ctx, engine.TerminalGoalMet, "done", AbortGoalMet), nil
 	}
-	active, _ = s.store.HasActiveIntent(ctx, s.cfg.TaskID)
-	openGoal, _ = s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	active, activeErr = s.store.HasActiveIntent(ctx, s.cfg.TaskID)
+	openGoal, goalErr = s.store.HasOpenGoal(ctx, s.cfg.TaskID)
+	if activeErr != nil || goalErr != nil {
+		s.logf("wake state probe failed (active: %v, goal: %v); treating state as active", activeErr, goalErr)
+		active, openGoal = true, true
+	}
 	if !openGoal && !active {
 		return true, s.complete(ctx, engine.TerminalStopped, "done", AbortGoalless), nil
 	}
@@ -1177,6 +1209,12 @@ func reasonForCause(err error) engine.TerminalReason {
 			return engine.TerminalError
 		}
 	}
+	// A bare cancellation (host cancelled the parent context without a
+	// named cause) is an INTERRUPTION, not a completion — distinct status
+	// downstream so it is never recorded as "done" (repo-audit finding).
+	if errors.Is(err, context.Canceled) {
+		return engine.TerminalInterrupted
+	}
 	return engine.TerminalStopped
 }
 
@@ -1186,6 +1224,10 @@ func statusForReason(reason engine.TerminalReason) string {
 		return "done"
 	case engine.TerminalError, engine.TerminalTimeout:
 		return "failed"
+	case engine.TerminalInterrupted:
+		// Externally interrupted: not success ("done"), not failure — the
+		// campaign can be resumed (boot recovery / explicit resume).
+		return "stopped"
 	default:
 		// budget_exhausted and anything unrecognized: "stopped" — the run
 		// ended by policy, not by success or failure.

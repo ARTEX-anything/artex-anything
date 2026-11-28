@@ -2,6 +2,28 @@
 // dashboard/chat helpers (fmtTokens, fmtRel, fmtDuration) to the CP3 data
 // shapes (RFC3339 timestamps, token totals without cache-write buckets).
 
+import type { TokenSplit } from "@/lib/types";
+
+// NormalizedTokenSplit is the canonical lowercase form every consumer reads.
+export interface NormalizedTokenSplit {
+  input: number;
+  output: number;
+  cache_read: number;
+}
+
+// tokenSplitOf reads one by_worker_split bucket in whichever key style the
+// server sent. store.TokenSplit has no json tags today, so the real wire is
+// "Input"/"Output"/"CacheRead"; the API doc specifies lowercase snake_case —
+// both are accepted here (see TokenSplit in lib/types.ts).
+export function tokenSplitOf(split: TokenSplit | undefined): NormalizedTokenSplit {
+  const n = (v: number | undefined): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  return {
+    input: n(split?.input ?? split?.Input),
+    output: n(split?.output ?? split?.Output),
+    cache_read: n(split?.cache_read ?? split?.CacheRead),
+  };
+}
+
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 export function fmtTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;

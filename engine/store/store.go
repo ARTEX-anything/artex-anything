@@ -137,9 +137,9 @@ type ActivityRow struct {
 // detail counts; input INCLUDES cache-read on every provider format, so
 // input >= cache-read by construction).
 type TokenSplit struct {
-	Input     int64
-	Output    int64
-	CacheRead int64
+	Input     int64 `json:"input"`
+	Output    int64 `json:"output"`
+	CacheRead int64 `json:"cache_read"`
 }
 
 // UsageTotals aggregates the token ledger of one task.

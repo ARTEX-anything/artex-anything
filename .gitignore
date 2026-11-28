@@ -26,3 +26,6 @@ Thumbs.db
 internal/server/webui/dist/
 mcp_servers.json
 .artex/
+
+# in-flight campaign artifacts
+REPORT.md

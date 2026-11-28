@@ -216,7 +216,9 @@ func (s *Server) sideSnapshotTaskChat(ctx context.Context, p sideq.Parent) (side
 	if err != nil {
 		return sideq.Snapshot{}, err
 	}
-	rows, err := st.TailActivity(ctx, p.ID, 0, 0)
+	// Bounded read: the snapshot needs only the tail; materializing the
+	// whole ledger for one question is waste on long campaigns.
+	rows, err := st.TailActivity(ctx, p.ID, 0, sideq.MaxSnapshotMessages*4)
 	if err != nil {
 		return sideq.Snapshot{}, err
 	}

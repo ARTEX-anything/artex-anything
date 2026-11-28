@@ -255,6 +255,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/jobs", s.requireAuth(s.handleJobCreate))
 	mux.HandleFunc("GET /api/jobs", s.requireAuth(s.handleJobList))
 	mux.HandleFunc("GET /api/jobs/{id}", s.requireAuth(s.handleJobGet))
+	mux.HandleFunc("POST /api/jobs/{id}/answers", s.requireAuth(s.handleJobAnswer))
 
 	// --- LLM config ---
 	mux.HandleFunc("GET /api/llm", s.requireAuth(s.handleLLMGet))

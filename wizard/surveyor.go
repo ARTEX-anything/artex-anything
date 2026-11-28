@@ -8,7 +8,7 @@ package wizard
 // Design (docs/design/00-domainpack.md §5, D14 — exemplar-grounded
 // generation): the surveyor's doctrine embeds the question policy
 // programmatically from Questions(), so prompt and CLI can never drift, and
-// grounds it in the two exemplar surveys (examples/surveys/*.yaml) rendered
+// grounds it in the exemplar surveys (examples/surveys/*.yaml) rendered
 // inline. The interview is a bounded agent session (norma agentcore) with
 // exactly two tools:
 //
@@ -76,10 +76,28 @@ const (
 // SurveyIO is the interview's human I/O. Interactive sessions read one line
 // per ask_user from In and write questions (and assistant narration) to Out;
 // non-interactive sessions only write.
+//
+// A non-nil Answer backs ask_user with a caller-owned reply queue (e.g. a UI
+// answering a persisted question) instead of stdin. The queue takes
+// precedence: when Answer is set, ask_user narrates the question to Out (so
+// the transcript records it), then BLOCKS inside Answer until it returns the
+// user's reply — Interactive and In are ignored (a queue-backed session may
+// omit In and still carry no seed, like an interactive one). A reply that is
+// empty after TrimSpace means the user abstained (the queue gave up): the
+// empty string is NEVER surfaced as an answer — ask_user returns the
+// nonInteractiveAskReply so the surveyor defaults for itself and notes the
+// assumption.
 type SurveyIO struct {
 	In          io.Reader
 	Out         io.Writer
 	Interactive bool
+	// Answer, when non-nil, supplies each ask_user reply from the caller's
+	// queue and the call blocks until it returns. question is the asked
+	// question; asks is the 1-based ask counter (matching the "[question
+	// N/M]" narration just written to Out) and maxRounds the interview's
+	// question budget. Nil (the default, e.g. cmd/artex/interview) keeps the
+	// stdin / non-interactive behavior unchanged.
+	Answer func(question string, asks, maxRounds int) string
 }
 
 // Surveyor interviews a user (or reads a description) into validated
@@ -192,10 +210,11 @@ func (s *Surveyor) Survey(ctx context.Context, sio SurveyIO, seed string) (*Answ
 	if sio.Out == nil {
 		return nil, errors.New("wizard: survey requires an output writer (SurveyIO.Out)")
 	}
-	if sio.Interactive && sio.In == nil {
+	queueBacked := sio.Answer != nil // the reply queue replaces stdin entirely
+	if sio.Interactive && !queueBacked && sio.In == nil {
 		return nil, errors.New("wizard: interactive survey requires an input reader (SurveyIO.In)")
 	}
-	if !sio.Interactive && strings.TrimSpace(seed) == "" {
+	if !sio.Interactive && !queueBacked && strings.TrimSpace(seed) == "" {
 		return nil, errors.New("wizard: non-interactive survey requires a seed description")
 	}
 
@@ -360,6 +379,24 @@ func (s *Surveyor) buildAskUserTool(sio SurveyIO, st *surveyState,
 				st.askExceeded = true
 				return toolErrorf("ask_user budget exhausted: the hard cap of %d questions is used up; "+
 					"stop asking and finish with submit_answers using your best-supported values", s.maxRounds), nil
+			}
+			if sio.Answer != nil {
+				// Queue-backed ask (SurveyIO.Answer): the narration still goes
+				// to Out so the transcript records the question, then the call
+				// BLOCKS on the queue until a reply arrives. Interactive is
+				// ignored when Answer is set — the queue takes precedence.
+				fmt.Fprintf(sio.Out, "\n[question %d/%d] %s\n", st.asks, s.maxRounds, q.Question)
+				if strings.TrimSpace(q.Why) != "" {
+					fmt.Fprintf(sio.Out, "why it matters: %s\n", q.Why)
+				}
+				reply := strings.TrimSpace(sio.Answer(q.Question, st.asks, s.maxRounds))
+				if reply == "" {
+					// An empty queued reply is an abstention, never an answer:
+					// hand back the not-available sentinel so the surveyor
+					// defaults for itself and notes the assumption.
+					return tool.Text(nonInteractiveAskReply), nil
+				}
+				return tool.Text(reply), nil
 			}
 			if !sio.Interactive {
 				return tool.Text(nonInteractiveAskReply), nil
@@ -649,20 +686,34 @@ tuning -> variables. Never invent fields beyond these.
   machine (curl, network egress) on ask — a human decision, not a silent block.
 - softIdentity: use it for entities whose borders depend on taxonomy or judgment;
   everything else needs a real, agent-providable dedupKey.
+`)
+	exemplars := loadExemplars(s.exemplarPaths)
 
+	b.WriteString(`
 ## Exemplars
 
-Two complete, validated surveys follow. Match their shape, level of detail, and
-conservatism — do not copy their content into unrelated domains.
+`)
+	// The exemplar count is stated from what actually loaded (never a
+	// hardcoded "two"): exemplars are whatever examples/surveys/*.yaml ships
+	// or the caller passes via WithExemplars.
+	switch {
+	case len(exemplars) == 0:
+		b.WriteString("(No exemplar files were found in this deployment; rely on the policy above.)\n\n")
+	case len(exemplars) == 1:
+		b.WriteString(`One complete, validated survey follows. Match its shape, level of detail, and
+conservatism — do not copy its content into unrelated domains.
 
 `)
-	for _, ex := range loadExemplars(s.exemplarPaths) {
+	default:
+		fmt.Fprintf(&b, `%d complete, validated surveys follow. Match their shape, level of detail, and
+conservatism — do not copy their content into unrelated domains.
+
+`, len(exemplars))
+	}
+	for _, ex := range exemplars {
 		b.WriteString("### Exemplar: " + ex.name + "\n\n```yaml\n")
 		b.WriteString(strings.TrimRight(ex.body, "\n"))
 		b.WriteString("\n```\n\n")
-	}
-	if len(s.exemplarPaths) == 0 {
-		b.WriteString("(No exemplar files were found in this deployment; rely on the policy above.)\n\n")
 	}
 
 	b.WriteString(`## Output discipline

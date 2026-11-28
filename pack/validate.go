@@ -317,6 +317,15 @@ func (v *validator) checkTools() {
 			if len(t.Command) == 0 {
 				v.add(field, "kind cli requires a non-empty command")
 			}
+			if t.Workdir != "" {
+				// The engine joins spec.Workdir onto the run working
+				// directory (cmd.Dir). An absolute path or a '..' segment
+				// would escape the run's workspace entirely — the audit pack
+				// contract is that declared workdirs live INSIDE the target.
+				if filepath.IsAbs(t.Workdir) || containsDotDot(t.Workdir) {
+					v.add(field, "workdir %q must be a relative path without '..' segments (it is joined under the run working directory)", t.Workdir)
+				}
+			}
 		case "inprocess":
 			if t.Builtin == "" {
 				v.add(field, "kind inprocess requires builtin handler id")
@@ -649,4 +658,16 @@ func (v *validator) checkTuning() {
 			v.add(c.field, "%d must be positive (0 = engine default)", c.got)
 		}
 	}
+}
+
+// containsDotDot reports whether the path contains a '..' path segment
+// (not a bare substring — "a..b" and "..-backup" are legitimate names).
+// ToSlash first: on Windows a raw backslash form is still segment-checked.
+func containsDotDot(p string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }

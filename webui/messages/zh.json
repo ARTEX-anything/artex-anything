@@ -565,6 +565,17 @@
       "launched": "校验任务 {id} 已启动",
       "failed": "启动失败"
     },
+    "questions": {
+      "sectionTitle": "调查员提问",
+      "blockedHint": "在您回答之前访谈将保持暂停",
+      "waiting": "等待您的回答",
+      "answerPlaceholder": "输入您的回答…",
+      "submit": "发送回答",
+      "sending": "发送中…",
+      "sentToast": "回答已发送，访谈继续进行",
+      "failed": "回答失败",
+      "abstained": "已弃权 — 未作答"
+    },
     "dirLabel": "目录"
   },
   "llm-records": {
@@ -582,6 +593,13 @@
     "empty": "尚无用量记录",
     "byWorker": "按 worker — 任务 #{id}",
     "byModel": "按模型 — 任务 #{id}",
+    "byRoleTask": "按角色拆分 — 任务 #{id}",
+    "byRoleTotal": "按角色拆分 — 全部任务",
+    "roleCol": "角色",
+    "splitInput": "输入",
+    "splitOutput": "输出",
+    "splitCache": "缓存读",
+    "inputUnreported": "{count, number} 条用量记录未上报输入 Token（未知，并非为零）。",
     "rawTotals": "全局总量（原始）"
   },
   "aria": {
@@ -609,6 +627,15 @@
       "done": "已完成",
       "failed": "失败",
       "timeout": "已超时"
+    },
+    "reason": {
+      "goal_met": "目标达成",
+      "max_turns": "轮次用尽",
+      "timeout": "已超时",
+      "error": "错误",
+      "stopped": "已停止",
+      "budget_exhausted": "预算耗尽",
+      "interrupted": "被中断"
     },
     "severity": {
       "critical": "严重",

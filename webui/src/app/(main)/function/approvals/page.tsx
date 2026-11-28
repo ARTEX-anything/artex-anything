@@ -17,6 +17,19 @@ import { Input } from "@/components/ui/input";
 import { api } from "@/lib/api";
 import type { Approval } from "@/lib/types";
 
+// approvalInputText renders the approval's input payload. The server
+// serializes approvalDTO.Input as a JSON-encoded STRING; JSON.stringify-ing
+// that double-encodes it (quoted + escaped) — strings pass through verbatim,
+// anything else (mock objects, future shapes) gets stringified.
+function approvalInputText(input: unknown): string {
+  if (typeof input === "string") return input;
+  try {
+    return JSON.stringify(input, null, 2);
+  } catch {
+    return String(input);
+  }
+}
+
 // Approvals — the cross-task pending queue (GET /api/approvals/pending),
 // auto-refreshed every 5s. Each card: tool name, truncated input preview
 // (collapsible to full JSON, ARTEX approval-records styling), task link, and
@@ -28,6 +41,8 @@ export default function ApprovalsPage() {
   const [error, setError] = React.useState<string | null>(null);
   const [reasons, setReasons] = React.useState<Record<number, string>>({});
   const [deciding, setDeciding] = React.useState<number | null>(null);
+  // Bumped after a decision so the 5s poll's next tick is not the only
+  // refresh path (the tick itself is never read — the setter is the trigger).
   const [_refreshTick, setRefreshTick] = React.useState(0);
 
   React.useEffect(() => {
@@ -104,7 +119,7 @@ export default function ApprovalsPage() {
             <Collapsible>
               <div className="relative">
                 <pre className="max-h-24 overflow-hidden whitespace-pre-wrap break-all rounded bg-muted/50 p-2 pr-16 font-mono text-[11px] leading-relaxed">
-                  {JSON.stringify(a.input, null, 2)}
+                  {approvalInputText(a.input)}
                 </pre>
                 <CollapsibleTrigger className="absolute top-1.5 right-1.5 rounded bg-background/80 px-1.5 py-0.5 text-[10px] text-muted-foreground hover:text-foreground">
                   {t("showAll")}
@@ -112,7 +127,7 @@ export default function ApprovalsPage() {
               </div>
               <CollapsibleContent>
                 <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-2 font-mono text-[11px] leading-relaxed">
-                  {JSON.stringify(a.input, null, 2)}
+                  {approvalInputText(a.input)}
                 </pre>
               </CollapsibleContent>
             </Collapsible>

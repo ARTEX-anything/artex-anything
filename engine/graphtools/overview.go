@@ -159,7 +159,9 @@ func (g *GraphTools) overviewJSON(ctx context.Context) (map[string]any, error) {
 			m["covered_count"] = c
 		}
 		if s, ok := n.Payload["summary"].(string); ok {
-			m["summary"] = digestPreview(s)
+			// Digest summaries condense worker-authored facts — still
+			// worker-derived content.
+			m["summary"] = QuoteUntrusted(WorkerAuthoredSummaryHeader, digestPreview(s))
 		}
 		dItems = append(dItems, m)
 	}
@@ -171,15 +173,28 @@ func (g *GraphTools) overviewJSON(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	sortNodesDesc(findings)
+	// Rank the window by priority (severity-derived at report time) desc,
+	// then newest: with more findings than window slots, HIGH findings must
+	// not scroll out behind fresh INFO ones — severity, not recency alone,
+	// decides what the planner sees. Legacy findings (all priority 5) keep
+	// the old recency order by construction.
+	sort.SliceStable(findings, func(i, j int) bool {
+		if findings[i].Priority != findings[j].Priority {
+			return findings[i].Priority > findings[j].Priority
+		}
+		return findings[i].ID > findings[j].ID
+	})
 	fItems = make([]map[string]any, 0, caps.findings)
 	for _, n := range head(findings, caps.findings) {
-		m := map[string]any{"id": n.ID, "state": n.State}
+		m := map[string]any{"id": n.ID, "state": n.State, "priority": n.Priority}
+		if sev, ok := n.Payload["severity"].(string); ok {
+			m["severity"] = sev
+		}
 		if t, ok := n.Payload["title"].(string); ok {
-			m["title"] = t
+			m["title"] = QuoteUntrusted(WorkerAuthoredSummaryHeader, t)
 		}
 		if s, ok := n.Payload["summary"].(string); ok {
-			m["summary"] = s
+			m["summary"] = QuoteUntrusted(WorkerAuthoredSummaryHeader, s)
 		}
 		if fi := g.yieldedByIntent(ctx, n.ID); fi > 0 {
 			m["from_intent"] = fi
@@ -283,7 +298,11 @@ func (g *GraphTools) yieldedByIntent(ctx context.Context, nodeID int64) int64 {
 func (g *GraphTools) factItem(ctx context.Context, n engine.Node) map[string]any {
 	m := map[string]any{"id": n.ID, "state": n.State}
 	if s, ok := n.Payload["summary"].(string); ok {
-		m["summary"] = s
+		// Worker-authored text reaching the planner's highest-traffic
+		// window: quoted untrusted like every other render surface (the
+		// overview is prefetched into EVERY planner wake — the primary
+		// context-injection surface, repo-audit finding + v1.0 review).
+		m["summary"] = QuoteUntrusted(WorkerAuthoredSummaryHeader, s)
 	}
 	if c, ok := n.Payload["confidence"].(string); ok {
 		m["confidence"] = c

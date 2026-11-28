@@ -58,9 +58,10 @@ export const NAV_GROUPS: NavGroup[] = [
       { id: "llm", url: "/system/llm", icon: Brain },
       { id: "logs", url: "/system/logs", icon: ScrollText },
       { id: "settings", url: "/system/settings", icon: Settings2 },
-      // Registry viewers — stub pages for now (see /system/*), badged "soon".
+      // MCP is fully implemented (registry + user-server CRUD + health).
+      { id: "mcp", url: "/system/mcp", icon: Plug },
+      // Registry viewers still stub pages — badged honestly.
       { id: "agents", url: "/system/agents", icon: Bot, badge: "soon" },
-      { id: "mcp", url: "/system/mcp", icon: Plug, badge: "soon" },
       { id: "skills", url: "/system/skills", icon: Sparkles, badge: "soon" },
       { id: "tools", url: "/system/tools", icon: Wrench, badge: "soon" },
     ],

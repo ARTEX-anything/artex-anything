@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/artex-anything/artex-anything/engine"
+	"github.com/artex-anything/artex-anything/engine/store"
 	"github.com/artex-anything/artex-anything/engine/store/storetest"
 	"github.com/artex-anything/artex-anything/pack"
 )
@@ -356,4 +357,34 @@ func TestOverviewBoundedWithDigests(t *testing.T) {
 	if got := ov["facts_total"].(int); got != 500 {
 		t.Errorf("facts_total = %d, want 500 (honest: archived facts still exist)", got)
 	}
+}
+
+// Regression (repo-audit finding #295): lineage-critical Link writes were
+// silently discarded (`_ =`). They must surface through deps.Warn so a
+// broken provenance chain is visible.
+func TestLinkFailureWarns(t *testing.T) {
+	st := newTestStore(t)
+	var warns []string
+	g := mustBuild(t, testPack(), st, Deps{Warn: func(f string, a ...any) {
+		warns = append(warns, f)
+	}})
+	// A wrapped store whose Link always fails.
+	g.st = &failingLinkStore{GraphStore: st}
+	ctx := context.Background()
+	g.linkOrWarn(ctx, 1, relYields, 2)
+	if len(warns) == 0 {
+		t.Fatal("Link failure did not warn")
+	}
+	// deps.Warn is format+args; the raw format string is what the sink sees.
+	if !strings.Contains(warns[0], "link %s %d") {
+		t.Errorf("warn = %q, want the link failure format", warns[0])
+	}
+}
+
+type failingLinkStore struct {
+	store.GraphStore
+}
+
+func (s *failingLinkStore) Link(_ context.Context, taskID int64, from int64, rel string, to int64) error {
+	return fmt.Errorf("synthetic link failure")
 }

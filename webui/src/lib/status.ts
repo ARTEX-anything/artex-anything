@@ -65,6 +65,23 @@ const task: Record<string, StatusMeta> = {
   timeout: { key: "task.timeout", tone: "amber" },
 };
 
+// Task/settled-run terminal reasons (engine.TerminalReason, mirrored by
+// TaskResultReason in lib/types.ts). Every enum member has a labeled, toned
+// badge — a settled task never renders a bare string.
+const reason: Record<string, StatusMeta> = {
+  goal_met: { key: "reason.goal_met", tone: "green" },
+  max_turns: { key: "reason.max_turns", tone: "violet" },
+  timeout: { key: "reason.timeout", tone: "amber" },
+  error: { key: "reason.error", tone: "red" },
+  stopped: { key: "reason.stopped", tone: "slate" },
+  // budget_exhausted = the pack's token budget policy cut the run (task
+  // status maps to "stopped"); amber flags the spend cap, not a fault.
+  budget_exhausted: { key: "reason.budget_exhausted", tone: "amber" },
+  // interrupted = the host cancelled the run context (boot recovery /
+  // explicit resume can continue it) — quiet slate, like stopped.
+  interrupted: { key: "reason.interrupted", tone: "slate" },
+};
+
 const severity: Record<string, StatusMeta> = {
   critical: { key: "severity.critical", tone: "rose" },
   high: { key: "severity.high", tone: "red" },
@@ -122,6 +139,7 @@ const delivery: Record<string, StatusMeta> = {
 const maps = {
   intent,
   task,
+  reason,
   severity,
   finding,
   engine,

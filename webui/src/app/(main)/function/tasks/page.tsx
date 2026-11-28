@@ -330,9 +330,15 @@ export default function TasksPage() {
                   <StatusBadge domain="task" value={task.status} dot />
                 </TableCell>
                 <TableCell className="text-muted-foreground text-xs">
-                  {task.result
-                    ? `${task.result.reason} · ${task.result.goals_met}/${task.result.goals_total} · ${t("colFindings")} ${task.result.findings}`
-                    : "—"}
+                  {task.result ? (
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      {/* labeled/toned for every TerminalReason (see status.ts reason) */}
+                      <StatusBadge domain="reason" value={task.result.reason} className="px-1.5 py-0 text-[10px]" />
+                      {task.result.goals_met}/{task.result.goals_total} · {t("colFindings")} {task.result.findings}
+                    </span>
+                  ) : (
+                    "—"
+                  )}
                 </TableCell>
                 <TableCell className="text-muted-foreground text-xs tabular-nums">{fmtRel(task.created_at)}</TableCell>
                 <TableCell className="text-right">

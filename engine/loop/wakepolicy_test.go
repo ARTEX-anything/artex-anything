@@ -194,8 +194,10 @@ func TestAdaptiveStillWakesOnWorkerDone(t *testing.T) {
 	if err := <-rerr; err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := <-res; got.Reason != engine.TerminalStopped {
-		t.Errorf("reason = %q, want %q", got.Reason, engine.TerminalStopped)
+	// Bare cancel = interrupted (the goal never closed; this run did not
+	// complete) — the interrupted terminal, per the bare-cancel taxonomy.
+	if got := <-res; got.Reason != engine.TerminalInterrupted {
+		t.Errorf("reason = %q, want %q", got.Reason, engine.TerminalInterrupted)
 	}
 }
 
@@ -239,8 +241,10 @@ func TestAdaptivePreservesStallDetection(t *testing.T) {
 	if err := <-rerr; err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if got := <-res; got.Reason != engine.TerminalStopped {
-		t.Errorf("reason = %q, want %q", got.Reason, engine.TerminalStopped)
+	// Bare cancel = interrupted (the goal never closed; this run did not
+	// complete) — the interrupted terminal, per the bare-cancel taxonomy.
+	if got := <-res; got.Reason != engine.TerminalInterrupted {
+		t.Errorf("reason = %q, want %q", got.Reason, engine.TerminalInterrupted)
 	}
 }
 
@@ -259,6 +263,6 @@ func TestFixedPolicyWakesOnHeartbeat(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if got := <-res; got.Reason != engine.TerminalStopped {
-		t.Errorf("reason = %q, want %q", got.Reason, engine.TerminalStopped)
+		t.Errorf("reason = %q, want %q (goalless stop after the intent landed)", got.Reason, engine.TerminalStopped)
 	}
 }

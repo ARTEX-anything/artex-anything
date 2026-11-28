@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { FolderCheckIcon, HistoryIcon, PackageIcon, PlayIcon, RefreshCwIcon, TerminalIcon } from "lucide-react";
+import {
+  CircleHelpIcon,
+  FolderCheckIcon,
+  HistoryIcon,
+  PackageIcon,
+  PlayIcon,
+  RefreshCwIcon,
+  TerminalIcon,
+} from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
@@ -11,18 +19,23 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { Job, JobStatus, PackInfo } from "@/lib/types";
+import { normalizeJobQuestions, pendingJobQuestions, settledJobQuestions } from "@/lib/job-questions";
+import type { Job, JobQuestion, JobStatus, PackInfo } from "@/lib/types";
 
 // Packs — the installed pack list (GET /api/packs?validate=1, validation is
 // on-demand server-side) plus the three pack-build job launchers:
 //   wizard    — paste a survey answers YAML → generates a pack
 //   interview — describe the domain → LLM surveyor → wizard path
 //   verify    — structural (L0) / provers-build (L1) gate over a pack
+// The interview is INTERACTIVE: the surveyor may pause the job on a pending
+// question (job.questions, POST /api/jobs/{id}/answers to answer) — the job
+// row renders an inline composer until it is answered.
 // Job state lives on the server: the "Recent generation jobs" section polls
 // GET /api/jobs (3s while any job is pending/running, 15s otherwise) and is
 // restored on page load — a refresh keeps past jobs and their generated packs
@@ -112,11 +125,139 @@ function GeneratedPackHint({ job }: { job: Job }) {
   );
 }
 
+// QuestionComposer answers one pending interview question inline: question
+// text prominent, the surveyor's why muted, a one-line input + submit. A
+// submit POSTs /api/jobs/{id}/answers and refreshes the job list; while the
+// question stays pending the pulsing badge marks the interview as BLOCKED on
+// the surveyor's side (the job cannot proceed until this is answered).
+function QuestionComposer({
+  job,
+  question,
+  onAnswered,
+}: {
+  job: Job;
+  question: JobQuestion;
+  onAnswered: (jobId: string) => void;
+}) {
+  const t = useTranslations("packs.questions");
+  const [text, setText] = React.useState("");
+  const [busy, setBusy] = React.useState(false);
+
+  async function submit() {
+    const answer = text.trim();
+    if (!answer || busy) return;
+    setBusy(true);
+    try {
+      await api.jobAnswer(job.id, { index: question.index, answer });
+      toast.success(t("sentToast"));
+      onAnswered(job.id);
+    } catch (e) {
+      // A 409 (already answered) lands here too — the refresh below the catch
+      // is skipped, but the next poll flips the row to its answered state.
+      toast.error(`${t("failed")}: ${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-blue-500/40 bg-blue-500/5 p-3">
+      <div className="flex flex-wrap items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="font-medium text-sm">{question.question}</p>
+          {question.why && <p className="mt-0.5 text-muted-foreground text-xs">{question.why}</p>}
+        </div>
+        <span className="flex shrink-0 items-center gap-1.5 text-blue-600 text-xs dark:text-blue-400">
+          <span className="size-2 animate-pulse rounded-full bg-blue-500" aria-hidden />
+          {t("waiting")}
+        </span>
+      </div>
+      <div className="mt-2 flex gap-2">
+        <Input
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+          placeholder={t("answerPlaceholder")}
+          disabled={busy}
+          aria-label={question.question}
+        />
+        <Button size="sm" variant="outline" disabled={busy || !text.trim()} onClick={() => void submit()}>
+          {busy ? t("sending") : t("submit")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// AnsweredQuestionLine collapses a settled question to a one-line Q→A in the
+// job's history area (abstained renders its own label instead of an answer).
+function AnsweredQuestionLine({ question }: { question: JobQuestion }) {
+  const t = useTranslations("packs.questions");
+  return (
+    <div className="flex items-baseline gap-2 text-xs">
+      <CircleHelpIcon className="size-3.5 shrink-0 translate-y-0.5 text-muted-foreground" />
+      <span className="min-w-0 flex-1 truncate" title={question.question}>
+        {question.question}
+      </span>
+      <span className="shrink-0 text-muted-foreground">→</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={question.answer}>
+        {question.status === "abstained" || !question.answer ? t("abstained") : question.answer}
+      </span>
+    </div>
+  );
+}
+
+// JobQuestions is the packs-page surface for the INTERACTIVE interview: while
+// the surveyor waits on an answer, each pending question renders as a
+// composer (the row stays visually "live"); settled questions collapse to
+// one-line Q→A entries underneath. Renders nothing for non-interview rows.
+function JobQuestions({ job, onAnswered }: { job: Job; onAnswered: (jobId: string) => void }) {
+  const t = useTranslations("packs.questions");
+  const questions = normalizeJobQuestions(job.questions);
+  if (questions.length === 0) return null;
+  const pending = pendingJobQuestions(questions);
+  const settled = settledJobQuestions(questions);
+  if (pending.length === 0 && settled.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      {pending.length > 0 && (
+        <div className="flex items-center gap-1.5 text-blue-600 text-xs dark:text-blue-400">
+          <span className="size-2 animate-pulse rounded-full bg-blue-500" aria-hidden />
+          {t("sectionTitle")}
+          <span className="text-muted-foreground">· {t("blockedHint")}</span>
+        </div>
+      )}
+      {pending.map((q) => (
+        <QuestionComposer key={q.index} job={job} question={q} onAnswered={onAnswered} />
+      ))}
+      {settled.map((q) => (
+        <AnsweredQuestionLine key={q.index} question={q} />
+      ))}
+    </div>
+  );
+}
+
 // JobRow renders one job of the server-side history: kind + status badges,
-// created time, an error/result summary, the generated-pack hint, and an
-// expandable terminal-style log tail. `openJobId` (single-open accordion) also
-// drives the scroll-into-view after a launch.
-function JobRow({ job, open, onToggle }: { job: Job; open: boolean; onToggle: (id: string) => void }) {
+// created time, an error/result summary, the generated-pack hint, the
+// interactive interview question surface (pending = composer, settled = Q→A
+// one-liner), and an expandable terminal-style log tail. `openJobId`
+// (single-open accordion) also drives the scroll-into-view after a launch.
+function JobRow({
+  job,
+  open,
+  onToggle,
+  onAnswered,
+}: {
+  job: Job;
+  open: boolean;
+  onToggle: (id: string) => void;
+  onAnswered: (id: string) => void;
+}) {
   const t = useTranslations("packs.history");
   const created = new Date(job.created_at);
   return (
@@ -144,6 +285,7 @@ function JobRow({ job, open, onToggle }: { job: Job; open: boolean; onToggle: (i
           </Button>
         </div>
       </div>
+      <JobQuestions job={job} onAnswered={onAnswered} />
       {open && (
         <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/50 p-3 font-mono text-[11px] leading-relaxed">
           {job.log.length > 0 ? job.log.join("\n") : t("noLog")}
@@ -457,6 +599,14 @@ export default function PacksPage() {
     void loadJobs();
   }
 
+  // After an interview answer is accepted, re-poll immediately so the row
+  // flips pending → answered without waiting for the next tick (a blocked
+  // interview keeps the job "running", so anyActive below stays true and the
+  // existing 3s poll keeps the question surface fresh — no SSE needed).
+  function onQuestionAnswered(_id: string) {
+    void loadJobs();
+  }
+
   // List body: loading → empty → pack table (statements, not nested ternaries).
   let listBody: React.ReactNode;
   const packList = packs ?? [];
@@ -518,7 +668,9 @@ export default function PacksPage() {
   } else if (jobList.length === 0) {
     historyBody = <p className="text-muted-foreground text-sm">{t("history.empty")}</p>;
   } else {
-    historyBody = jobList.map((j) => <JobRow key={j.id} job={j} open={j.id === openJobId} onToggle={toggleJob} />);
+    historyBody = jobList.map((j) => (
+      <JobRow key={j.id} job={j} open={j.id === openJobId} onToggle={toggleJob} onAnswered={onQuestionAnswered} />
+    ));
   }
 
   return (

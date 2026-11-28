@@ -35,11 +35,34 @@ use it versus a direct agent.
 
 - Budget/`MaxDuration` settlement wrap-up: exhausted intents checkpoint
   their work instead of losing it.
-- Provider-failure retry with terminal-outcome classification; stuck-loop
-  detector blocking repeated identical calls.
+- Provider-failure retry with terminal-outcome classification (transient
+  retried ≤3 attempts with backoff; terminal classes and control causes
+  never); stuck-loop detector blocking repeated identical calls.
+- **Boot auto-resume**: interrupted campaigns recover on restart
+  (`ARTEX_RESUME_ON_BOOT=0` = inspect-first); mid-campaign restart proven
+  exactly-once by `TestRestartMidCampaign`.
+- **Cold-graph digesting**: cold facts fold into digest nodes with
+  `expand_digest` restore — the overview stays bounded at 500+ facts.
 - Worker→planner authority demotion (injection defense); verdict-fact
   dedup; finding→planner mid-flight wakes; effort-scaled dispatch doctrine;
   worker-pool/claim events in the ledger.
+
+### Cost governance
+
+- Honest token metering (input-unreported rows are *marked*, not guessed);
+  per-role input/output/cache splits in the usage API.
+- Role-level model routing: `roles[].model` > `ARTEX_WORKER_MODEL` > host
+  model, per-model provider instances with safe fallback.
+- Task token budget (`tuning.budgetTokens`): workers stop claiming, the
+  planner gets one prove-or-wrap-up round, the run settles
+  `budget_exhausted` with spent/limit journalled.
+
+### Example packs
+
+- `examples/dev` — software-dev bugfix campaign (test suite as oracle).
+- `examples/repo-audit` — flagship broad-audit campaign: six parallel
+  audit dimensions, evidence citations validated against disk by the
+  acceptance checker (L0/L1 gated; L2 is the live-LLM gate).
 
 ### Also in this cycle
 

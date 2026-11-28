@@ -34,7 +34,14 @@ export interface PasswordChange {
 
 export type TaskStatus = string; // pack-defined; engine-settled values include done/error/stopped
 
-export type TaskResultReason = "goal_met" | "max_turns" | "timeout" | "error" | "stopped";
+export type TaskResultReason =
+  | "goal_met"
+  | "max_turns"
+  | "timeout"
+  | "error"
+  | "stopped"
+  | "budget_exhausted"
+  | "interrupted";
 
 export interface TaskResult {
   reason: TaskResultReason;
@@ -166,10 +173,19 @@ export interface StreamEvent extends Omit<Event, "kind"> {
 
 // ── Usage ─────────────────────────────────────────────────────────────────────
 
+// One by_worker_split bucket (store.TokenSplit on the wire). The Go struct
+// carries NO json tags today, so encoding/json emits the field names verbatim —
+// "Input"/"Output"/"CacheRead" — while docs/design/03-server-api.md specifies
+// lowercase "input"/"output"/"cache_read". Read both key styles through
+// tokenSplitOf() (format.ts); never index a raw style directly, so the UI
+// keeps working whichever way the server settles.
 export interface TokenSplit {
-  input: number;
-  output: number;
-  cache_read: number;
+  input?: number;
+  output?: number;
+  cache_read?: number;
+  Input?: number;
+  Output?: number;
+  CacheRead?: number;
 }
 
 export interface UsageTotals {
@@ -179,7 +195,9 @@ export interface UsageTotals {
   by_worker: Record<string, number>;
   by_model: Record<string, number>;
   // Per-role input/output/cache-read breakdown (landed with honest
-  // metering). Optional: absent from ledgers predating the split.
+  // metering). The server marshals it on every usage response today
+  // (usageDTO has no omitempty), but keep it optional so ledgers predating
+  // the split stay typable.
   by_worker_split?: Record<string, TokenSplit>;
   // Rows whose provider never reported input tokens (unknown, not free).
   input_unreported?: number;
@@ -200,6 +218,9 @@ export interface Approval {
   id: number;
   task_id: number;
   tool: string;
+  // The server serializes a JSON-encoded STRING here (approvalDTO.Input is a
+  // Go string), the mock an object — render defensively (stringify only when
+  // it is not already a string, see approvalsInputText in the approvals page).
   input: unknown;
   status: ApprovalStatus;
   reason?: string;
@@ -248,6 +269,21 @@ export interface PacksResponse {
 export type JobKind = "wizard" | "interview" | "verify";
 export type JobStatus = "pending" | "running" | "done" | "failed";
 
+// One interactive interview question (POST /api/jobs/{id}/answers answers it).
+// The surveyor BLOCKS on a "pending" question — the job stays running (and the
+// packs page keeps its 3s poll) until the surveyor's answer arrives. `why` is
+// the surveyor's rationale for asking; `answered_at` is null until answered.
+export type JobQuestionStatus = "pending" | "answered" | "abstained";
+
+export interface JobQuestion {
+  index: number;
+  question: string;
+  why: string;
+  status: JobQuestionStatus;
+  answer: string;
+  answered_at: string | null;
+}
+
 export interface Job {
   id: string;
   kind: JobKind;
@@ -257,6 +293,20 @@ export interface Job {
   error?: string;
   log: string[];
   result?: unknown;
+  // Interactive interview questions; present on interview jobs once the LLM
+  // surveyor starts asking (pending entries appear while the job runs).
+  questions?: JobQuestion[];
+}
+
+// Body of POST /api/jobs/{id}/answers — 200 means the surveyor accepted the
+// answer and continues; a repeat answer for the same index is a 409.
+export interface JobAnswerInput {
+  index: number;
+  answer: string;
+}
+
+export interface JobAnswerResult {
+  accepted: boolean;
 }
 
 export interface JobsResponse {

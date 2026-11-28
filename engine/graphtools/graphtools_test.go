@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/tool"
@@ -928,8 +929,13 @@ func TestOverviewWindowsTotalsAndCoverage(t *testing.T) {
 	}
 	// newest first, with from_intent + confidence (OverviewJSON returns Go
 	// native types: ids are int64, not JSON float64)
-	if recentFacts[0]["summary"] != "fact3" || asInt(t, recentFacts[0], "from_intent") != iids[4] {
+	// Summaries are quoted untrusted (worker-authored injection defense).
+	if !strings.Contains(recentFacts[0]["summary"].(string), "> fact3") ||
+		asInt(t, recentFacts[0], "from_intent") != iids[4] {
 		t.Fatalf("recent_facts[0] = %+v", recentFacts[0])
+	}
+	if !strings.Contains(recentFacts[0]["summary"].(string), WorkerAuthoredSummaryHeader) {
+		t.Errorf("summary not demoted: %+v", recentFacts[0])
 	}
 	if recentFacts[1]["confidence"] != "inferred" {
 		t.Fatalf("recent_facts[1] = %+v", recentFacts[1])
@@ -938,7 +944,7 @@ func TestOverviewWindowsTotalsAndCoverage(t *testing.T) {
 		t.Fatalf("findings window/total = %v / %v", ov["findings"], ov["findings_total"])
 	}
 	f0 := ov["findings"].([]map[string]any)[0]
-	if f0["title"] != "F2" || asInt(t, f0, "from_intent") != iids[4] {
+	if !strings.Contains(f0["title"].(string), "> F2") || asInt(t, f0, "from_intent") != iids[4] {
 		t.Fatalf("findings[0] = %+v", f0)
 	}
 	metrics := ov["metrics"].(map[string]any)["coverage"].(map[string]any)
@@ -1086,5 +1092,69 @@ func TestMainToolsBaselineWhenPackDeclaresNone(t *testing.T) {
 	}
 	if names2["set_goals"] || !names2["node_detail"] {
 		t.Errorf("explicit main bindings not honored: %v", names2)
+	}
+}
+
+// Regression (v1.0.0 self-audit observation): findings all landed at
+// priority 5 with the real severity buried in the payload — the overview
+// window ranked by recency alone, so a HIGH finding scrolled out behind
+// fresh INFO ones. Severity now maps onto node priority at report time and
+// the window ranks by priority desc, then newest.
+func TestFindingSeverityDrivesWindowRanking(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	g := mustBuild(t, testPack(), st, Deps{})
+	intent, err := st.AddNode(ctx, 1, "intent", map[string]any{"summary": "sweep"}, 5, "done", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older HIGH finding, newer INFO finding.
+	hiID, err := g.reportOneFinding(ctx, map[string]any{
+		"title": "hardcoded credential", "severity": "high",
+		"intent_id": intent,
+	}, intent, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	loID, err := g.reportOneFinding(ctx, map[string]any{
+		"title": "typo in comment", "severity": "info",
+		"intent_id": intent,
+	}, intent, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hi, err := st.GetNode(ctx, 1, hiID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lo, err := st.GetNode(ctx, 1, loID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hi.Priority <= lo.Priority {
+		t.Fatalf("priorities: high=%d info=%d — severity must map onto priority", hi.Priority, lo.Priority)
+	}
+
+	ov, err := g.OverviewJSON(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw := ov["findings"].([]map[string]any)
+	if len(fw) != 2 {
+		t.Fatalf("findings window = %d, want 2", len(fw))
+	}
+	if fw[0]["severity"] != "high" {
+		t.Fatalf("window[0] = %v, want the HIGH finding first", fw[0])
+	}
+	if fw[0]["priority"].(int) <= fw[1]["priority"].(int) {
+		t.Errorf("window not ranked by priority: %v then %v", fw[0]["priority"], fw[1]["priority"])
+	}
+
+	// Unknown severity → neutral default, not a panic and not ranked high.
+	if _, err := g.reportOneFinding(ctx, map[string]any{
+		"title": "no severity declared", "intent_id": intent,
+	}, intent, "worker"); err != nil {
+		t.Fatal(err)
 	}
 }
