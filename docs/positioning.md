@@ -295,19 +295,10 @@ self-host the orchestration, own the SQLite evidence graph, and inspect or
 change how a campaign reaches a verdict — and when the domain's evidence
 requirements should be versioned in a pack rather than configured in a
 managed product.
-|---|---|---|---|
-| Coordination substrate | the model's context window (+harness compaction) | framework state + planner context | SQLite graph + CAS frontier |
-| Termination criterion | the model stops when it believes it's done; checks are advisory hooks | task-complete assertion, verifier optional | `goal_met` requires every goal `met`; with `autoProve`, met requires a passing prover verdict |
-| Survivability | session files; resumable conversation, no orchestration state machine | partial (runtime-dependent) | claims/intents/coverage/approvals durable; boot sweep + explicit/chat-triggered resume |
-| Deliverable class | diff + transcript | diff + logs | evidence graph: facts→findings with evidence links, verdict facts, queryable over HTTP |
-| Cost profile | one context; cheapest per unit | moderate | high fixed floor (planner rounds + per-intent sessions + judge calls) |
-| Interactivity | excellent (native chat) | variable | campaigns + two chat channels (`main` with steering, `planner` hints), pause/message/resume per intent; worse for ad-hoc chat |
-| Maturity | years of production polish | active research | early (v1alpha packs); smaller tool ecosystem |
-| Sweet spot | interactive work of any size below the ceiling | benchmark-driven SWE research | breadth/longevity/verifiability above the ceiling |
 
-Read the last row with [fit-guide.md](fit-guide.md): most real work sits below
-the ceiling, and the direct tool is the right answer there. This project's own
-docs say so.
+Most real work sits below the ceiling, where the direct tool is the right
+answer — [fit-guide.md](fit-guide.md) is the practical decision aid, and this
+project's own docs say so.
 
 ---
 
