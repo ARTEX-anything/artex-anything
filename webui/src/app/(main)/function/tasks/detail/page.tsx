@@ -41,7 +41,10 @@ function TaskDetailInner() {
   const id = Number(idParam);
   const [task, setTask] = React.useState<Task | null>(null);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState<TabKey>("overview");
+  // Deep-linkable tab: ?tab=sessions (etc.) opens that tab directly —
+  // unknown values fall back to overview.
+  const tabParam = searchParams.get("tab") as TabKey | null;
+  const [tab, setTab] = React.useState<TabKey>(tabParam && TAB_KEYS.includes(tabParam) ? tabParam : "overview");
   const [pendingCount, setPendingCount] = React.useState(0);
 
   const valid = Number.isInteger(id) && idParam !== "" && id > 0;

@@ -38,11 +38,11 @@ function notFound(path: string): never {
 // task-detail 404s for tasks that only exist there.
 const allTasks = (): Task[] => [...D.tasks2, ...D.tasks];
 
-export async function mockHandle<T>(method: string, path: string, body: Body): Promise<T> {
+export async function mockHandle<T>(method: string, rawPath: string, body: Body): Promise<T> {
   await delay();
-  const [rawPath, queryString] = path.split("?");
+  const [path, queryString] = rawPath.split("?");
   const query = new URLSearchParams(queryString ?? "");
-  const seg = rawPath.split("/").filter(Boolean);
+  const seg = path.split("/").filter(Boolean);
 
   // GET /health | /version | /llm
   if (method === "GET" && path === "/health") return D.health as T;
