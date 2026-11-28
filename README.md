@@ -209,6 +209,7 @@ Deep dive: [docs/design/02-architecture.md](docs/design/02-architecture.md) ·
 | [docs/positioning.md](docs/positioning.md) | Where this earns its overhead — measured floor, structural properties, comparisons, the proposed external benchmark |
 | [docs/fit-guide.md](docs/fit-guide.md) | Practical decision aid: fit formula, work categories, anti-patterns, checklist |
 | [docs/audit-findings-v1.md](docs/audit-findings-v1.md) | The v1.0.0 self-audit backlog: deduplicated, status-tracked findings from the engine auditing its own engine |
+| [docs/audits/gin-v1.10.0/](docs/audits/gin-v1.10.0/) | Live external audit of gin v1.10.0 — the campaign report as generated, an adversarial errata, and a second independent audit of the same commit |
 | [docs/design/01-pack-spec.md](docs/design/01-pack-spec.md) | Pack layout, `pack.yaml` reference, `mcp.json`, deferred tools & skills |
 | [docs/design/03-server-api.md](docs/design/03-server-api.md) | HTTP/SSE API contract (pinned by a route-list test) |
 | [SECURITY.md](SECURITY.md) | Privilege model, trust boundaries, hardening guidance |
