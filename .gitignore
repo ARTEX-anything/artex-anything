@@ -27,5 +27,7 @@ internal/server/webui/dist/
 mcp_servers.json
 .artex/
 
-# in-flight campaign artifacts
+# in-flight campaign artifacts (repo-root reports; published audit
+# reports under docs/audits/ are release content — see the negation)
 REPORT.md
+!docs/audits/**/REPORT.md
